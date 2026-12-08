@@ -1,0 +1,340 @@
+"""Audio metadata extraction, artwork caching and recursive folder scanning."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from mutagen import File as MutagenFile
+
+from . import config
+
+try:  # pragma: no cover - platform dependent
+    from mutagen.flac import Picture as FlacPicture
+except Exception:  # pragma: no cover
+    FlacPicture = None  # type: ignore[assignment]
+
+_COVER_NAMES = ("cover", "folder", "front", "album", "artwork", "albumart", "cover_art")
+_COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
+_sibling_art_cache: dict[str, tuple[float, str | None]] = {}
+
+
+def clean(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    text = str(value).replace("\x00", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _first(tags: Any, key: str) -> str:
+    if not tags:
+        return ""
+    try:
+        return clean(tags.get(key))
+    except Exception:
+        return ""
+
+
+def _id3_value(tags: Any, key: str) -> str:
+    try:
+        frame = tags.get(key)
+        if frame is None:
+            return ""
+        text = getattr(frame, "text", frame)
+        return clean(text)
+    except Exception:
+        return ""
+
+
+def _raw_tag(audio: Any, keys: tuple[str, ...]) -> str:
+    """Read ID3/other raw tag frames when the easy reader has nothing."""
+    tags = getattr(audio, "tags", None) if audio is not None else None
+    if tags is None:
+        return ""
+    for key in keys:
+        value = _id3_value(tags, key)
+        if value:
+            return value
+    return ""
+
+
+def art_cache_path(key: str) -> Path:
+    return config.ART_CACHE_DIR / f"{key}.img"
+
+
+def _store_art(data: bytes | None) -> str | None:
+    if not data or len(data) < 128:
+        return None
+    key = hashlib.sha1(data).hexdigest()
+    target = art_cache_path(key)
+    if not target.exists():
+        try:
+            target.write_bytes(data)
+        except OSError:
+            return None
+    return key
+
+
+def _embedded_art(audio: Any) -> bytes | None:
+    if audio is None:
+        return None
+    try:
+        pictures = getattr(audio, "pictures", None)
+        if pictures:
+            return pictures[0].data
+    except Exception:
+        pass
+    tags = getattr(audio, "tags", None)
+    if tags is None:
+        return None
+
+    try:  # MP4 / M4A
+        if "covr" in tags:
+            covers = tags["covr"]
+            if covers:
+                return bytes(covers[0])
+    except Exception:
+        pass
+
+    try:  # ID3 (mp3, wav, aiff, ...)
+        if hasattr(tags, "getall"):
+            pics = tags.getall("APIC")
+            if pics:
+                return pics[0].data
+    except Exception:
+        pass
+
+    try:  # Ogg Vorbis / Opus picture block
+        raw = tags.get("metadata_block_picture")
+        if raw:
+            block = raw[0] if isinstance(raw, list) else raw
+            if FlacPicture is not None:
+                return FlacPicture(base64.b64decode(block)).data
+            return base64.b64decode(block)
+    except Exception:
+        pass
+
+    try:  # ASF / WMA
+        picture = tags.get("WM/Picture")
+        if picture:
+            item = picture[0] if isinstance(picture, list) else picture
+            data = getattr(item, "value", item)
+            if isinstance(data, bytes):
+                # ASF picture is a small structure; the JPEG/PNG starts after a header.
+                for marker in (b"\xff\xd8\xff", b"\x89PNG"):
+                    index = data.find(marker)
+                    if index >= 0:
+                        return data[index:]
+    except Exception:
+        pass
+    return None
+
+
+def _sibling_art(path: str) -> str | None:
+    folder = Path(path).parent
+    cache_key = str(folder)
+    try:
+        stamp = folder.stat().st_mtime
+    except OSError:
+        return None
+    cached = _sibling_art_cache.get(cache_key)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    found: str | None = None
+    lowered = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+    for name in _COVER_NAMES:
+        for ext in _COVER_EXTS:
+            candidate = lowered.get(name + ext)
+            if candidate:
+                try:
+                    found = _store_art(candidate.read_bytes())
+                except OSError:
+                    found = None
+                if found:
+                    break
+        if found:
+            break
+    _sibling_art_cache[cache_key] = (stamp, found)
+    return found
+
+
+_FFPROBE = shutil.which("ffprobe")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _ffprobe_duration(path: str) -> float:
+    if not _FFPROBE:
+        return 0.0
+    try:
+        result = subprocess.run(
+            [_FFPROBE, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=12, creationflags=_NO_WINDOW,
+        )
+        return max(0.0, float(result.stdout.strip() or 0))
+    except Exception:
+        return 0.0
+
+
+_TRACK_NUMBER_RE = re.compile(r"^\s*(\d{1,3})\s*[-._ ]+\s*(.+)$")
+
+
+def _filename_parts(path: str) -> tuple[str, str, int | None]:
+    stem = re.sub(r"_+", " ", Path(path).stem).strip()
+    track_no: int | None = None
+    match = _TRACK_NUMBER_RE.match(stem)
+    if match:
+        track_no = int(match.group(1))
+        stem = match.group(2).strip()
+    artist = ""
+    title = stem
+    if " - " in stem:
+        left, right = stem.split(" - ", 1)
+        if left.strip() and right.strip():
+            artist, title = left.strip(), right.strip()
+    return artist, (title or stem), track_no
+
+
+def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read tags and artwork for one file. Never raises for bad metadata."""
+    path = os.path.normpath(os.path.abspath(str(path)))
+    filename_artist, filename_title, filename_track = _filename_parts(path)
+
+    audio = None
+    easy = None
+    try:
+        audio = MutagenFile(path)
+    except Exception:
+        audio = None
+    try:
+        easy = MutagenFile(path, easy=True)
+    except Exception:
+        easy = None
+
+    title = _first(easy.tags if easy is not None else None, "title")
+    artist = _first(easy.tags if easy is not None else None, "artist")
+    album = _first(easy.tags if easy is not None else None, "album")
+    genre = _first(easy.tags if easy is not None else None, "genre")
+    date_tag = _first(easy.tags if easy is not None else None, "date")
+    if not date_tag:
+        date_tag = _first(easy.tags if easy is not None else None, "year")
+    track_tag = _first(easy.tags if easy is not None else None, "tracknumber")
+
+    # WAV/AIFF tags are often raw ID3 frames that the easy reader does not expose.
+    title = title or _raw_tag(audio, ("TIT2", "TT2"))
+    artist = artist or _raw_tag(audio, ("TPE1", "TP1"))
+    album = album or _raw_tag(audio, ("TALB", "TAL"))
+    genre = genre or _raw_tag(audio, ("TCON", "TCO"))
+    date_tag = date_tag or _raw_tag(audio, ("TDRC", "TYER", "TDRL"))
+    track_tag = track_tag or _raw_tag(audio, ("TRCK", "TRK"))
+
+    if not title:
+        title = filename_title
+    if not artist:
+        artist = filename_artist
+
+    year: int | None = None
+    year_match = re.search(r"(\d{4})", date_tag)
+    if year_match:
+        try:
+            year = int(year_match.group(1))
+        except ValueError:
+            year = None
+
+    track_number: int | None = None
+    track_match = re.search(r"\d+", track_tag)
+    if track_match:
+        track_number = int(track_match.group(0))
+    elif filename_track:
+        track_number = filename_track
+
+    duration = 0.0
+    try:
+        if audio is not None and getattr(audio, "info", None) is not None:
+            duration = float(getattr(audio.info, "length", 0) or 0)
+    except Exception:
+        duration = 0.0
+    if duration <= 0:
+        duration = _ffprobe_duration(path)
+
+    art_key = _store_art(_embedded_art(audio))
+    if not art_key:
+        art_key = _sibling_art(path)
+
+    try:
+        stat = os.stat(path)
+        size, mtime = int(stat.st_size), float(stat.st_mtime)
+    except OSError:
+        size, mtime = None, None
+
+    return {
+        "path": path,
+        "title": clean(title) or Path(path).stem,
+        "artist": clean(artist) or "Unknown Artist",
+        "album": clean(album) or "Unknown Album",
+        "genre": clean(genre) or "Unknown Genre",
+        "duration": round(duration, 3),
+        "track_number": track_number,
+        "year": year,
+        "art_key": art_key,
+        "size": size,
+        "mtime": mtime,
+    }
+
+
+def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:
+    root = os.path.normpath(os.path.abspath(str(root)))
+    for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in config.SKIP_DIRS and not d.startswith(".")
+        )
+        for name in sorted(filenames):
+            if Path(name).suffix.lower() in config.AUDIO_EXTENSIONS:
+                yield os.path.join(dirpath, name)
+
+
+@dataclass
+class ScanResult:
+    tracks: int = 0
+    errors: int = 0
+    cancelled: bool = False
+
+
+def scan_folder(
+    root: str,
+    db: Any,
+    progress: Callable[[int, str, int], None] | None = None,
+    cancel: threading.Event | None = None,
+) -> ScanResult:
+    """Recursively scan a folder and upsert every playable file into the DB."""
+    result = ScanResult()
+    last_report = 0.0
+    seen = 0
+    for path in iter_audio_files(root):
+        if cancel is not None and cancel.is_set():
+            result.cancelled = True
+            break
+        try:
+            db.upsert_track(read_track(path))
+            result.tracks += 1
+        except Exception:
+            result.errors += 1
+        seen += 1
+        now = time.monotonic()
+        if progress and (now - last_report > 0.08 or seen % 25 == 0):
+            progress(result.tracks, path, result.errors)
+            last_report = now
+    if progress:
+        progress(result.tracks, "", result.errors)
+    return result
