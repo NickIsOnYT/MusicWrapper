@@ -85,23 +85,24 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
     margin = 72
     year = stats.get("year", datetime.now().year)
 
-    base = Image.new("RGB", (width, height), theme.BG)
+    palette = theme.LIGHT
+    base = Image.new("RGB", (width, height), palette["BG"])
     draw = ImageDraw.Draw(base)
-    white = "#FFFFFF"
-    ink = theme.TEXT
-    muted = theme.MUTED
-    faint = theme.FAINT
-    accent = theme.ACCENT
-    bar_bg = "#E2E2E2"
+    panel = palette["PANEL"]
+    ink = palette["TEXT"]
+    muted = palette["MUTED"]
+    faint = palette["FAINT"]
+    accent = palette["ACCENT"]
+    border = palette["BORDER"]
+    bar_bg = palette["BORDER_SOFT"]
 
     # Header: user's logo, app name and the year.
-    logo = _logo(58, theme.BG)
+    logo = _logo(58, palette["BG"])
     if logo is not None:
         base.paste(logo.convert("RGB"), (margin, 58), logo)
     draw.text((margin + 74, 66), config.APP_NAME, font=_font(30, "bold"), fill=ink)
-    draw.text((margin + 74, 100), "MUSIC PLAYER", font=_font(13, "bold"), fill=faint)
     draw.text((margin, 156), f"{year} WRAPPED", font=_font(76, "bold"), fill=ink)
-    draw.line((margin, 248, width - margin, 248), fill=theme.BORDER, width=2)
+    draw.line((margin, 248, width - margin, 248), fill=border, width=2)
 
     # Big listening figure.
     draw.text((margin, 286), "YOU LISTENED FOR", font=_font(17, "bold"), fill=faint)
@@ -121,7 +122,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
     # Stat panel.
     panel_y = 514
     draw.rectangle((margin, panel_y, width - margin, panel_y + 112),
-                   fill=white, outline=theme.BORDER, width=2)
+                   fill=panel, outline=border, width=2)
     metrics = [
         ("ARTISTS", formatting.number(stats.get("artists"))),
         ("ALBUMS", formatting.number(stats.get("albums"))),
@@ -135,7 +136,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
         draw.text((cx, panel_y + 76), label, font=_font(13, "bold"), fill=faint, anchor="ma")
         if index:
             x = margin + column * index
-            draw.line((x, panel_y + 22, x, panel_y + 90), fill=theme.BORDER, width=1)
+            draw.line((x, panel_y + 22, x, panel_y + 90), fill=border, width=1)
 
     # Top artists panel.
     section_y = 674
@@ -145,7 +146,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
     panel_y = section_y + 52
     panel_h = 20 + len(artists) * 62
     draw.rectangle((margin, panel_y, width - margin, panel_y + panel_h),
-                   fill=white, outline=theme.BORDER, width=2)
+                   fill=panel, outline=border, width=2)
     top_artist_plays = max([a.get("plays", 0) for a in artists] or [1])
     for index, artist in enumerate(artists):
         y = panel_y + 10 + index * 62
@@ -171,13 +172,13 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
     panel_y = section_y + 52
     panel_h = 20 + len(tracks) * 72
     draw.rectangle((margin, panel_y, width - margin, panel_y + panel_h),
-                   fill=white, outline=theme.BORDER, width=2)
+                   fill=panel, outline=border, width=2)
     for index, track in enumerate(tracks):
         y = panel_y + 10 + index * 72
         art = artwork.load_art(track.get("art_key"), 48)
         if art is None:
             art = artwork.placeholder(48, bar_bg)
-        base.paste(art.convert("RGB"), (margin + 16, y))
+        base.paste(artwork.rounded(art, 6, bar_bg), (margin + 16, y))
         draw.text((margin + 78, y + 1), _fit(draw, str(track.get("title", "")),
                                             _font(21, "semibold"), 590),
                   font=_font(21, "semibold"), fill=ink)
@@ -191,9 +192,9 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str]) -> Path
     # Bottom details.
     panel_y = 1580
     draw.rectangle((margin, panel_y, width - margin, panel_y + 124),
-                   fill=white, outline=theme.BORDER, width=2)
+                   fill=panel, outline=border, width=2)
     draw.line((width / 2, panel_y + 16, width / 2, panel_y + 108),
-              fill=theme.BORDER, width=1)
+              fill=border, width=1)
     genre = str(stats.get("top_genre") or "No genre tags")
     draw.text((margin + 20, panel_y + 16), "TOP GENRE", font=_font(13, "bold"), fill=faint)
     draw.text((margin + 20, panel_y + 42), _fit(draw, genre, _font(28, "bold"), 420),

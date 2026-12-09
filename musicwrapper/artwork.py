@@ -4,11 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+from tkinter import ttk
 
 from . import config, theme
 
 _ART_CACHE: dict[tuple[str, int], Image.Image | None] = {}
+_UNKNOWN_CACHE: dict[tuple[int, str], Image.Image] = {}
 
 
 def load_art(art_key: str | None, size: int) -> Image.Image | None:
@@ -33,8 +35,27 @@ def load_art(art_key: str | None, size: int) -> Image.Image | None:
 
 
 def placeholder(size: int, bg: str | None = None) -> Image.Image:
-    """A plain flat square used when a file has no embedded artwork."""
-    return Image.new("RGB", (max(1, size), max(1, size)), bg or theme.SURFACE_3)
+    """Cover art fallback: the supplied unknown-track image, else flat grey."""
+    size = max(1, int(size))
+    background = bg or theme.SURFACE_3
+    key = (size, background)
+    cached = _UNKNOWN_CACHE.get(key)
+    if cached is not None:
+        return cached.copy()
+    image: Image.Image | None = None
+    if config.UNKNOWN_ART_PNG.exists():
+        try:
+            with Image.open(config.UNKNOWN_ART_PNG) as source:
+                source = ImageOps.exif_transpose(source).convert("RGBA")
+                base = Image.new("RGB", source.size, background)
+                base.paste(source, mask=source.getchannel("A"))
+                image = ImageOps.fit(base, (size, size), Image.LANCZOS)
+        except Exception:
+            image = None
+    if image is None:
+        image = Image.new("RGB", (size, size), background)
+    _UNKNOWN_CACHE[key] = image
+    return image.copy()
 
 
 def _widget_bg(parent: Any) -> str | None:
@@ -43,20 +64,48 @@ def _widget_bg(parent: Any) -> str | None:
     try:
         return str(parent.cget("bg"))
     except Exception:
-        try:
-            return str(parent.cget("background"))
-        except Exception:
-            return None
+        pass
+    # ttk widgets do not expose -background directly; look up their style.
+    try:
+        style_name = str(parent.cget("style")) or "TFrame"
+        background = ttk.Style(parent).lookup(style_name, "background")
+        if background:
+            return str(background)
+    except Exception:
+        pass
+    try:
+        return str(parent.cget("background"))
+    except Exception:
+        return None
+
+
+def rounded(image: Image.Image, radius: int, background: str) -> Image.Image:
+    """Give an artwork thumbnail small rounded corners."""
+    image = image.convert("RGB")
+    width, height = image.size
+    radius = max(0, min(int(radius), width // 2, height // 2))
+    if radius <= 0:
+        return image
+    mask = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=255)
+    base = Image.new("RGB", (width, height), background)
+    base.paste(image, (0, 0), mask)
+    return base
 
 
 def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoImage:
+    size = max(1, int(size))
+    background = _widget_bg(parent) or theme.SURFACE_3
     image = load_art(art_key, size)
     if image is None:
-        image = placeholder(size, _widget_bg(parent))
+        image = placeholder(size, background)
+    image = rounded(image, max(3, round(size * 0.12)), background)
     return ImageTk.PhotoImage(image)
 
 
-def load_logo(size: int, background: str = theme.SIDEBAR) -> Image.Image | None:
+def load_logo(size: int, background: str | None = None) -> Image.Image | None:
+    background = background or theme.SIDEBAR
     path = config.LOGO_PNG
     if not path.exists():
         return None
@@ -76,7 +125,7 @@ def load_logo(size: int, background: str = theme.SIDEBAR) -> Image.Image | None:
         return None
 
 
-def logo_photo(size: int, background: str = theme.SIDEBAR) -> ImageTk.PhotoImage | None:
+def logo_photo(size: int, background: str | None = None) -> ImageTk.PhotoImage | None:
     image = load_logo(size, background)
     return ImageTk.PhotoImage(image) if image is not None else None
 

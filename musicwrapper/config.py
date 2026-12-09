@@ -6,13 +6,13 @@ import sys
 from pathlib import Path
 
 APP_NAME = "MusicWrapper"
-APP_TAGLINE = "Music player & year in review"
 VERSION = "1.0.0"
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PROJECT_ROOT / "Assets"
 LOGO_PNG = ASSETS_DIR / "Logov1.png"
 LOGO_ICO = ASSETS_DIR / "Logov1.ico"
+UNKNOWN_ART_PNG = ASSETS_DIR / "Unknown.png"
 
 
 def _data_dir() -> Path:

@@ -6,7 +6,10 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
-from .. import formatting, theme
+from PIL import ImageTk
+
+from .. import artwork, formatting, icons, theme
+from ..ui_controls import RoundButton
 
 COLUMNS = ("num", "title", "artist", "album", "genre", "time")
 HEADINGS = {
@@ -14,6 +17,17 @@ HEADINGS = {
     "genre": "Genre", "time": "Time",
 }
 WIDTHS = {"num": 46, "title": 300, "artist": 190, "album": 210, "genre": 130, "time": 64}
+SORT_OPTIONS = (
+    ("artist", "Artist"),
+    ("title", "Title"),
+    ("album", "Album"),
+    ("genre", "Genre"),
+    ("year", "Year"),
+    ("added", "Date added"),
+    ("time", "Length"),
+)
+SORT_LABELS = dict(SORT_OPTIONS)
+SORT_KEYS = tuple(key for key, _label in SORT_OPTIONS)
 
 
 class LibraryView(ttk.Frame):
@@ -22,12 +36,23 @@ class LibraryView(ttk.Frame):
         self.app = app
         self._all_tracks: list[dict[str, Any]] = []
         self._visible: list[dict[str, Any]] = []
-        self._sort_key = "artist"
-        self._ascending = True
+        saved_sort = ""
+        try:
+            saved_sort = self.app.db.get_setting("library_sort", "artist") or "artist"
+        except Exception:
+            saved_sort = "artist"
+        self._sort_key = saved_sort if saved_sort in SORT_KEYS else "artist"
+        try:
+            direction = self.app.db.get_setting("library_sort_dir", "asc") or "asc"
+        except Exception:
+            direction = "asc"
+        self._ascending = direction != "desc"
         self._search = ""
         self._search_after: str | None = None
         self._playing_id: int | None = None
         self._empty_mode = ""
+        self._empty_photo: ImageTk.PhotoImage | None = None
+        self._search_icon: ImageTk.PhotoImage | None = None
         self._build()
         self.refresh()
 
@@ -42,15 +67,23 @@ class LibraryView(ttk.Frame):
         self.subtitle_label = ttk.Label(left, text="", style="Muted.TLabel")
         self.subtitle_label.pack(anchor="w", pady=(2, 0))
 
-        ttk.Button(header, text="Add folder\u2026", style="Accent.TButton",
-                   command=self.app.add_folder_dialog).pack(side="right", anchor="n")
+        self.add_button = RoundButton(
+            header, text="Add folder\u2026",
+            icon=icons.photo(header, "plus", 16, theme.WHITE),
+            command=self.app.add_folder_dialog, kind="accent",
+            surface=theme.BG, radius=8,
+        )
+        self.add_button.pack(side="right", anchor="n")
 
         toolbar = ttk.Frame(self, style="TFrame")
         toolbar.pack(fill="x", padx=24, pady=(0, 10))
 
+        self._search_icon = icons.photo(toolbar, "search", 16, theme.MUTED)
+        search_icon = ttk.Label(toolbar, image=self._search_icon, style="Muted.TLabel")
+        search_icon.pack(side="left", padx=(0, 4))
         ttk.Label(toolbar, text="Search", style="Muted.TLabel").pack(side="left", padx=(0, 6))
         self.search_var = tk.StringVar()
-        self.search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=34)
+        self.search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=28)
         self.search_entry.pack(side="left")
         self.search_entry.bind("<Escape>", lambda _e: self._clear_search())
         self.search_var.trace_add("write", self._on_search)
@@ -58,11 +91,45 @@ class LibraryView(ttk.Frame):
         self.filter_chip = tk.Label(
             toolbar, text="", bg=theme.ACCENT_SOFT, fg=theme.ACCENT_HOVER,
             font=theme.font(8, "bold"), padx=9, pady=3, cursor="hand2",
+            bd=0, highlightthickness=0,
         )
         self.filter_chip.bind("<Button-1>", lambda _e: self.app.set_folder_filter(None))
 
-        self.play_all_button = ttk.Button(toolbar, text="Play all", command=self._play_all)
+        self.play_all_button = RoundButton(
+            toolbar, text="Play all",
+            icon=icons.photo(toolbar, "play", 14, theme.ICON),
+            command=self._play_all, kind="normal", surface=theme.BG, radius=8,
+        )
         self.play_all_button.pack(side="right")
+
+        self.edit_button = RoundButton(
+            toolbar, icon=icons.photo(toolbar, "edit", 16, theme.ICON),
+            command=self._edit_selected, kind="icon", surface=theme.BG, radius=8,
+        )
+        self.edit_button.pack(side="right", padx=(0, 6))
+        self.edit_button.state(["disabled"])
+
+        self.log_button = RoundButton(
+            toolbar, icon=icons.photo(toolbar, "terminal", 16, theme.ICON),
+            command=self.app.toggle_log_window, kind="icon",
+            surface=theme.BG, radius=8,
+        )
+        self.log_button.pack(side="right", padx=(0, 6))
+
+        self.direction_button = RoundButton(
+            toolbar, icon=icons.photo(toolbar, "arrow_up", 16, theme.ICON),
+            command=self._toggle_direction, kind="icon", surface=theme.BG,
+            radius=8,
+        )
+        self.direction_button.pack(side="right", padx=(0, 6))
+
+        self.sort_var = tk.StringVar(value=SORT_LABELS.get(self._sort_key, "Artist"))
+        self.sort_box = ttk.Combobox(
+            toolbar, textvariable=self.sort_var, state="readonly", width=11,
+            values=[label for _key, label in SORT_OPTIONS],
+        )
+        self.sort_box.pack(side="right")
+        self.sort_box.bind("<<ComboboxSelected>>", self._sort_choice_changed)
 
         self.scan_frame = ttk.Frame(self, style="TFrame")
         self.scan_progress = ttk.Progressbar(self.scan_frame, mode="indeterminate",
@@ -71,7 +138,7 @@ class LibraryView(ttk.Frame):
         self.scan_label = ttk.Label(self.scan_frame, text="", style="Muted.TLabel")
         self.scan_label.pack(side="left")
 
-        self.card = ttk.Frame(self, style="Card.TFrame")
+        self.card = ttk.Frame(self, style="Outlined.TFrame")
         self.card.pack(fill="both", expand=True, padx=24, pady=(0, 18))
         self.card.grid_rowconfigure(0, weight=1)
         self.card.grid_columnconfigure(0, weight=1)
@@ -118,6 +185,8 @@ class LibraryView(ttk.Frame):
         self.sort_label.pack(side="right")
 
         self.tree_frame.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._update_selection())
+        self._sync_sort_controls()
 
     # ------------------------------------------------------------------ data
     def refresh(self, preserve_scroll: bool = True) -> None:
@@ -163,16 +232,21 @@ class LibraryView(ttk.Frame):
             title = str(track.get("title", "")).casefold()
             artist = str(track.get("artist", "")).casefold()
             album = str(track.get("album", "")).casefold()
+            number = track.get("track_number") or 0
             if self._sort_key == "title":
                 return (title, artist)
             if self._sort_key == "artist":
-                return (artist, album, track.get("track_number") or 0, title)
+                return (artist, album, number, title)
             if self._sort_key == "album":
-                return (album, track.get("track_number") or 0, title)
+                return (album, number, title)
             if self._sort_key == "genre":
                 return (str(track.get("genre", "")).casefold(), artist, title)
+            if self._sort_key == "year":
+                return (int(track.get("year") or 0), artist, album, number, title)
+            if self._sort_key == "added":
+                return (float(track.get("added_at") or 0), artist, album, title)
             if self._sort_key == "time":
-                return (float(track.get("duration") or 0),)
+                return (float(track.get("duration") or 0), artist, title)
             return (title,)
 
         return sorted(tracks, key=key, reverse=not self._ascending)
@@ -183,8 +257,15 @@ class LibraryView(ttk.Frame):
         self._update_labels()
         self._update_empty_state()
         self._update_headings()
+        self._update_selection()
         if preserve_scroll:
-            self.after_idle(lambda: self.tree.yview_moveto(previous))
+            self.after_idle(lambda: self._restore_scroll(previous))
+
+    def _restore_scroll(self, previous: float) -> None:
+        try:
+            self.tree.yview_moveto(previous)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ render
     def _render_tree(self) -> None:
@@ -222,7 +303,7 @@ class LibraryView(ttk.Frame):
                          f"{formatting.duration_long(stats.get('seconds', 0))}"
                 )
             else:
-                self.subtitle_label.configure(text="Your music, all in one place")
+                self.subtitle_label.configure(text="")
 
         parts = [f"{visible:,} of {total:,} songs" if (self._search or folder)
                  else f"{total:,} songs"]
@@ -231,14 +312,16 @@ class LibraryView(ttk.Frame):
             parts.append(formatting.duration_long(shown_seconds))
         self.footer_label.configure(text="  \u00b7  ".join(parts))
 
+        label = SORT_LABELS.get(self._sort_key, self._sort_key.title())
         if self._sort_key == "time":
             direction = "shortest" if self._ascending else "longest"
-            self.sort_label.configure(text=f"Sorted by length ({direction} first)")
+        elif self._sort_key in {"year", "added"}:
+            direction = "oldest" if self._ascending else "newest"
         else:
             direction = "A\u2013Z" if self._ascending else "Z\u2013A"
-            self.sort_label.configure(
-                text=f"Sorted by {HEADINGS[self._sort_key].lower()} ({direction})"
-            )
+        self.sort_label.configure(
+            text=f"Sorted by {label.lower()} ({direction} first)"
+        )
 
     def _update_headings(self) -> None:
         for column in COLUMNS:
@@ -257,28 +340,35 @@ class LibraryView(ttk.Frame):
         holder = ttk.Frame(self.empty_frame, style="Card.TFrame")
         holder.place(relx=0.5, rely=0.46, anchor="center")
 
-        ttk.Label(holder, text="\u266b", style="Card.TLabel",
-                  font=theme.font(40)).pack(pady=(0, 12))
+        image = artwork.cover_photo(None, 72, self.empty_frame)
+        self._empty_photo = image
+        tk.Label(holder, image=image, bg=theme.PANEL, bd=0).pack(pady=(0, 12))
 
         if mode == "search":
             title = "No songs found"
-            message = "Try a different search, or clear the search box."
+            message = "Try another search."
             button_text, command = "Clear search", self._clear_search
         elif mode == "folder":
             title = "Nothing here yet"
-            message = "No audio files from this folder are in your library."
+            message = "No songs from this folder are in your library."
             button_text, command = "Show all songs", lambda: self.app.set_folder_filter(None)
         else:
             title = "Your library is empty"
-            message = ("Add any folder and MusicWrapper will find every audio file\n"
-                       "inside, including all subfolders.")
-            button_text, command = "Add a music folder", self.app.add_folder_dialog
+            message = "Add a folder to scan for music."
+            button_text, command = "Add a folder", self.app.add_folder_dialog
 
         ttk.Label(holder, text=title, style="CardTitle.TLabel").pack()
         ttk.Label(holder, text=message, style="CardMuted.TLabel",
                   justify="center").pack(pady=(7, 16))
-        ttk.Button(holder, text=button_text, command=command,
-                   style="Accent.TButton" if mode == "library" else "TButton").pack()
+        accent = mode == "library"
+        button = RoundButton(
+            holder, text=button_text,
+            icon=icons.photo(holder, "plus" if accent else "library", 14,
+                             theme.WHITE if accent else theme.ICON),
+            command=command, kind="accent" if accent else "normal",
+            surface=theme.PANEL, radius=8,
+        )
+        button.pack()
 
     def _update_empty_state(self) -> None:
         total = len(self._all_tracks)
@@ -295,12 +385,18 @@ class LibraryView(ttk.Frame):
             self.tree_frame.pack_forget()
             self.empty_frame.pack(fill="both", expand=True)
             self.play_all_button.state(["disabled"])
+            if mode == "library":
+                self.add_button.pack_forget()
+            elif not self.add_button.winfo_ismapped():
+                self.add_button.pack(side="right", anchor="n")
         else:
             self.empty_frame.pack_forget()
             self.tree_frame.pack(fill="both", expand=True)
             self.play_all_button.state(["!disabled"])
+            if not self.add_button.winfo_ismapped():
+                self.add_button.pack(side="right", anchor="n")
 
-    # ------------------------------------------------------------------ actions
+    # ------------------------------------------------------------------ sorting
     def _sort_by(self, column: str) -> None:
         if column == "num":
             return
@@ -309,7 +405,102 @@ class LibraryView(ttk.Frame):
         else:
             self._sort_key = column
             self._ascending = True
+        self._persist_sort()
+        self._sync_sort_controls()
         self._apply(preserve_scroll=False)
+
+    def _sort_choice_changed(self, _event=None) -> None:
+        label = self.sort_var.get()
+        key = next((k for k, text in SORT_OPTIONS if text == label), None)
+        if key is None:
+            return
+        if key != self._sort_key:
+            self._sort_key = key
+            self._ascending = True
+        self._persist_sort()
+        self._sync_sort_controls()
+        self._apply(preserve_scroll=False)
+
+    def _toggle_direction(self) -> None:
+        self._ascending = not self._ascending
+        self._persist_sort()
+        self._sync_sort_controls()
+        self._apply(preserve_scroll=False)
+
+    def _sync_sort_controls(self) -> None:
+        if not hasattr(self, "sort_var"):
+            return
+        label = SORT_LABELS.get(self._sort_key, "Artist")
+        if self.sort_var.get() != label:
+            self.sort_var.set(label)
+        name = "arrow_up" if self._ascending else "arrow_down"
+        self.direction_button.set_icon(
+            icons.photo(self.direction_button, name, 16, theme.ICON)
+        )
+
+    def _persist_sort(self) -> None:
+        try:
+            self.app.db.set_setting("library_sort", self._sort_key)
+            self.app.db.set_setting(
+                "library_sort_dir", "asc" if self._ascending else "desc"
+            )
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ selection
+    def selected_track(self) -> dict[str, Any] | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        try:
+            track_id = int(selection[0])
+        except (TypeError, ValueError):
+            return None
+        return next(
+            (track for track in self._visible if track.get("id") == track_id),
+            None,
+        )
+
+    def select_track(self, track_id: int) -> None:
+        iid = str(track_id)
+        if not self.tree.exists(iid):
+            return
+        self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        self.tree.see(iid)
+        self._update_selection()
+
+    def _update_selection(self) -> None:
+        if not hasattr(self, "edit_button"):
+            return
+        try:
+            enabled = bool(self.tree.selection())
+        except tk.TclError:
+            enabled = False
+        self.edit_button.state(["!disabled"] if enabled else ["disabled"])
+
+    def _edit_selected(self) -> None:
+        track = self.selected_track()
+        if track is None:
+            self.app.toast("Select a song to edit its metadata.")
+            return
+        self.app.edit_metadata(track)
+
+    def set_log_visible(self, visible: bool) -> None:
+        if not hasattr(self, "log_button"):
+            return
+        try:
+            self.log_button.set_kind("icon_active" if visible else "icon")
+            self.log_button.set_icon(
+                icons.photo(
+                    self.log_button, "terminal", 16,
+                    theme.ACCENT if visible else theme.ICON,
+                )
+            )
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ actions
 
     def _double_click(self, event) -> None:
         iid = self.tree.identify_row(event.y)
@@ -354,9 +545,18 @@ class LibraryView(ttk.Frame):
         track = next((t for t in self._visible if t["id"] == track_id), None)
         if not track:
             return
-        menu = tk.Menu(self, tearoff=0)
+        menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+                       activebackground=theme.SELECT, activeforeground=theme.TEXT,
+                       bd=1, relief="solid", font=theme.font(9))
         menu.add_command(label="Play", command=lambda: self._play_id(track_id))
         menu.add_command(label="Play next", command=lambda: self.app.play_next(track))
+        self._add_playlist_menu(menu, [track])
+        if len(self._visible) > 1:
+            self._add_playlist_menu(menu, list(self._visible), bulk=True)
+        menu.add_command(
+            label="Edit metadata\u2026",
+            command=lambda: self.app.edit_metadata(track),
+        )
         menu.add_separator()
         menu.add_command(label="Show in File Explorer",
                          command=lambda: self.app.reveal_path(track["path"]))
@@ -367,6 +567,37 @@ class LibraryView(ttk.Frame):
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def _add_playlist_menu(self, menu: tk.Menu, tracks: list[dict[str, Any]],
+                           bulk: bool = False) -> None:
+        if not tracks:
+            return
+        sub = tk.Menu(
+            menu, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+            activebackground=theme.SELECT, activeforeground=theme.TEXT,
+            bd=1, relief="solid", font=theme.font(9),
+        )
+        try:
+            playlists = self.app.db.playlists()
+        except Exception:
+            playlists = []
+        if playlists:
+            for item in playlists:
+                sub.add_command(
+                    label=str(item.get("name") or "Playlist"),
+                    command=(lambda pid=int(item["id"]), items=list(tracks):
+                             self.app.add_to_playlist(pid, items)),
+                )
+        else:
+            sub.add_command(label="No playlists yet", state="disabled")
+        sub.add_separator()
+        sub.add_command(
+            label="New playlist\u2026",
+            command=lambda items=list(tracks): self.app.create_playlist_with(items),
+        )
+        label = (f"Add all {len(tracks):,} shown to playlist"
+                 if bulk else "Add to playlist")
+        menu.add_cascade(label=label, menu=sub)
 
     def set_now_playing(self, track_id: int | None) -> None:
         old = self._playing_id
@@ -386,6 +617,15 @@ class LibraryView(ttk.Frame):
             if value_id == track_id:
                 tags.append("playing")
             self.tree.item(iid, values=values, tags=tuple(tags))
+
+    def destroy(self) -> None:
+        if self._search_after is not None:
+            try:
+                self.after_cancel(self._search_after)
+            except tk.TclError:
+                pass
+            self._search_after = None
+        super().destroy()
 
     def set_scan_status(self, text: str | None, active: bool) -> None:
         if active:

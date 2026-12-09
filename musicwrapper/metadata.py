@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from mutagen import File as MutagenFile
+from PIL import Image
 
 from . import config
 
@@ -21,6 +23,30 @@ try:  # pragma: no cover - platform dependent
     from mutagen.flac import Picture as FlacPicture
 except Exception:  # pragma: no cover
     FlacPicture = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - optional mutagen internals
+    from mutagen.mp4 import MP4, MP4Cover
+except Exception:  # pragma: no cover
+    MP4 = None  # type: ignore[assignment]
+    MP4Cover = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - optional mutagen internals
+    from mutagen.oggvorbis import OggVorbis
+    from mutagen.oggopus import OggOpus
+except Exception:  # pragma: no cover
+    OggVorbis = None  # type: ignore[assignment]
+    OggOpus = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - optional mutagen internals
+    from mutagen.asf import ASF
+except Exception:  # pragma: no cover
+    ASF = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - optional mutagen internals
+    from mutagen.id3 import APIC, ID3, PictureType, TALB, TCON, TDRC, TIT2, TPE1, TRCK
+except Exception:  # pragma: no cover
+    APIC = ID3 = PictureType = None  # type: ignore[assignment]
+    TALB = TCON = TDRC = TIT2 = TPE1 = TRCK = None  # type: ignore[assignment]
 
 _COVER_NAMES = ("cover", "folder", "front", "album", "artwork", "albumart", "cover_art")
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
@@ -290,6 +316,185 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
         "size": size,
         "mtime": mtime,
     }
+
+
+_IMAGE_MIME = {
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+}
+
+_ID3_FIELDS = {
+    "title": ("TIT2", TIT2),
+    "artist": ("TPE1", TPE1),
+    "album": ("TALB", TALB),
+    "genre": ("TCON", TCON),
+    "year": ("TDRC", TDRC),
+    "track_number": ("TRCK", TRCK),
+}
+
+_EASY_FIELDS = {
+    "title": ("title",),
+    "artist": ("artist",),
+    "album": ("album",),
+    "genre": ("genre",),
+    "year": ("date", "year"),
+    "track_number": ("tracknumber",),
+}
+
+
+def image_mime(data: bytes) -> tuple[str, str]:
+    """Return the MIME type and short Pillow format name for image bytes."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            fmt = str(image.format or "").lower()
+    except Exception as exc:
+        raise ValueError("That file is not a readable image.") from exc
+    mime = _IMAGE_MIME.get(fmt)
+    if not mime:
+        raise ValueError("Choose a JPEG, PNG, WEBP, GIF or BMP image.")
+    return mime, fmt
+
+
+def _cover_for_embedding(data: bytes) -> tuple[bytes, str]:
+    """Normalise artwork to JPEG/PNG, the formats players reliably support."""
+    mime, fmt = image_mime(data)
+    if fmt in {"jpeg", "jpg", "png"}:
+        return data, mime
+    with Image.open(io.BytesIO(data)) as source:
+        image = source.convert("RGB")
+    out = io.BytesIO()
+    image.save(out, format="JPEG", quality=90)
+    return out.getvalue(), "image/jpeg"
+
+
+def _write_cover(path: str, data: bytes | None) -> None:
+    """Replace or remove embedded cover art for the common tag formats."""
+    audio = MutagenFile(path)
+    if audio is None:
+        raise ValueError("This file type does not support editing cover art.")
+
+    if FlacPicture is not None and hasattr(audio, "add_picture"):
+        audio.clear_pictures()
+        if data is not None:
+            cover, mime = _cover_for_embedding(data)
+            audio.add_picture(
+                FlacPicture(data=cover, mime=mime, type=3, desc="Cover")
+            )
+        audio.save()
+        return
+
+    if MP4 is not None and isinstance(audio, MP4):
+        if data is None:
+            audio.pop("covr", None)
+        else:
+            cover, mime = _cover_for_embedding(data)
+            image_format = (
+                MP4Cover.FORMAT_PNG if mime == "image/png" else MP4Cover.FORMAT_JPEG
+            )
+            audio["covr"] = [MP4Cover(cover, imageformat=image_format)]
+        audio.save()
+        return
+
+    ogg_types = tuple(t for t in (OggVorbis, OggOpus) if t is not None)
+    if ogg_types and isinstance(audio, ogg_types):
+        if data is None:
+            audio.pop("metadata_block_picture", None)
+        else:
+            if FlacPicture is None:
+                raise ValueError("Cover art is not supported for this file type.")
+            cover, mime = _cover_for_embedding(data)
+            picture = FlacPicture(data=cover, mime=mime, type=3, desc="Cover")
+            audio["metadata_block_picture"] = [
+                base64.b64encode(picture.write()).decode("ascii")
+            ]
+        audio.save()
+        return
+
+    if ASF is not None and isinstance(audio, ASF):
+        if data is None:
+            audio.pop("WM/Picture", None)
+            audio.save()
+            return
+        raise ValueError("Adding cover art is not supported for WMA files.")
+
+    tags = getattr(audio, "tags", None)
+    if tags is None:
+        try:
+            audio.add_tags()
+        except Exception as exc:
+            raise ValueError("This file type does not support editing tags.") from exc
+        tags = getattr(audio, "tags", None)
+    if tags is None or not hasattr(tags, "delall"):
+        raise ValueError("Cover art is not supported for this file type.")
+
+    tags.delall("APIC")
+    if data is not None:
+        if APIC is None or PictureType is None:
+            raise ValueError("Cover art is not supported for this file type.")
+        cover, mime = _cover_for_embedding(data)
+        tags.add(
+            APIC(
+                encoding=3, mime=mime, type=PictureType.COVER_FRONT,
+                desc="Cover", data=cover,
+            )
+        )
+    audio.save()
+
+
+def write_track(path: str | os.PathLike[str], values: dict[str, Any],
+                art_data: bytes | None = None,
+                remove_art: bool = False) -> dict[str, Any]:
+    """Write editable tags to a file and return its refreshed metadata.
+
+    Text tags are written through mutagen's easy interface where available and
+    through raw ID3 frames for WAV/AIFF files.  Cover art is replaced or removed
+    only when requested.
+    """
+    path = os.path.normpath(os.path.abspath(str(path)))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+
+    if art_data is not None or remove_art:
+        _write_cover(path, None if remove_art else art_data)
+
+    audio = MutagenFile(path, easy=True)
+    if audio is None:
+        raise ValueError("This file type does not support editing tags.")
+    if audio.tags is None:
+        try:
+            audio.add_tags()
+        except Exception as exc:
+            raise ValueError("This file type does not support editing tags.") from exc
+    tags = getattr(audio, "tags", None)
+    if tags is None:
+        raise ValueError("This file type does not support editing tags.")
+
+    raw_id3 = ID3 is not None and isinstance(tags, ID3)
+    for field, keys in _EASY_FIELDS.items():
+        raw = str(values.get(field) or "").strip()
+        if raw_id3:
+            frame_id, frame_class = _ID3_FIELDS[field]
+            tags.delall(frame_id)
+            if field == "year":
+                tags.delall("TYER")
+            if raw and frame_class is not None:
+                tags.add(frame_class(encoding=3, text=[raw]))
+            continue
+        if raw:
+            tags[keys[0]] = raw
+        else:
+            for key in keys:
+                try:
+                    tags.pop(key, None)
+                except Exception:
+                    pass
+    audio.save()
+
+    return read_track(path)
 
 
 def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:

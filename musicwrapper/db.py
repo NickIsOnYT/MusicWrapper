@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import config
+from . import config, wrapped_config
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
@@ -49,6 +49,24 @@ CREATE TABLE IF NOT EXISTS settings (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS playlists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_tracks (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    playlist_id  INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+    track_id     INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    position     INTEGER NOT NULL DEFAULT 0,
+    added_at     REAL NOT NULL,
+    UNIQUE(playlist_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order
+    ON playlist_tracks(playlist_id, position);
 """
 
 
@@ -200,6 +218,164 @@ class Database:
             )
             self._conn.commit()
 
+    # ------------------------------------------------------------------ playlists
+    def playlists(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT p.id, p.name, p.created_at, p.updated_at,
+                          (SELECT COUNT(*) FROM playlist_tracks pt
+                            WHERE pt.playlist_id = p.id) AS track_count
+                   FROM playlists p
+                   ORDER BY p.name COLLATE NOCASE, p.id"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_playlist(self, playlist_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT p.id, p.name, p.created_at, p.updated_at,
+                          (SELECT COUNT(*) FROM playlist_tracks pt
+                            WHERE pt.playlist_id = p.id) AS track_count
+                   FROM playlists p WHERE p.id=?""",
+                (int(playlist_id),),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_playlist(self, name: str) -> int:
+        name = str(name or "").strip() or "New playlist"
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO playlists (name, created_at, updated_at) VALUES (?, ?, ?)",
+                (name, now, now),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def rename_playlist(self, playlist_id: int, name: str) -> bool:
+        name = str(name or "").strip()
+        if not name:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE playlists SET name=?, updated_at=? WHERE id=?",
+                (name, time.time(), int(playlist_id)),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def delete_playlist(self, playlist_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM playlists WHERE id=?", (int(playlist_id),)
+            )
+            self._conn.commit()
+
+    def playlist_tracks(self, playlist_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT t.*
+                   FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+                   WHERE pt.playlist_id = ?
+                   ORDER BY pt.position, pt.id""",
+                (int(playlist_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_to_playlist(self, playlist_id: int, track_id: int) -> bool:
+        """Append a track once; returns False if it is already there."""
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM playlists WHERE id=?", (int(playlist_id),)
+            ).fetchone()
+            if not exists:
+                return False
+            duplicate = self._conn.execute(
+                "SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
+                (int(playlist_id), int(track_id)),
+            ).fetchone()
+            if duplicate:
+                return False
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(position), -1) AS last FROM playlist_tracks "
+                "WHERE playlist_id=?",
+                (int(playlist_id),),
+            ).fetchone()
+            position = int(row["last"] if row else -1) + 1
+            self._conn.execute(
+                """INSERT INTO playlist_tracks
+                   (playlist_id, track_id, position, added_at) VALUES (?, ?, ?, ?)""",
+                (int(playlist_id), int(track_id), position, time.time()),
+            )
+            self._conn.execute(
+                "UPDATE playlists SET updated_at=? WHERE id=?",
+                (time.time(), int(playlist_id)),
+            )
+            self._conn.commit()
+        return True
+
+    def remove_from_playlist(self, playlist_id: int, track_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
+                (int(playlist_id), int(track_id)),
+            )
+            if cur.rowcount:
+                self._normalise_playlist(int(playlist_id))
+                self._conn.execute(
+                    "UPDATE playlists SET updated_at=? WHERE id=?",
+                    (time.time(), int(playlist_id)),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def move_playlist_track(self, playlist_id: int, track_id: int,
+                            direction: int) -> bool:
+        """Move a track up (-1) or down (+1) inside its playlist."""
+        if not direction:
+            return False
+        step = -1 if direction < 0 else 1
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_id FROM playlist_tracks WHERE playlist_id=? "
+                "ORDER BY position, id",
+                (int(playlist_id),),
+            ).fetchall()
+            ids = [int(r["track_id"]) for r in rows]
+            try:
+                index = ids.index(int(track_id))
+            except ValueError:
+                return False
+            target = index + step
+            if target < 0 or target >= len(ids):
+                return False
+            ids[index], ids[target] = ids[target], ids[index]
+            for position, value in enumerate(ids):
+                self._conn.execute(
+                    "UPDATE playlist_tracks SET position=? "
+                    "WHERE playlist_id=? AND track_id=?",
+                    (position, int(playlist_id), value),
+                )
+            self._conn.execute(
+                "UPDATE playlists SET updated_at=? WHERE id=?",
+                (time.time(), int(playlist_id)),
+            )
+            self._conn.commit()
+        return True
+
+    def _normalise_playlist(self, playlist_id: int) -> None:
+        rows = self._conn.execute(
+            "SELECT track_id FROM playlist_tracks WHERE playlist_id=? "
+            "ORDER BY position, id",
+            (int(playlist_id),),
+        ).fetchall()
+        for position, row in enumerate(rows):
+            self._conn.execute(
+                "UPDATE playlist_tracks SET position=? "
+                "WHERE playlist_id=? AND track_id=?",
+                (position, int(playlist_id), int(row["track_id"])),
+            )
+
     # ------------------------------------------------------------------ history
     def add_play(self, track_id: int, started_at: float | None = None) -> int:
         with self._lock:
@@ -226,16 +402,22 @@ class Database:
             self._conn.commit()
 
     def play_years(self) -> list[int]:
+        settings = wrapped_config.load(self)
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT DISTINCT CAST(strftime('%Y', started_at, 'unixepoch', 'localtime') AS INTEGER) AS y
-                   FROM plays ORDER BY y DESC"""
-            ).fetchall()
-        return [int(r["y"]) for r in rows if r["y"] is not None]
+            rows = self._conn.execute("SELECT started_at FROM plays").fetchall()
+        years = {
+            year
+            for row in rows
+            if (year := wrapped_config.year_for(float(row["started_at"]), settings))
+            is not None
+        }
+        return sorted(years, reverse=True)
 
     def wrapped_stats(self, year: int) -> dict[str, Any]:
-        start = datetime(year, 1, 1).timestamp()
-        end = datetime(year + 1, 1, 1).timestamp()
+        settings = wrapped_config.load(self)
+        start_dt, stop_dt = wrapped_config.bounds(year, settings)
+        start = start_dt.timestamp()
+        end = stop_dt.timestamp()
         params = (start, end)
         with self._lock:
             c = self._conn

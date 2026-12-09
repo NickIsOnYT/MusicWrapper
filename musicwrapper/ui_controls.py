@@ -1,17 +1,202 @@
-"""Small scroll container and a plain status toast."""
+"""Scroll container, rounded button and a plain status toast."""
 from __future__ import annotations
 
+import math
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 
 from . import theme
 
 
+class RoundButton(tk.Canvas):
+    """A flat button with rounded corners (never a pill or a circle)."""
+
+    def __init__(self, master: tk.Misc, text: str = "", icon=None,
+                 command=None, kind: str = "normal",
+                 surface: str = theme.PANEL, radius: int = 8,
+                 font=None):
+        self._text = text
+        self._icon = icon
+        self._command = command
+        self._kind = kind
+        self._surface = surface
+        self._radius = radius
+        self._font = tkfont.Font(font=font or theme.font(9))
+        self._hover = False
+        self._pressed = False
+        self._disabled = False
+        self._size = self._measure()
+        super().__init__(
+            master, width=self._size[0], height=self._size[1], bg=surface,
+            highlightthickness=0, bd=0, takefocus=1, cursor="hand2",
+        )
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Key-space>", lambda _e: self._invoke())
+        self.bind("<Return>", lambda _e: self._invoke())
+        self._draw()
+
+    # ------------------------------------------------------------------ sizing
+    def _measure(self) -> tuple[int, int]:
+        text_w = self._font.measure(self._text) if self._text else 0
+        text_h = self._font.metrics("linespace") if self._text else 0
+        icon_w = self._icon.width() if self._icon is not None else 0
+        icon_h = self._icon.height() if self._icon is not None else 0
+        icon_style = self._kind.startswith("icon")
+        pad_x = 7 if icon_style else 12
+        pad_y = 6
+        gap = 6 if (self._text and self._icon is not None) else 0
+        width = pad_x * 2 + text_w + icon_w + gap
+        height = max(text_h, icon_h, 18) + pad_y * 2
+        return max(width, height), height
+
+    def _round_points(self, x1: float, y1: float, x2: float, y2: float,
+                      radius: float) -> list[float]:
+        """Exact rounded-rectangle outline built from four quarter circles."""
+        steps = 6
+        corners = (
+            (x1 + radius, y1 + radius, 180.0, 270.0),
+            (x2 - radius, y1 + radius, 270.0, 360.0),
+            (x2 - radius, y2 - radius, 0.0, 90.0),
+            (x1 + radius, y2 - radius, 90.0, 180.0),
+        )
+        points: list[float] = []
+        for cx, cy, start, end in corners:
+            for step in range(steps + 1):
+                angle = math.radians(start + (end - start) * step / steps)
+                points.extend((cx + radius * math.cos(angle),
+                               cy + radius * math.sin(angle)))
+        return points
+
+    # ------------------------------------------------------------------ drawing
+    def _colors(self) -> tuple[str, str, str]:
+        if self._disabled:
+            if self._kind == "accent":
+                return theme.mix(theme.ACCENT, theme.PANEL, 0.62), theme.mix(
+                    theme.ACCENT, theme.PANEL, 0.62
+                ), theme.WHITE
+            return theme.BUTTON_DISABLED, theme.BUTTON_DISABLED, theme.FAINT
+        if self._kind == "accent":
+            base, hover, pressed = theme.ACCENT, theme.ACCENT_HOVER, theme.ACCENT_HOVER
+            foreground, border = theme.WHITE, theme.ACCENT
+        elif self._kind == "tool":
+            base, hover, pressed = theme.SIDEBAR, theme.BUTTON_HOVER, theme.BUTTON_PRESSED
+            foreground, border = theme.TEXT_SOFT, theme.SIDEBAR
+        elif self._kind == "icon":
+            base, hover, pressed = self._surface, theme.BUTTON_HOVER, theme.BUTTON_PRESSED
+            foreground, border = theme.ICON, self._surface
+        elif self._kind == "icon_active":
+            base = hover = pressed = theme.ACCENT_SOFT
+            foreground, border = theme.ACCENT_HOVER, theme.ACCENT_SOFT
+        else:
+            base, hover, pressed = theme.BUTTON_BG, theme.BUTTON_HOVER, theme.BUTTON_PRESSED
+            foreground, border = theme.TEXT, theme.BORDER
+        fill = pressed if self._pressed else (hover if self._hover else base)
+        return fill, border, foreground
+
+    def _draw(self) -> None:
+        self.delete("all")
+        width, height = self._size
+        if width <= 2 or height <= 2:
+            return
+        fill, border, foreground = self._colors()
+        radius = min(self._radius, (width - 2) / 2, (height - 2) / 2)
+        points = self._round_points(1, 1, width - 1, height - 1, radius)
+        self.create_polygon(points, fill=fill, outline=border, width=1)
+
+        text_w = self._font.measure(self._text) if self._text else 0
+        icon_w = self._icon.width() if self._icon is not None else 0
+        gap = 6 if (self._text and self._icon is not None) else 0
+        content_w = text_w + icon_w + gap
+        start = (width - content_w) / 2
+        center_y = height / 2
+        if self._icon is not None:
+            self.create_image(start + icon_w / 2, center_y, image=self._icon)
+        if self._text:
+            self.create_text(
+                start + icon_w + gap, center_y, text=self._text, anchor="w",
+                fill=foreground, font=self._font,
+            )
+
+    # ------------------------------------------------------------------ public
+    def set_icon(self, icon) -> None:
+        self._icon = icon
+        self._size = self._measure()
+        self.configure(width=self._size[0], height=self._size[1])
+        self._draw()
+
+    def set_kind(self, kind: str) -> None:
+        self._kind = kind
+        self._draw()
+
+    def state(self, states=None):
+        if states is None:
+            return ("disabled",) if self._disabled else ()
+        if isinstance(states, str):
+            states = [states]
+        for flag in states:
+            if flag == "disabled":
+                self._disabled = True
+            elif flag == "!disabled":
+                self._disabled = False
+        self.configure(cursor="arrow" if self._disabled else "hand2")
+        self._draw()
+        return ()
+
+    def instate(self, states) -> bool:
+        if isinstance(states, str):
+            states = [states]
+        for flag in states:
+            if flag == "disabled" and self._disabled:
+                return True
+            if flag == "!disabled" and not self._disabled:
+                return True
+        return False
+
+    def invoke(self) -> None:
+        self._invoke()
+
+    # ------------------------------------------------------------------ events
+    def _on_press(self, _event=None):
+        if self._disabled:
+            return "break"
+        self._pressed = True
+        self._draw()
+        return "break"
+
+    def _on_release(self, event=None):
+        was_pressed = self._pressed
+        self._pressed = False
+        self._draw()
+        if was_pressed and not self._disabled and event is not None:
+            if 0 <= event.x <= self._size[0] and 0 <= event.y <= self._size[1]:
+                self._invoke()
+        return "break"
+
+    def _invoke(self) -> None:
+        if not self._disabled and self._command is not None:
+            self._command()
+
+    def _on_enter(self, _event=None):
+        if not self._disabled:
+            self._hover = True
+            self._draw()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._pressed = False
+        self._draw()
+
+
 class ScrollFrame(ttk.Frame):
     """A vertically scrollable frame with a standard scrollbar."""
 
-    def __init__(self, master: tk.Misc, bg: str = theme.BG):
+    def __init__(self, master: tk.Misc, bg: str | None = None):
         super().__init__(master, style="TFrame")
+        bg = bg or theme.BG
         self._bg = bg
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0, takefocus=0)
         self.inner = tk.Frame(self.canvas, bg=bg)
@@ -57,8 +242,9 @@ class Toast(tk.Label):
     """A short-lived, flat status message."""
 
     def __init__(self, master: tk.Misc, bottom_offset: int = 100):
-        super().__init__(master, text="", bg="#333333", fg="#FFFFFF",
-                         font=theme.font(9), padx=14, pady=7, bd=0)
+        super().__init__(master, text="", bg=theme.TOAST_BG, fg=theme.TOAST_FG,
+                         font=theme.font(9), padx=14, pady=7, bd=0,
+                         highlightthickness=0)
         self._bottom_offset = bottom_offset
         self._after: str | None = None
         self._visible = False
@@ -78,4 +264,16 @@ class Toast(tk.Label):
     def hide(self) -> None:
         self._after = None
         self._visible = False
-        self.place_forget()
+        try:
+            self.place_forget()
+        except tk.TclError:
+            pass
+
+    def destroy(self) -> None:
+        if self._after is not None:
+            try:
+                self.after_cancel(self._after)
+            except tk.TclError:
+                pass
+            self._after = None
+        super().destroy()

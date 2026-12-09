@@ -1,4 +1,4 @@
-"""Main window: wiring between the library, player, wrapped view and storage."""
+"""Main window: wiring between the library, player, Wrapped and storage."""
 from __future__ import annotations
 
 import logging
@@ -13,29 +13,40 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any
 
-from . import artwork, config, metadata, theme
+from . import artwork, config, metadata, theme, win_theme, wrapped_config
 from .db import Database
+from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .ui_controls import Toast
-from .ui_dialogs import ask_confirm
+from .ui_dialogs import ask_confirm, ask_string
+from .ui_menu import MenuBar
+from .ui_metadata import MetadataDialog
 from .views.library import LibraryView
 from .views.player_bar import PlayerBar
+from .views.player_screen import PlayerScreen
 from .views.sidebar import Sidebar
-from .views.wrapped import WrappedView
+from .windows import SettingsWindow, WrappedWindow
 
 log = logging.getLogger("musicwrapper")
+
+LIGHT_THEME = "light"
 
 
 class MusicWrapperApp:
     def __init__(self) -> None:
+        log_bus()
+        self.db = Database()
+        saved_theme = self.db.get_setting("theme", LIGHT_THEME) or LIGHT_THEME
+        theme.set_mode(saved_theme)
+        win_theme.prepare_app_mode(theme.MODE)
+
         self.root = tk.Tk()
         self.root.title(config.APP_NAME)
-        self.root.configure(bg=theme.BG)
         self.root.minsize(980, 620)
         theme.init(self.root)
+        self.root.configure(bg=theme.BG)
         theme.apply_ttk(self.root)
 
-        self.db = Database()
         self.folder_filter: str | None = None
         self.scanning = False
         self._scan_thread: threading.Thread | None = None
@@ -44,6 +55,13 @@ class MusicWrapperApp:
         self._scan_after: str | None = None
         self._closing = False
         self._tick_after: str | None = None
+        self._theme_after: str | None = None
+        self._wrapped_popup_after: str | None = None
+        self.settings_window: SettingsWindow | None = None
+        self.wrapped_window: WrappedWindow | None = None
+        self.log_window: LogWindow | None = None
+        self.metadata_dialog: MetadataDialog | None = None
+        self.player_screen: PlayerScreen | None = None
 
         self.player: Player | None = None
         self.player_error = ""
@@ -59,21 +77,22 @@ class MusicWrapperApp:
             log.warning("Playback unavailable: %s", exc)
 
         self._setup_window()
-        self._build_menu()
         self._build()
         self._bind_keys()
+        self._sync_log_button()
 
-        if self.player is not None:
-            self.player_bar.set_volume(self.player.volume)
-            self.player_bar.set_shuffle(self.player.shuffle)
-            self.player_bar.set_repeat(self.player.repeat)
-        else:
-            self.player_bar.set_error("Install VLC to enable playback")
-
+        self._apply_player_state()
         self.refresh_sidebar()
         self.library_view.refresh(preserve_scroll=False)
         self._update_title()
+        self.root.update_idletasks()
+        win_theme.apply_window(self.root)
         self._tick()
+        self._wrapped_popup_after = self.root.after(4000, self._check_wrapped_popup)
+        # Re-apply once the window is actually mapped; some Windows versions
+        # ignore DWM attributes set before the first show.
+        self.root.after(120, self._apply_native_window_theme)
+        self.root.after(250, self._restore_log_window)
 
     # ------------------------------------------------------------------ window
     def _setup_window(self) -> None:
@@ -114,49 +133,53 @@ class MusicWrapperApp:
         except Exception:
             pass
 
-    def _build_menu(self) -> None:
-        menubar = tk.Menu(self.root)
-
-        file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="Add folder\u2026", accelerator="Ctrl+O",
-                              command=self.add_folder_dialog)
-        file_menu.add_command(label="Rescan all folders", command=self.rescan_all)
-        file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self.close)
-        menubar.add_cascade(label="File", menu=file_menu)
-
-        playback = tk.Menu(menubar, tearoff=0)
-        playback.add_command(label="Play / Pause", accelerator="Space",
-                             command=self._toggle_playback)
-        playback.add_command(label="Previous", accelerator="Ctrl+Left",
-                             command=lambda: self._skip(-1))
-        playback.add_command(label="Next", accelerator="Ctrl+Right",
-                             command=lambda: self._skip(1))
-        playback.add_separator()
-        playback.add_command(label="Shuffle", command=self._toggle_shuffle)
-        playback.add_command(label="Repeat", command=self._cycle_repeat)
-        menubar.add_cascade(label="Playback", menu=playback)
-
-        view = tk.Menu(menubar, tearoff=0)
-        view.add_command(label="Library", accelerator="Ctrl+1",
-                         command=lambda: self.show_view("library"))
-        view.add_command(label="Wrapped", accelerator="Ctrl+2",
-                         command=lambda: self.show_view("wrapped"))
-        view.add_separator()
-        view.add_command(label="Find in library\u2026", accelerator="Ctrl+F",
-                         command=self.focus_search)
-        menubar.add_cascade(label="View", menu=view)
-
-        help_menu = tk.Menu(menubar, tearoff=0)
-        help_menu.add_command(label="About MusicWrapper", command=self._about)
-        menubar.add_cascade(label="Help", menu=help_menu)
-
-        self.root.configure(menu=menubar)
+    def _build_menu(self, master: tk.Misc) -> MenuBar:
+        menus = [
+            ("File", [
+                ("Add folder\u2026", self.add_folder_dialog, "Ctrl+O"),
+                ("Rescan all folders", self.rescan_all, ""),
+                ("Edit metadata\u2026", self.edit_selected_metadata, "F2"),
+                None,
+                ("Exit", self.close, ""),
+            ]),
+            ("Playback", [
+                ("Play / Pause", self._toggle_playback, "Space"),
+                ("Previous", lambda: self._skip(-1), "Ctrl+Left"),
+                ("Next", lambda: self._skip(1), "Ctrl+Right"),
+                None,
+                ("Shuffle", self._toggle_shuffle, ""),
+                ("Repeat", self._cycle_repeat, ""),
+            ]),
+            ("View", [
+                ("Library", lambda: self.show_view("library"), "Ctrl+1"),
+                ("Player screen", self.toggle_player_screen, "Ctrl+4"),
+                ("Wrapped\u2026", lambda: self.show_view("wrapped"), "Ctrl+2"),
+                ("Settings\u2026", lambda: self.show_view("settings"), "Ctrl+3"),
+                None,
+                ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
+                None,
+                ("Find in library\u2026", self.focus_search, "Ctrl+F"),
+            ]),
+            ("Help", [
+                ("About MusicWrapper", self._about, ""),
+            ]),
+        ]
+        return MenuBar(master, menus)
 
     def _build(self) -> None:
-        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_rowconfigure(0, weight=0)
+        self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
-        outer = tk.Frame(self.root, bg=theme.BG)
+
+        self.menu_bar = self._build_menu(self.root)
+        self.menu_bar.grid(row=0, column=0, sticky="ew")
+
+        self.stage = tk.Frame(self.root, bg=theme.BG)
+        self.stage.grid(row=1, column=0, sticky="nsew")
+        self.stage.grid_rowconfigure(0, weight=1)
+        self.stage.grid_columnconfigure(0, weight=1)
+
+        outer = tk.Frame(self.stage, bg=theme.BG)
         outer.grid(row=0, column=0, sticky="nsew")
         outer.grid_rowconfigure(0, weight=1)
         outer.grid_columnconfigure(1, weight=1)
@@ -169,16 +192,13 @@ class MusicWrapperApp:
         main.grid_rowconfigure(0, weight=1)
         main.grid_columnconfigure(0, weight=1)
         self.library_view = LibraryView(main, self)
-        self.wrapped_view = WrappedView(main, self)
-        for view_frame in (self.library_view, self.wrapped_view):
-            view_frame.grid(row=0, column=0, sticky="nsew")
-        self.library_view.tkraise()
+        self.library_view.grid(row=0, column=0, sticky="nsew")
 
-        self.player_bar = PlayerBar(self.root, self)
+        self.player_bar = PlayerBar(self.stage, self)
         self.player_bar.grid(row=1, column=0, sticky="ew")
 
+        self.player_screen = None
         self.toast_widget = Toast(self.root, bottom_offset=116)
-        self.sidebar.set_active_view("library")
         self.sidebar.refresh_folders(self.db.folders())
 
     def _bind_keys(self) -> None:
@@ -189,6 +209,11 @@ class MusicWrapperApp:
         self.root.bind("<Control-Left>", lambda _e: self._skip(-1))
         self.root.bind("<Control-Key-1>", lambda _e: self.show_view("library"))
         self.root.bind("<Control-Key-2>", lambda _e: self.show_view("wrapped"))
+        self.root.bind("<Control-Key-3>", lambda _e: self.show_view("settings"))
+        self.root.bind("<Control-Key-4>", lambda _e: self.toggle_player_screen())
+        self.root.bind("<Escape>", self._key_escape)
+        self.root.bind("<F2>", lambda _e: self.edit_selected_metadata())
+        self.root.bind("<Control-Shift-Key-L>", lambda _e: self.toggle_log_window())
 
     def _text_focus(self) -> bool:
         widget = self.root.focus_get()
@@ -201,6 +226,13 @@ class MusicWrapperApp:
             return None
         self._toggle_playback()
         return "break"
+
+    def _key_escape(self, _event=None):
+        screen = self._screen()
+        if screen is not None and screen.winfo_ismapped():
+            self.hide_player_screen()
+            return "break"
+        return None
 
     def _toggle_playback(self) -> None:
         if self.player is not None:
@@ -231,8 +263,7 @@ class MusicWrapperApp:
     def _about(self) -> None:
         messagebox.showinfo(
             f"About {config.APP_NAME}",
-            f"{config.APP_NAME} {config.VERSION}\n"
-            f"{config.APP_TAGLINE}\n\n"
+            f"{config.APP_NAME} {config.VERSION}\n\n"
             f"Data folder:\n{config.DATA_DIR}",
             parent=self.root,
         )
@@ -240,11 +271,366 @@ class MusicWrapperApp:
     # ------------------------------------------------------------------ views
     def show_view(self, name: str) -> None:
         if name == "wrapped":
-            self.wrapped_view.refresh()
-            self.wrapped_view.tkraise()
+            self.show_wrapped()
+        elif name == "settings":
+            self.show_settings()
         else:
-            self.library_view.tkraise()
-        self.sidebar.set_active_view(name)
+            self.show_library()
+
+    def show_library(self) -> None:
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ player screen
+    def _screen(self) -> PlayerScreen | None:
+        screen = self.player_screen
+        if screen is None:
+            return None
+        try:
+            return screen if screen.winfo_exists() else None
+        except tk.TclError:
+            return None
+
+    def show_player_screen(self, playlist_id: int | None = None) -> None:
+        screen = self._screen()
+        if screen is None:
+            screen = PlayerScreen(self.stage, self)
+            self.player_screen = screen
+        screen.place(relx=0, rely=0, relwidth=1, relheight=1)
+        screen.tkraise()
+        if playlist_id is not None:
+            screen.select_playlist(playlist_id)
+        else:
+            screen.refresh_playlists()
+        self.player_bar.set_expanded(True)
+        self._apply_player_state()
+        self.show_library()
+        screen.focus_set()
+
+    def hide_player_screen(self) -> None:
+        screen = self._screen()
+        if screen is not None:
+            try:
+                screen.place_forget()
+            except tk.TclError:
+                pass
+        try:
+            self.player_bar.set_expanded(False)
+        except tk.TclError:
+            pass
+
+    def toggle_player_screen(self) -> None:
+        screen = self._screen()
+        try:
+            expanded = bool(screen is not None and screen.winfo_ismapped())
+        except tk.TclError:
+            expanded = False
+        if expanded:
+            self.hide_player_screen()
+        else:
+            self.show_player_screen()
+
+    def show_settings(self, tab: int | None = None, geometry: str | None = None,
+                      focus: bool = True) -> None:
+        window = self.settings_window
+        if window is not None and window.winfo_exists():
+            if tab is not None:
+                window.view.select_tab(tab)
+            window.deiconify()
+            window.lift()
+            if focus:
+                window.focus_force()
+            return
+        self.settings_window = SettingsWindow(
+            self, tab=tab or 0, geometry=geometry, focus=focus
+        )
+
+    def show_wrapped(self, year: int | None = None, geometry: str | None = None,
+                     focus: bool = True) -> None:
+        window = self.wrapped_window
+        if window is not None and window.winfo_exists():
+            if year is not None:
+                try:
+                    window.view._year = int(year)
+                except (TypeError, ValueError):
+                    pass
+            window.view.mark_dirty()
+            window.view.refresh(force=True)
+            window.deiconify()
+            window.lift()
+            if focus:
+                window.focus_force()
+            return
+        self.wrapped_window = WrappedWindow(
+            self, year=year, geometry=geometry, focus=focus
+        )
+
+    def _window_closed(self, window: tk.Misc) -> None:
+        if window is self.settings_window:
+            self.settings_window = None
+        elif window is self.wrapped_window:
+            self.wrapped_window = None
+        elif window is self.log_window:
+            self.log_window = None
+            try:
+                self.db.set_setting("show_log", "0")
+            except Exception:
+                pass
+            self._sync_log_button()
+
+    def wrapped_settings_changed(self) -> None:
+        self.mark_wrapped_dirty()
+        window = self.wrapped_window
+        if window is not None and window.winfo_exists():
+            window.view.mark_dirty()
+            window.view.refresh(force=True)
+
+    def mark_wrapped_dirty(self) -> None:
+        window = self.wrapped_window
+        if window is not None and window.winfo_exists():
+            window.view.mark_dirty()
+
+    # ------------------------------------------------------------------ debug log
+    def _sync_log_button(self) -> None:
+        visible = bool(
+            self.log_window is not None and self.log_window.winfo_exists()
+        )
+        try:
+            self.library_view.set_log_visible(visible)
+        except Exception:
+            pass
+
+    def show_log_window(self, geometry: str | None = None, focus: bool = True,
+                        level: int | None = None) -> None:
+        window = self.log_window
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            if focus:
+                window.focus_force()
+        else:
+            self.log_window = LogWindow(
+                self, geometry=geometry, focus=focus, level=level
+            )
+        try:
+            self.db.set_setting("show_log", "1")
+        except Exception:
+            pass
+        self._sync_log_button()
+
+    def toggle_log_window(self) -> None:
+        window = self.log_window
+        if window is not None and window.winfo_exists():
+            self.close_log_window(window)
+        else:
+            self.show_log_window()
+
+    def close_log_window(self, window: tk.Misc | None = None) -> None:
+        window = window or self.log_window
+        if window is not None and window.winfo_exists():
+            try:
+                self.db.set_setting("log_geometry", window.geometry())
+            except Exception:
+                pass
+        self.log_window = None
+        try:
+            self.db.set_setting("show_log", "0")
+        except Exception:
+            pass
+        self._sync_log_button()
+        if window is not None:
+            try:
+                if window.winfo_exists():
+                    window.destroy()
+            except tk.TclError:
+                pass
+
+    def _restore_log_window(self) -> None:
+        if self._closing:
+            return
+        try:
+            if (self.db.get_setting("show_log", "0") or "0") == "1":
+                self.show_log_window(
+                    geometry=self.db.get_setting("log_geometry"), focus=False
+                )
+        except Exception:
+            log.exception("Could not restore the debug log window")
+
+    # ------------------------------------------------------------------ metadata
+    def edit_selected_metadata(self) -> None:
+        track = self.library_view.selected_track()
+        if track is None:
+            self.toast("Select a song to edit its metadata.")
+            return
+        self.edit_metadata(track)
+
+    def edit_metadata(self, track: dict[str, Any]) -> None:
+        dialog = self.metadata_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.deiconify()
+            dialog.lift()
+            dialog.focus_force()
+            return
+        self.metadata_dialog = MetadataDialog(
+            self.root, track,
+            lambda values, art, remove: self._save_metadata(
+                track, values, art, remove
+            ),
+        )
+
+    def _save_metadata(self, track: dict[str, Any], values: dict[str, Any],
+                       art_data: bytes | None, remove_art: bool) -> str | None:
+        try:
+            updated = metadata.write_track(
+                str(track.get("path") or ""), values,
+                art_data=art_data, remove_art=remove_art,
+            )
+            new_id = self.db.upsert_track(updated)
+        except Exception as exc:
+            log.exception("Could not save metadata for %s", track.get("path"))
+            return f"Could not save metadata:\n{exc}"
+
+        updated["id"] = new_id
+        self._replace_track_metadata(track.get("id"), updated, new_id)
+        self.library_view.refresh(preserve_scroll=True)
+        self.library_view.select_track(new_id)
+        self.refresh_sidebar()
+        self.mark_wrapped_dirty()
+        title = updated.get("title") or "song"
+        self.toast(f"Updated metadata for \u201c{title}\u201d.")
+        return None
+
+    def _replace_track_metadata(self, old_id: Any, updated: dict[str, Any],
+                                new_id: int) -> None:
+        player = self.player
+        if player is None:
+            return
+        if player.current and player.current.get("id") == old_id:
+            player.current = dict(updated)
+            self.player_bar.set_track(player.current)
+            screen = self._screen()
+            if screen is not None:
+                screen.set_track(player.current)
+            self._update_title()
+        for index, item in enumerate(player.queue):
+            if item.get("id") == old_id:
+                player.queue[index] = dict(updated)
+
+    # ------------------------------------------------------------------ theme
+    def set_theme_mode(self, mode: str) -> None:
+        mode = theme.set_mode(mode)
+        self.db.set_setting("theme", mode)
+        win_theme.prepare_app_mode(mode)
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def _rebuild_ui(self) -> None:
+        self._theme_after = None
+        if self._closing:
+            return
+
+        search = self.library_view.search_var.get()
+        sort_key = self.library_view._sort_key
+        ascending = self.library_view._ascending
+        scan_text = None
+        if self.scanning:
+            try:
+                scan_text = self.library_view.scan_label.cget("text")
+            except tk.TclError:
+                scan_text = "Scanning\u2026"
+
+        settings_open = bool(
+            self.settings_window is not None
+            and self.settings_window.winfo_exists()
+        )
+        settings_geometry = self.settings_window.geometry() if settings_open else None
+        settings_tab = self.settings_window.view.selected_tab() if settings_open else 0
+        wrapped_open = bool(
+            self.wrapped_window is not None
+            and self.wrapped_window.winfo_exists()
+        )
+        wrapped_geometry = self.wrapped_window.geometry() if wrapped_open else None
+        wrapped_year = self.wrapped_window.view._year if wrapped_open else None
+        log_open = bool(
+            self.log_window is not None and self.log_window.winfo_exists()
+        )
+        log_geometry = self.log_window.geometry() if log_open else None
+        log_level = self.log_window._threshold() if log_open else None
+        screen = self._screen()
+        player_expanded = bool(screen is not None and screen.winfo_ismapped())
+        playlist_id = screen.selected_playlist_id() if player_expanded else None
+
+        for child in list(self.root.winfo_children()):
+            child.destroy()
+        self.settings_window = None
+        self.wrapped_window = None
+        self.log_window = None
+        self.metadata_dialog = None
+        self.player_screen = None
+        self.root.configure(bg=theme.BG)
+        theme.apply_ttk(self.root)
+        self._build()
+        self._apply_player_state()
+        self.refresh_sidebar()
+
+        self.library_view._sort_key = sort_key
+        self.library_view._ascending = ascending
+        self.library_view._sync_sort_controls()
+        if search:
+            self.library_view.set_search_text(search)
+        else:
+            self.library_view._apply(preserve_scroll=False)
+        if scan_text is not None:
+            self.library_view.set_scan_status(scan_text, True)
+        self.root.update_idletasks()
+        win_theme.apply_window(self.root)
+        if settings_open:
+            self.show_settings(tab=settings_tab, geometry=settings_geometry,
+                               focus=False)
+        if wrapped_open:
+            self.show_wrapped(year=wrapped_year, geometry=wrapped_geometry,
+                              focus=False)
+        if log_open:
+            self.show_log_window(geometry=log_geometry, focus=False,
+                                 level=log_level)
+        if player_expanded:
+            self.show_player_screen(playlist_id=playlist_id)
+        self._sync_log_button()
+
+    def _apply_native_window_theme(self) -> None:
+        if not self._closing:
+            win_theme.apply_window(self.root)
+
+    def _apply_player_state(self) -> None:
+        screen = self._screen()
+        if self.player is None:
+            self.player_bar.set_error("Install VLC to enable playback")
+            if screen is not None:
+                screen.set_error("Install VLC to enable playback")
+            return
+        self.player_bar.set_volume(self.player.volume)
+        self.player_bar.set_shuffle(self.player.shuffle)
+        self.player_bar.set_repeat(self.player.repeat)
+        self.player_bar.set_track(self.player.current)
+        self.player_bar.set_playing(self.player.playing)
+        if screen is not None:
+            screen.set_volume(self.player.volume)
+            screen.set_shuffle(self.player.shuffle)
+            screen.set_repeat(self.player.repeat)
+            screen.set_track(self.player.current)
+            screen.set_playing(self.player.playing)
+        position, length = self.player.get_position()
+        self.player_bar.update_progress(position, length)
+        if screen is not None:
+            screen.update_progress(position, length)
 
     def toast_message(self, message: str, ms: int = 3200) -> None:
         self.toast_widget.show(message, ms)
@@ -253,7 +639,8 @@ class MusicWrapperApp:
         self.toast_widget.show(message, ms)
 
     def now_year(self) -> int:
-        return datetime.now().year
+        settings = wrapped_config.load(self.db)
+        return wrapped_config.current_year(datetime.now(), settings)
 
     # ------------------------------------------------------------------ library actions
     def refresh_sidebar(self) -> None:
@@ -298,6 +685,74 @@ class MusicWrapperApp:
             self.player.play_next(track)
             self.toast(f"Playing next: {track.get('title', 'song')}", 2200)
 
+    # ------------------------------------------------------------------ playlists
+    def refresh_playlist_views(self, select_id: int | None = None) -> None:
+        screen = self._screen()
+        if screen is not None:
+            try:
+                screen.refresh_playlists(select_id=select_id)
+            except tk.TclError:
+                pass
+
+    def add_to_playlist(self, playlist_id: int, tracks: list[dict[str, Any]]) -> None:
+        if not tracks:
+            return
+        added = 0
+        for track in tracks:
+            track_id = track.get("id")
+            if track_id is None:
+                continue
+            try:
+                if self.db.add_to_playlist(int(playlist_id), int(track_id)):
+                    added += 1
+            except Exception:
+                log.exception("Could not add track %s to playlist %s",
+                              track_id, playlist_id)
+        item = self.db.get_playlist(int(playlist_id))
+        name = item.get("name") if item else "playlist"
+        self.refresh_playlist_views(select_id=int(playlist_id))
+        if added:
+            suffix = "" if added == 1 else "s"
+            self.toast(f"Added {added:,} song{suffix} to \u201c{name}\u201d.")
+        elif len(tracks) == 1:
+            self.toast("That song is already in this playlist.")
+        else:
+            self.toast("Those songs are already in this playlist.")
+
+    def create_playlist_with(self, tracks: list[dict[str, Any]]) -> None:
+        name = ask_string(
+            self.root, "New playlist", "Name for the new playlist:",
+            "New playlist", "Create",
+        )
+        if not name:
+            return
+        try:
+            playlist_id = self.db.create_playlist(name)
+        except Exception as exc:
+            log.exception("Could not create playlist")
+            self.toast(f"Could not create the playlist: {exc}")
+            return
+        self.refresh_playlist_views(select_id=playlist_id)
+        if tracks:
+            self.add_to_playlist(playlist_id, tracks)
+        else:
+            self.toast(f"Created playlist \u201c{name}\u201d.")
+
+    def reveal_in_library(self, track_id: int) -> None:
+        self.hide_player_screen()
+        self.show_view("library")
+        self.folder_filter = None
+        try:
+            self.sidebar.set_filter(None)
+        except Exception:
+            pass
+        try:
+            self.library_view.set_search_text("")
+        except Exception:
+            pass
+        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.select_track(int(track_id))
+
     def remove_track(self, track: dict[str, Any]) -> None:
         title = track.get("title", "this song")
         confirmed = ask_confirm(
@@ -314,7 +769,7 @@ class MusicWrapperApp:
         self.db.remove_track(int(track["id"]))
         self.library_view.refresh(preserve_scroll=False)
         self.refresh_sidebar()
-        self.wrapped_view.mark_dirty()
+        self.mark_wrapped_dirty()
         self.toast(f"Removed \u201c{title}\u201d from your library.")
 
     def reveal_path(self, path: str) -> None:
@@ -400,7 +855,7 @@ class MusicWrapperApp:
         self.sidebar.set_filter(self.folder_filter)
         self.library_view.refresh(preserve_scroll=False)
         self.refresh_sidebar()
-        self.wrapped_view.mark_dirty()
+        self.mark_wrapped_dirty()
         self.toast(f"Removed {removed:,} songs from \u201c{name}\u201d.")
 
     # ------------------------------------------------------------------ scanning
@@ -494,7 +949,7 @@ class MusicWrapperApp:
         self.library_view.set_scan_status(None, False)
         self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
-        self.wrapped_view.mark_dirty()
+        self.mark_wrapped_dirty()
         if result.cancelled:
             self.toast("Scan stopped.")
             return
@@ -509,13 +964,19 @@ class MusicWrapperApp:
         if self.player_bar is None:
             return
         self.player_bar.set_track(track)
+        screen = self._screen()
+        if screen is not None:
+            screen.set_track(track)
         self.library_view.set_now_playing(track.get("id") if track else None)
-        self.wrapped_view.mark_dirty()
+        self.mark_wrapped_dirty()
         self._update_title()
 
     def _on_state_changed(self, playing: bool) -> None:
         if self.player_bar is not None:
             self.player_bar.set_playing(playing)
+        screen = self._screen()
+        if screen is not None:
+            screen.set_playing(playing)
 
     def _on_player_error(self, message: str) -> None:
         self.toast(message, 4200)
@@ -539,13 +1000,64 @@ class MusicWrapperApp:
             self.player_bar.set_playing(self.player.playing)
             position, length = self.player.get_position()
             self.player_bar.update_progress(position, length)
+            screen = self._screen()
+            if screen is not None:
+                screen.set_track(self.player.current)
+                screen.set_playing(self.player.playing)
+                screen.update_progress(position, length)
         self._tick_after = self.root.after(400, self._tick)
+
+    # ------------------------------------------------------------------ notifications
+    def _check_wrapped_popup(self) -> None:
+        self._wrapped_popup_after = None
+        if self._closing:
+            return
+        try:
+            settings = wrapped_config.load(self.db)
+            if settings.popup_enabled:
+                due = wrapped_config.popup_due(datetime.now(), settings)
+                if due is not None:
+                    year, _when = due
+                    if year > settings.popup_last:
+                        self.db.set_setting("wrapped_popup_last", str(year))
+                        open_now = messagebox.askyesno(
+                            f"{config.APP_NAME} Wrapped",
+                            f"Your {year} Wrapped is ready.\n\nOpen it now?",
+                            parent=self.root,
+                        )
+                        if open_now:
+                            self.show_wrapped(year=year)
+        except Exception:
+            log.exception("Wrapped notification check failed")
+        finally:
+            if not self._closing:
+                self._wrapped_popup_after = self.root.after(
+                    60_000, self._check_wrapped_popup
+                )
 
     # ------------------------------------------------------------------ shutdown
     def close(self) -> None:
         if self._closing:
             return
+        window = self.settings_window
+        if window is not None and window.winfo_exists():
+            try:
+                window.view._save_wrapped()
+            except Exception:
+                pass
+        log_window = self.log_window
+        if log_window is not None and log_window.winfo_exists():
+            try:
+                self.db.set_setting("log_geometry", log_window.geometry())
+            except Exception:
+                pass
         self._closing = True
+        for after_id in (self._wrapped_popup_after, self._tick_after):
+            if after_id is not None:
+                try:
+                    self.root.after_cancel(after_id)
+                except tk.TclError:
+                    pass
         try:
             self.db.set_setting("geometry", self.root.geometry())
         except Exception:

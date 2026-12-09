@@ -7,7 +7,8 @@ from typing import Any
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, theme
+from .. import artwork, formatting, icons, theme
+from ..ui_controls import RoundButton
 
 
 class PlayerBar(ttk.Frame):
@@ -27,6 +28,8 @@ class PlayerBar(ttk.Frame):
         self._updating_seek = False
         self._updating_volume = False
         self._updating_shuffle = False
+        self._expanded = False
+        self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
         self._build()
         self.set_track(None)
         self.set_volume(80)
@@ -52,8 +55,7 @@ class PlayerBar(ttk.Frame):
         )
         self.title_label.pack(anchor="w", fill="x")
         self.artist_label = ttk.Label(
-            meta, text="Pick something from your library", style="PanelMuted.TLabel",
-            width=34, anchor="w",
+            meta, text="", style="PanelMuted.TLabel", width=34, anchor="w",
         )
         self.artist_label.pack(anchor="w", fill="x", pady=(2, 0))
         self.album_label = ttk.Label(
@@ -67,13 +69,21 @@ class PlayerBar(ttk.Frame):
 
         buttons = ttk.Frame(center, style="Panel.TFrame")
         buttons.grid(row=0, column=0)
-        ttk.Button(buttons, text="\u23ee", width=4, style="Player.TButton",
-                   command=self._previous).pack(side="left", padx=2)
-        self.play_button = ttk.Button(buttons, text="\u25b6", width=5,
-                                      style="Player.TButton", command=self._toggle)
+        previous = RoundButton(
+            buttons, icon=self._icon("previous", 20), command=self._previous,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
+        previous.pack(side="left", padx=2)
+        self.play_button = RoundButton(
+            buttons, icon=self._icon("play", 24), command=self._toggle,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
         self.play_button.pack(side="left", padx=2)
-        ttk.Button(buttons, text="\u23ed", width=4, style="Player.TButton",
-                   command=self._next).pack(side="left", padx=2)
+        nxt = RoundButton(
+            buttons, icon=self._icon("next", 20), command=self._next,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
+        nxt.pack(side="left", padx=2)
 
         seek_row = ttk.Frame(center, style="Panel.TFrame")
         seek_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -95,28 +105,53 @@ class PlayerBar(ttk.Frame):
 
         tools = ttk.Frame(self, style="Panel.TFrame")
         tools.grid(row=1, column=2, sticky="e", padx=(8, 18))
-        self.shuffle_var = tk.BooleanVar(value=False)
-        self.shuffle_button = ttk.Checkbutton(
-            tools, text="Shuffle", variable=self.shuffle_var,
-            style="Player.TCheckbutton", command=self._shuffle,
+        self.shuffle_button = RoundButton(
+            tools, icon=self._icon("shuffle", 20), command=self._shuffle,
+            kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.shuffle_button.pack(side="left", padx=(0, 6))
-        self.repeat_button = ttk.Button(tools, text="Repeat: off", style="Player.TButton",
-                                        command=self._repeat)
+        self.shuffle_button.pack(side="left", padx=(0, 4))
+        self.repeat_button = RoundButton(
+            tools, icon=self._icon("repeat", 20), command=self._repeat,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
         self.repeat_button.pack(side="left", padx=(0, 10))
 
-        ttk.Label(tools, text="Volume", style="PanelMuted.TLabel").pack(
-            side="left", padx=(0, 6)
-        )
         self.volume_var = tk.DoubleVar(value=80.0)
+        self.mute_button = RoundButton(
+            tools, icon=self._icon("volume", 20), command=self._mute,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
+        self.mute_button.pack(side="left", padx=(0, 4))
         self.volume = ttk.Scale(
-            tools, from_=0.0, to=100.0, orient="horizontal", length=90,
+            tools, from_=0.0, to=100.0, orient="horizontal", length=96,
             variable=self.volume_var, command=self._volume_changed,
         )
         self.volume.pack(side="left")
-        self.mute_button = ttk.Button(tools, text="Mute", style="Player.TButton",
-                                      command=self._mute)
-        self.mute_button.pack(side="left", padx=(6, 0))
+        self.volume_label = ttk.Label(
+            tools, text="80%", style="PanelMuted.TLabel",
+            font=theme.mono(8), width=4, anchor="e",
+        )
+        self.volume_label.pack(side="left", padx=(6, 0))
+
+        self.expand_button = RoundButton(
+            tools, icon=self._icon("expand", 18), command=self._expand,
+            kind="icon", surface=theme.PANEL, radius=8,
+        )
+        self.expand_button.pack(side="left", padx=(10, 0))
+
+        # Right-click the slider, percentage or speaker to restore full volume.
+        for widget in (self.volume, self.volume_label, self.mute_button):
+            widget.bind("<Button-3>", self._reset_volume)
+            widget.bind("<Button-2>", self._reset_volume)
+
+    # ------------------------------------------------------------------ icons
+    def _icon(self, name: str, size: int = 18,
+              color: str | None = None) -> ImageTk.PhotoImage:
+        colour = color or theme.ICON
+        key = (name, int(size), colour)
+        photo = icons.photo(self, name, size, colour)
+        self._icons[key] = photo
+        return photo
 
     # ------------------------------------------------------------------ public
     def set_track(self, track: dict[str, Any] | None) -> None:
@@ -127,7 +162,7 @@ class PlayerBar(ttk.Frame):
         self._empty_shown = track is None
         if track is None:
             self.title_label.configure(text="Nothing playing")
-            self.artist_label.configure(text="Pick something from your library")
+            self.artist_label.configure(text="")
             self.album_label.configure(text="")
         else:
             self.title_label.configure(text=str(track.get("title", "Unknown")))
@@ -151,7 +186,9 @@ class PlayerBar(ttk.Frame):
         self._length = int(float(track.get("duration") or 0) * 1000) if track else 0
 
     def set_playing(self, playing: bool) -> None:
-        self.play_button.configure(text="\u23f8" if playing else "\u25b6")
+        self.play_button.set_icon(
+            self._icon("pause" if playing else "play", 24)
+        )
 
     def set_volume(self, volume: int, update_player: bool = True) -> None:
         self._updating_volume = True
@@ -159,17 +196,37 @@ class PlayerBar(ttk.Frame):
             self.volume_var.set(float(volume))
         finally:
             self._updating_volume = False
-        self._update_mute_label(int(volume))
+        self._update_volume_icon(int(volume))
+        self._update_volume_label(int(volume))
 
     def set_shuffle(self, shuffle: bool) -> None:
         self._updating_shuffle = True
         try:
-            self.shuffle_var.set(bool(shuffle))
+            enabled = bool(shuffle)
+            self.shuffle_button.set_icon(
+                self._icon("shuffle_active" if enabled else "shuffle", 20)
+            )
+            self.shuffle_button.set_kind(
+                "icon_active" if enabled else "icon"
+            )
         finally:
             self._updating_shuffle = False
 
     def set_repeat(self, mode: str) -> None:
-        self.repeat_button.configure(text=f"Repeat: {mode}")
+        icons_for = {
+            "off": "repeat",
+            "all": "repeat_active",
+            "one": "repeat_one_active",
+        }
+        name = icons_for.get(mode, "repeat")
+        self.repeat_button.set_icon(self._icon(name, 20))
+        self.repeat_button.set_kind("icon_active" if mode != "off" else "icon")
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        self.expand_button.set_icon(
+            self._icon("collapse" if self._expanded else "expand", 18)
+        )
 
     def update_progress(self, position: int, length: int) -> None:
         self._length = length
@@ -192,14 +249,40 @@ class PlayerBar(ttk.Frame):
     def _player(self):
         return self.app.player
 
-    def _update_mute_label(self, volume: int) -> None:
-        if hasattr(self, "mute_button"):
-            self.mute_button.configure(text="Unmute" if volume <= 0 else "Mute")
+    def _update_volume_icon(self, volume: int) -> None:
+        if not hasattr(self, "mute_button"):
+            return
+        if volume <= 0:
+            name = "volume_mute"
+        elif volume < 45:
+            name = "volume_low"
+        else:
+            name = "volume"
+        self.mute_button.set_icon(self._icon(name, 20))
+
+    def _update_volume_label(self, volume: int) -> None:
+        if not hasattr(self, "volume_label"):
+            return
+        value = max(0, min(100, int(volume)))
+        self.volume_label.configure(text=f"{value}%")
+
+    def _reset_volume(self, _event=None) -> str:
+        """Right-click gesture: return the volume to 100%."""
+        player = self._player()
+        if player is not None:
+            player.set_volume(100)
+            self.set_volume(player.volume)
+        else:
+            self.set_volume(100)
+        return "break"
 
     def _toggle(self) -> None:
         player = self._player()
         if player is not None:
             player.toggle()
+
+    def _expand(self) -> None:
+        self.app.toggle_player_screen()
 
     def _next(self) -> None:
         player = self._player()
@@ -241,7 +324,8 @@ class PlayerBar(ttk.Frame):
             volume = int(round(float(value)))
         except (TypeError, ValueError):
             return
-        self._update_mute_label(volume)
+        self._update_volume_icon(volume)
+        self._update_volume_label(volume)
         player = self._player()
         if player is not None:
             player.set_volume(volume)
@@ -256,11 +340,8 @@ class PlayerBar(ttk.Frame):
         if self._updating_shuffle:
             return
         player = self._player()
-        if player is None:
-            return
-        desired = bool(self.shuffle_var.get())
-        if player.shuffle != desired:
-            player.toggle_shuffle()
+        if player is not None:
+            self.set_shuffle(player.toggle_shuffle())
 
     def _repeat(self) -> None:
         player = self._player()

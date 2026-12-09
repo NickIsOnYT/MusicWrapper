@@ -28,15 +28,22 @@ def _configure_windows() -> None:
 def main() -> None:
     _configure_windows()
     from musicwrapper import config
+    from musicwrapper.log_window import log_bus
 
+    handlers: list[logging.Handler] = [
+        logging.FileHandler(config.LOG_PATH, encoding="utf-8"),
+    ]
+    # pythonw.exe has no stdout/stderr; only attach the stream handler when a
+    # console is actually present.
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[
-            logging.FileHandler(config.LOG_PATH, encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
+        handlers=handlers,
+        force=True,
     )
+    log_bus()
     log = logging.getLogger("musicwrapper")
     try:
         from musicwrapper.app import MusicWrapperApp

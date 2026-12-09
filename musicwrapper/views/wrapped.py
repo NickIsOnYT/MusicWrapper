@@ -1,4 +1,4 @@
-"""Year-in-review screen with plain cards, lists, charts and poster export."""
+"""Year-in-review window content with cards, lists, charts and poster export."""
 from __future__ import annotations
 
 import tkinter as tk
@@ -9,9 +9,9 @@ from typing import Any, Callable
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, theme, wrapped
+from .. import artwork, formatting, icons, theme, wrapped, wrapped_config
 from ..ui_charts import HourChart, MonthChart
-from ..ui_controls import ScrollFrame
+from ..ui_controls import RoundButton, ScrollFrame
 
 
 class WrappedView(ttk.Frame):
@@ -32,8 +32,8 @@ class WrappedView(ttk.Frame):
         left = ttk.Frame(header, style="TFrame")
         left.pack(side="left", fill="x", expand=True)
         ttk.Label(left, text="Wrapped", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(left, text="Your listening year, built from your own metadata",
-                  style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
+        self.window_label = ttk.Label(left, text="", style="Muted.TLabel")
+        self.window_label.pack(anchor="w", pady=(2, 0))
 
         controls = ttk.Frame(header, style="TFrame")
         controls.pack(side="right", anchor="n")
@@ -45,8 +45,12 @@ class WrappedView(ttk.Frame):
                                      state="readonly", justify="center")
         self.year_box.pack(side="left", padx=(0, 8))
         self.year_box.bind("<<ComboboxSelected>>", self._year_selected)
-        self.save_button = ttk.Button(controls, text="Save poster\u2026",
-                                      style="Accent.TButton", command=self._save_poster)
+        self.save_button = RoundButton(
+            controls, text="Save poster\u2026",
+            icon=icons.photo(controls, "folder", 14, theme.WHITE),
+            command=self._save_poster, kind="accent",
+            surface=theme.BG, radius=8,
+        )
         self.save_button.pack(side="left")
 
         self.scroll = ScrollFrame(self, bg=theme.BG)
@@ -58,21 +62,34 @@ class WrappedView(ttk.Frame):
     def refresh(self, force: bool = False) -> None:
         if not force and not self._dirty and self._stats is not None:
             return
-        years = self.app.db.play_years()
+        played_years = set(self.app.db.play_years())
+        settings = wrapped_config.load(self.app.db)
+        now = datetime.now()
         current = self.app.now_year()
-        if current not in years:
-            years.append(current)
-        years = sorted(set(years), reverse=True)
+        active = wrapped_config.year_for(now.timestamp(), settings)
+        years = sorted(played_years | {current}, reverse=True)
         self.year_box.configure(values=[str(y) for y in years])
         if self._year not in years:
-            self._year = current
+            if active is not None and active in played_years:
+                self._year = active
+            elif played_years:
+                self._year = max(played_years)
+            else:
+                self._year = current
         self.year_var.set(str(self._year))
         self._stats = self.app.db.wrapped_stats(self._year)
+        self._update_window_label()
         self._render()
         self._dirty = False
 
     def mark_dirty(self) -> None:
         self._dirty = True
+
+    def _update_window_label(self) -> None:
+        settings = wrapped_config.load(self.app.db)
+        self.window_label.configure(
+            text=f"Counting {wrapped_config.describe(self._year, settings)}"
+        )
 
     def _year_selected(self, _event=None) -> None:
         try:
@@ -80,13 +97,14 @@ class WrappedView(ttk.Frame):
         except ValueError:
             return
         self._stats = self.app.db.wrapped_stats(self._year)
+        self._update_window_label()
         self._render()
         self.scroll.scroll_to_top()
 
     # ------------------------------------------------------------------ small pieces
     def _card(self, parent: tk.Misc, title: str, subtitle: str = "",
               padding: int | tuple[int, int] = 14) -> tuple[ttk.Frame, ttk.Frame]:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=padding)
+        card = ttk.Frame(parent, style="Outlined.TFrame", padding=padding)
         head = ttk.Frame(card, style="Card.TFrame")
         head.pack(fill="x", pady=(0, 8))
         ttk.Label(head, text=title, style="Card.TLabel",
@@ -100,7 +118,7 @@ class WrappedView(ttk.Frame):
         return card, body
 
     def _stat_card(self, parent: tk.Misc, caption: str, value: str) -> None:
-        card = ttk.Frame(parent, style="Card.TFrame", padding=(14, 12))
+        card = ttk.Frame(parent, style="Outlined.TFrame", padding=(14, 12))
         card.pack(fill="both", expand=True)
         ttk.Label(card, text=value, style="CardValue.TLabel").pack(anchor="w")
         ttk.Label(card, text=caption, style="CardMuted.TLabel").pack(
@@ -209,12 +227,7 @@ class WrappedView(ttk.Frame):
         self._render_albums(middle)
         self._render_genres(middle)
 
-        month_card, month_body = self._card(
-            self.body, "Listening by month",
-            f"Plays, month by month \u00b7 busiest month: "
-            f"{formatting.month_name(stats['peak_month'])}"
-            if stats.get("peak_month") is not None else "Plays, month by month",
-        )
+        month_card, month_body = self._card(self.body, "Listening by month")
         month_card.pack(fill="x", pady=(0, 12))
         month_chart = MonthChart(month_body, height=180)
         month_chart.pack(fill="x")
@@ -225,17 +238,13 @@ class WrappedView(ttk.Frame):
         bottom.columnconfigure(0, weight=1, uniform="bottomrow")
         bottom.columnconfigure(1, weight=1, uniform="bottomrow")
 
-        hours_subtitle = (
-            f"Peak listening: {formatting.hour_label(stats['peak_hour'])}"
-            if stats.get("peak_hour") is not None else "Plays by hour"
-        )
-        hours_card, hours_body = self._card(bottom, "Most active hours", hours_subtitle)
+        hours_card, hours_body = self._card(bottom, "Most active hours")
         hours_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         hour_chart = HourChart(hours_body, height=128)
         hour_chart.pack(fill="x")
         hour_chart.set_data(stats["hour_plays"])
 
-        facts_card, facts_body = self._card(bottom, "Your year, in small moments")
+        facts_card, facts_body = self._card(bottom, "Highlights")
         facts_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
         for fact in self._facts(stats)[:5]:
             row = ttk.Frame(facts_body, style="Card.TFrame")
@@ -250,13 +259,12 @@ class WrappedView(ttk.Frame):
         self.scroll.bind_wheel()
 
     def _render_hero(self, stats: dict[str, Any]) -> None:
-        card = ttk.Frame(self.body, style="Card.TFrame", padding=(18, 16))
+        card = ttk.Frame(self.body, style="Outlined.TFrame", padding=(18, 16))
         card.pack(fill="x", pady=(0, 12))
         card.columnconfigure(0, weight=1)
 
         left = ttk.Frame(card, style="Card.TFrame")
         left.grid(row=0, column=0, sticky="ew")
-        ttk.Label(left, text="YEAR IN REVIEW", style="CardCaption.TLabel").pack(anchor="w")
         ttk.Label(left, text=f"{stats.get('year', self._year)}",
                   style="Card.TLabel", font=theme.font(26, "bold", display=True)).pack(
             anchor="w", pady=(2, 2)
@@ -299,9 +307,9 @@ class WrappedView(ttk.Frame):
             for artist in artists
         ]
         card = self._ranked_card(
-            parent, "Top artists", "Ranked by plays", items,
+            parent, "Top artists", "", items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
-            empty_text="No artist metadata yet.",
+            empty_text="No artist data.",
         )
         card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
@@ -322,9 +330,9 @@ class WrappedView(ttk.Frame):
             for track in tracks
         ]
         card = self._ranked_card(
-            parent, "Top tracks", "Your most-played songs", items, art=True,
+            parent, "Top tracks", "", items, art=True,
             on_select=lambda item: self.app.play_track_id(int(item["id"])),
-            empty_text="No track history yet.",
+            empty_text="No track history.",
         )
         card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
@@ -344,9 +352,9 @@ class WrappedView(ttk.Frame):
             for album in albums
         ]
         card = self._ranked_card(
-            parent, "Top albums", "The records you returned to", items, art=True,
+            parent, "Top albums", "", items, art=True,
             on_select=lambda item: self.app.filter_library_by(item.get("album", "")),
-            empty_text="No album tags found.",
+            empty_text="No album data.",
         )
         card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
@@ -365,73 +373,71 @@ class WrappedView(ttk.Frame):
             for genre in genres
         ]
         card = self._ranked_card(
-            parent, "Top genres", "The sound of your year", items,
+            parent, "Top genres", "", items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
-            empty_text="No genre tags found.",
+            empty_text="No genre data.",
         )
         card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
     def _facts(self, stats: dict[str, Any]) -> list[str]:
         facts: list[str] = []
-        if stats.get("top_genre"):
-            facts.append(f"{stats['top_genre']} was the soundtrack of your year.")
         busiest = stats.get("busiest_day")
         if busiest:
             facts.append(
-                f"Your busiest day was {formatting.date_label(busiest['d'])}, "
-                f"with {formatting.plays_label(int(busiest['plays']))}."
+                f"Busiest day: {formatting.date_label(busiest['d'])} "
+                f"({formatting.plays_label(int(busiest['plays']))})."
             )
         streak = int(stats.get("longest_streak") or 0)
         if streak > 1:
-            facts.append(f"You listened on {streak} days in a row at your longest streak.")
+            facts.append(f"Longest streak: {streak} days.")
         repeat = stats.get("top_day_track")
         if repeat and repeat.get("plays", 0) > 1:
             facts.append(
-                f"\u201c{repeat['title']}\u201d got {repeat['plays']} spins in a single day."
+                f"Most in one day: \u201c{repeat['title']}\u201d ({repeat['plays']} plays)."
             )
         first = stats.get("first_play")
         if first:
             when = datetime.fromtimestamp(first["started_at"])
             facts.append(
-                f"First play of the year: \u201c{first['title']}\u201d by "
-                f"{first['artist']} on {when.strftime('%B')} {when.day}."
+                f"First play: \u201c{first['title']}\u201d \u2014 {first['artist']}, "
+                f"{when.strftime('%B')} {when.day}."
             )
         if stats.get("peak_hour") is not None:
             facts.append(
-                f"Your headphones were busiest around "
-                f"{formatting.hour_label(stats['peak_hour'])}."
+                f"Most active hour: {formatting.hour_label(stats['peak_hour'])}."
             )
         last = stats.get("last_play")
         if last:
-            facts.append(f"Last heard: \u201c{last['title']}\u201d by {last['artist']}.")
+            facts.append(f"Last play: \u201c{last['title']}\u201d \u2014 {last['artist']}.")
         if not facts:
-            facts.append("Keep listening \u2014 your story is still being written.")
+            facts.append("No listening history.")
         return facts
 
     def _render_empty(self, stats: dict[str, Any]) -> None:
         year = stats.get("year")
-        card = ttk.Frame(self.body, style="Card.TFrame", padding=24)
+        card = ttk.Frame(self.body, style="Outlined.TFrame", padding=24)
         card.pack(fill="x", pady=(8, 0))
         holder = ttk.Frame(card, style="Card.TFrame")
         holder.pack(pady=48)
-        ttk.Label(holder, text="\u266b", style="Card.TLabel",
-                  font=theme.font(40)).pack(pady=(0, 12))
-        ttk.Label(holder, text=f"Your {year} Wrapped isn't ready yet",
+        image = artwork.cover_photo(None, 80, card)
+        self._art_photos.append(image)
+        tk.Label(holder, image=image, bg=theme.PANEL, bd=0).pack(pady=(0, 12))
+        ttk.Label(holder, text=f"No listening history for {year}",
                   style="CardTitle.TLabel").pack()
-        ttk.Label(
-            holder,
-            text="Play some music and come back. MusicWrapper builds your Wrapped\n"
-                 "from your actual listening history and the metadata in your files.",
-            style="CardMuted.TLabel", justify="center",
-        ).pack(pady=(8, 16))
-        ttk.Button(holder, text="Go to library", style="Accent.TButton",
-                   command=lambda: self.app.show_view("library")).pack()
+        ttk.Label(holder, text="Play some music to build this view.",
+                  style="CardMuted.TLabel").pack(pady=(8, 16))
+        RoundButton(
+            holder, text="Go to library",
+            icon=icons.photo(holder, "library", 14, theme.WHITE),
+            command=lambda: self.app.show_view("library"), kind="accent",
+            surface=theme.PANEL, radius=8,
+        ).pack()
 
     # ------------------------------------------------------------------ export
     def _save_poster(self) -> None:
         stats = self._stats
         if not stats or not stats.get("has_data"):
-            self.app.toast("Play some music first \u2014 your Wrapped is still empty.")
+            self.app.toast("No listening history to export.")
             return
         year = stats.get("year", self._year)
         path = filedialog.asksaveasfilename(
@@ -443,12 +449,15 @@ class WrappedView(ttk.Frame):
         if not path:
             return
         self.app.root.configure(cursor="watch")
-        self.app.root.update_idletasks()
+        window = self.winfo_toplevel()
+        window.configure(cursor="watch")
+        window.update_idletasks()
         try:
             saved = wrapped.generate_poster(stats, path)
         except Exception as exc:
             self.app.toast(f"Could not save poster: {exc}")
             return
         finally:
+            window.configure(cursor="")
             self.app.root.configure(cursor="")
         self.app.toast(f"Poster saved to {Path(saved).name}")

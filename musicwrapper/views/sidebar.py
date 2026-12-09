@@ -1,4 +1,4 @@
-"""Left navigation rail with the supplied logo, views and folders."""
+"""Left folder rail with the supplied logo and library summary."""
 from __future__ import annotations
 
 import os
@@ -7,7 +7,8 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from .. import artwork, formatting, theme
+from .. import artwork, formatting, icons, theme
+from ..ui_controls import RoundButton
 
 
 class Sidebar(tk.Frame):
@@ -16,18 +17,16 @@ class Sidebar(tk.Frame):
         self.app = app
         self.grid_propagate(False)
         self.pack_propagate(False)
-        self._view = "library"
         self._filter: str | None = None
         self._paths: list[str | None] = []
         self._updating = False
         self._logo_photo = None
-        self._nav_buttons: dict[str, tk.Button] = {}
         self._build()
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(5, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         logo_row = tk.Frame(self, bg=theme.SIDEBAR)
         logo_row.grid(row=0, column=0, sticky="ew", padx=16, pady=(18, 14))
@@ -38,34 +37,23 @@ class Sidebar(tk.Frame):
         text = tk.Frame(logo_row, bg=theme.SIDEBAR)
         text.pack(side="left", padx=(10, 0))
         tk.Label(text, text="MusicWrapper", bg=theme.SIDEBAR, fg=theme.TEXT,
-                 font=theme.font(13, "bold", display=True)).pack(anchor="w")
-        tk.Label(text, text="Music player & year in review", bg=theme.SIDEBAR,
-                 fg=theme.MUTED, font=theme.font(8)).pack(anchor="w")
-
-        nav = tk.Frame(self, bg=theme.SIDEBAR)
-        nav.grid(row=1, column=0, sticky="ew", padx=10)
-        self._nav_buttons["library"] = self._nav_button(
-            nav, "Library", lambda: self.app.show_view("library")
-        )
-        self._nav_buttons["library"].pack(fill="x", pady=1)
-        self._nav_buttons["wrapped"] = self._nav_button(
-            nav, "Wrapped", lambda: self.app.show_view("wrapped")
-        )
-        self._nav_buttons["wrapped"].pack(fill="x", pady=1)
-
-        tk.Frame(self, bg=theme.BORDER, height=1).grid(
-            row=2, column=0, sticky="ew", padx=16, pady=(14, 10)
-        )
+                 font=theme.font(13, "bold", display=True), bd=0,
+                 highlightthickness=0).pack(anchor="w")
 
         header = tk.Frame(self, bg=theme.SIDEBAR)
-        header.grid(row=3, column=0, sticky="ew", padx=(16, 10), pady=(0, 6))
+        header.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(8, 6))
         tk.Label(header, text="FOLDERS", bg=theme.SIDEBAR, fg=theme.MUTED,
-                 font=theme.font(8, "bold")).pack(side="left")
-        ttk.Button(header, text="Add", style="Tool.TButton",
-                   command=self.app.add_folder_dialog).pack(side="right")
+                 font=theme.font(8, "bold"), bd=0,
+                 highlightthickness=0).pack(side="left")
+        add_button = RoundButton(
+            header, text="Add", icon=icons.photo(header, "plus", 16, theme.ICON),
+            command=self.app.add_folder_dialog, kind="tool",
+            surface=theme.SIDEBAR, radius=7,
+        )
+        add_button.pack(side="right")
 
         list_row = tk.Frame(self, bg=theme.SIDEBAR)
-        list_row.grid(row=5, column=0, sticky="nsew", padx=(10, 6), pady=(0, 8))
+        list_row.grid(row=2, column=0, sticky="nsew", padx=(10, 6), pady=(0, 8))
         list_row.grid_rowconfigure(0, weight=1)
         list_row.grid_columnconfigure(0, weight=1)
         self.folder_list = tk.Listbox(
@@ -83,35 +71,18 @@ class Sidebar(tk.Frame):
         self.folder_list.bind("<Button-3>", self._folder_menu)
 
         footer = tk.Frame(self, bg=theme.SIDEBAR)
-        footer.grid(row=6, column=0, sticky="ew", padx=14, pady=(0, 14))
+        footer.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 14))
         tk.Frame(footer, bg=theme.BORDER, height=1).pack(fill="x", pady=(0, 10))
-        self.summary_title = tk.Label(footer, text="No songs yet", bg=theme.SIDEBAR,
-                                      fg=theme.TEXT, font=theme.font(9, "bold"))
+        self.summary_title = tk.Label(footer, text="0 songs", bg=theme.SIDEBAR,
+                                      fg=theme.TEXT, font=theme.font(9, "bold"),
+                                      bd=0, highlightthickness=0)
         self.summary_title.pack(anchor="w")
-        self.summary_sub = tk.Label(footer, text="Add a folder to get started",
-                                    bg=theme.SIDEBAR, fg=theme.MUTED, font=theme.font(8))
-        self.summary_sub.pack(anchor="w", pady=(1, 8))
-        ttk.Button(footer, text="Add folder\u2026", style="Accent.TButton",
-                   command=self.app.add_folder_dialog).pack(fill="x")
-
-    def _nav_button(self, master: tk.Misc, text: str, command) -> tk.Button:
-        return tk.Button(
-            master, text=text, command=command, anchor="w", padx=12, pady=7,
-            bg=theme.SIDEBAR, fg=theme.TEXT_SOFT, activebackground="#DADADA",
-            activeforeground=theme.TEXT, relief="flat", bd=0,
-            highlightthickness=0, font=theme.font(10, "bold"), cursor="hand2",
-        )
+        self.summary_sub = tk.Label(footer, text="Add a folder",
+                                    bg=theme.SIDEBAR, fg=theme.MUTED, font=theme.font(8),
+                                    bd=0, highlightthickness=0)
+        self.summary_sub.pack(anchor="w", pady=(1, 0))
 
     # ------------------------------------------------------------------ public
-    def set_active_view(self, view: str) -> None:
-        self._view = view
-        for name, button in self._nav_buttons.items():
-            active = name == view
-            button.configure(
-                bg=theme.ACCENT_SOFT if active else theme.SIDEBAR,
-                fg=theme.TEXT if active else theme.TEXT_SOFT,
-            )
-
     def set_filter(self, path: str | None) -> None:
         self._filter = path
         target = 0
@@ -144,8 +115,8 @@ class Sidebar(tk.Frame):
     def refresh_stats(self, stats: dict[str, Any]) -> None:
         tracks = int(stats.get("tracks", 0))
         if tracks <= 0:
-            self.summary_title.configure(text="No songs yet")
-            self.summary_sub.configure(text="Add a folder to get started")
+            self.summary_title.configure(text="0 songs")
+            self.summary_sub.configure(text="Add a folder")
             return
         artists = int(stats.get("artists", 0))
         self.summary_title.configure(text=f"{tracks:,} songs")

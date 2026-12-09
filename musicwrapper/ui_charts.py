@@ -6,14 +6,11 @@ from typing import Sequence
 
 from . import formatting, theme
 
-BAR = "#F2B183"
-
-
 class MonthChart(tk.Canvas):
-    def __init__(self, master: tk.Misc, bg: str = theme.PANEL, height: int = 170):
+    def __init__(self, master: tk.Misc, bg: str | None = None, height: int = 170):
         self._plays: list[int] = [0] * 12
-        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0,
-                         takefocus=0)
+        super().__init__(master, height=height, bg=bg or theme.PANEL,
+                         highlightthickness=0, bd=0, takefocus=0)
         self.bind("<Configure>", lambda _e: self._redraw())
 
     def set_data(self, plays: Sequence[int], seconds: Sequence[float] | None = None) -> None:
@@ -37,7 +34,7 @@ class MonthChart(tk.Canvas):
             ratio = value / peak if peak else 0
             if value:
                 bar_h = max(3, ratio * (bottom - top))
-                color = theme.ACCENT if value == peak else BAR
+                color = theme.ACCENT if value == peak else theme.BAR
                 self.create_line(cx, baseline - 3, cx, baseline - 3 - bar_h,
                                  fill=color, width=bar_w)
             self.create_text(cx, baseline + 13, text=formatting.month_name(index),
@@ -48,10 +45,10 @@ class MonthChart(tk.Canvas):
 
 
 class HourChart(tk.Canvas):
-    def __init__(self, master: tk.Misc, bg: str = theme.PANEL, height: int = 120):
+    def __init__(self, master: tk.Misc, bg: str | None = None, height: int = 120):
         self._plays: list[int] = [0] * 24
-        super().__init__(master, height=height, bg=bg, highlightthickness=0, bd=0,
-                         takefocus=0)
+        super().__init__(master, height=height, bg=bg or theme.PANEL,
+                         highlightthickness=0, bd=0, takefocus=0)
         self.bind("<Configure>", lambda _e: self._redraw())
 
     def set_data(self, plays: Sequence[int]) -> None:
@@ -74,7 +71,7 @@ class HourChart(tk.Canvas):
             if value:
                 ratio = value / peak if peak else 0
                 bar_h = max(3, ratio * (bottom - top))
-                color = theme.ACCENT if value == peak else BAR
+                color = theme.ACCENT if value == peak else theme.BAR
                 self.create_line(cx, bottom - 2, cx, bottom - 2 - bar_h,
                                  fill=color, width=bar_w)
         for hour in (0, 6, 12, 18):
