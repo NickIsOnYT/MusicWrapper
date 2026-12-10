@@ -361,7 +361,8 @@ def apply_ttk(root: tk.Misc) -> None:
         lightcolor=BG,
         darkcolor=BG,
         borderwidth=0,
-        tabmargins=(0, 4, 0, 0),
+        padding=(0, 0, 0, 0),
+        tabmargins=(0, 6, 0, 2),
     )
     style.configure(
         "TNotebook.Tab",
@@ -370,8 +371,11 @@ def apply_ttk(root: tk.Misc) -> None:
         bordercolor=BORDER,
         lightcolor=BUTTON_BG,
         darkcolor=BUTTON_BG,
-        padding=(15, 7),
+        padding=(16, 9),
         borderwidth=0,
+        relief="flat",
+        shiftrelief=0,
+        focusthickness=0,
     )
     style.map(
         "TNotebook.Tab",
@@ -380,6 +384,9 @@ def apply_ttk(root: tk.Misc) -> None:
         bordercolor=[("selected", PANEL)],
         lightcolor=[("selected", PANEL)],
         darkcolor=[("selected", PANEL)],
+        # clam changes the selected tab's padding by default, which makes the
+        # tab shrink and appear to sink when clicked. Keep one geometry.
+        padding=[("selected", "16 9"), ("!selected", "16 9")],
     )
 
     style.configure(
@@ -397,6 +404,42 @@ def apply_ttk(root: tk.Misc) -> None:
     )
     style.map(
         "Treeview",
+        background=[("selected", SELECT)],
+        foreground=[("selected", TEXT)],
+    )
+    style.configure(
+        "Sidebar.Treeview",
+        background=SIDEBAR,
+        fieldbackground=SIDEBAR,
+        foreground=TEXT,
+        bordercolor=SIDEBAR,
+        lightcolor=SIDEBAR,
+        darkcolor=SIDEBAR,
+        borderwidth=0,
+        relief="flat",
+        rowheight=42,
+        font=font(9),
+    )
+    style.map(
+        "Sidebar.Treeview",
+        background=[("selected", SELECT)],
+        foreground=[("selected", TEXT)],
+    )
+    style.configure(
+        "LibraryLarge.Treeview",
+        background=PANEL,
+        fieldbackground=PANEL,
+        foreground=TEXT,
+        bordercolor=PANEL,
+        lightcolor=PANEL,
+        darkcolor=PANEL,
+        borderwidth=0,
+        relief="flat",
+        rowheight=58,
+        font=font(9),
+    )
+    style.map(
+        "LibraryLarge.Treeview",
         background=[("selected", SELECT)],
         foreground=[("selected", TEXT)],
     )
@@ -479,6 +522,27 @@ def apply_ttk(root: tk.Misc) -> None:
     root.option_add("*TCombobox*Listbox.selectBackground", SELECT)
     root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
     root.option_add("*TCombobox*Listbox.borderWidth", 0)
+
+    style.configure(
+        "Sidebar.TCombobox",
+        fieldbackground=SIDEBAR,
+        background=BUTTON_BG,
+        foreground=TEXT,
+        arrowcolor=TEXT_SOFT,
+        bordercolor=BORDER,
+        lightcolor=BUTTON_BG,
+        darkcolor=BUTTON_BG,
+        padding=(4, 3),
+        relief="flat",
+    )
+    style.map(
+        "Sidebar.TCombobox",
+        fieldbackground=[("readonly", SIDEBAR)],
+        foreground=[("readonly", TEXT)],
+        selectbackground=[("readonly", SIDEBAR)],
+        selectforeground=[("readonly", TEXT)],
+        bordercolor=[("focus", ACCENT)],
+    )
 
     style.configure(
         "TLabelframe",

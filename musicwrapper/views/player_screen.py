@@ -1,4 +1,4 @@
-"""Full-size now-playing screen with transport controls and playlists."""
+"""Full-size now-playing screen with transport controls and the play queue."""
 from __future__ import annotations
 
 import tkinter as tk
@@ -9,11 +9,10 @@ from PIL import ImageTk
 
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
-from ..ui_dialogs import ask_confirm, ask_string
 
-PLAYLIST_COLUMNS = ("num", "title", "artist", "time")
-PLAYLIST_HEADINGS = {"num": "#", "title": "Title", "artist": "Artist", "time": "Time"}
-PLAYLIST_WIDTHS = {"num": 38, "title": 240, "artist": 170, "time": 56}
+QUEUE_COLUMNS = ("num", "title", "artist", "time")
+QUEUE_HEADINGS = {"num": "#", "title": "Title", "artist": "Artist", "time": "Time"}
+QUEUE_WIDTHS = {"num": 34, "title": 190, "artist": 135, "time": 48}
 
 
 class PlayerScreen(ttk.Frame):
@@ -25,19 +24,18 @@ class PlayerScreen(ttk.Frame):
         super().__init__(master, style="TFrame")
         self.app = app
         self._track_id: int | None = None
+        self._track_signature: Any = None
         self._empty_shown = False
         self._length = 0
         self._dragging = False
         self._updating_seek = False
         self._updating_volume = False
         self._updating_shuffle = False
+        self._queue_signature: Any = None
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
         self._art_photo: ImageTk.PhotoImage | None = None
-        self._playlist_id: int | None = None
-        self._playlists: list[dict[str, Any]] = []
-        self._playlist_tracks: list[dict[str, Any]] = []
         self._build()
-        self.refresh_playlists()
+        self.refresh_queue(force=True)
         self.set_track(None)
         self.set_volume(80)
         self.set_shuffle(False)
@@ -65,7 +63,7 @@ class PlayerScreen(ttk.Frame):
         self.back_button.grid(row=0, column=1, sticky="e")
 
         self._build_details()
-        self._build_playlists()
+        self._build_queue()
 
     def _build_details(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=22)
@@ -166,119 +164,80 @@ class PlayerScreen(ttk.Frame):
             widget.bind("<Button-3>", self._reset_volume)
             widget.bind("<Button-2>", self._reset_volume)
 
-    def _build_playlists(self) -> None:
+    def _build_queue(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=18)
         card.grid(row=1, column=1, sticky="nsew", padx=(12, 24), pady=(0, 20))
         card.grid_columnconfigure(0, weight=1)
-        card.grid_rowconfigure(3, weight=1)
+        card.grid_rowconfigure(2, weight=1)
 
         top = ttk.Frame(card, style="Card.TFrame")
         top.grid(row=0, column=0, sticky="ew")
         top.grid_columnconfigure(0, weight=1)
         ttk.Label(
-            top, text="Playlists", style="CardTitle.TLabel",
+            top, text="Queue", style="CardTitle.TLabel",
             font=theme.font(13, "bold", display=True),
+            image=self._icon("playlist", 18), compound="left",
         ).grid(row=0, column=0, sticky="w")
-        self.new_button = RoundButton(
-            top, text="New", icon=self._icon("plus", 14, theme.WHITE),
-            command=self._new_playlist, kind="accent",
-            surface=theme.PANEL, radius=8,
-        )
-        self.new_button.grid(row=0, column=1, sticky="e")
 
-        selector = ttk.Frame(card, style="Card.TFrame")
-        selector.grid(row=1, column=0, sticky="ew", pady=(10, 4))
-        selector.grid_columnconfigure(0, weight=1)
-        self.playlist_var = tk.StringVar()
-        self.playlist_box = ttk.Combobox(
-            selector, textvariable=self.playlist_var, state="readonly",
-        )
-        self.playlist_box.grid(row=0, column=0, sticky="ew")
-        self.playlist_box.bind("<<ComboboxSelected>>", self._playlist_selected)
-        self.rename_button = RoundButton(
-            selector, icon=self._icon("edit", 16), command=self._rename_playlist,
-            kind="icon", surface=theme.PANEL, radius=8,
-        )
-        self.rename_button.grid(row=0, column=1, padx=(6, 2))
-        self.delete_button = RoundButton(
-            selector, icon=self._icon("trash", 16), command=self._delete_playlist,
-            kind="icon", surface=theme.PANEL, radius=8,
-        )
-        self.delete_button.grid(row=0, column=2)
-
-        self.playlist_meta = ttk.Label(
+        self.queue_meta = ttk.Label(
             card, text="", style="CardMuted.TLabel", font=theme.font(8),
         )
-        self.playlist_meta.grid(row=2, column=0, sticky="w", pady=(2, 8))
+        self.queue_meta.grid(row=1, column=0, sticky="w", pady=(6, 8))
 
         tree_frame = ttk.Frame(card, style="Card.TFrame")
-        tree_frame.grid(row=3, column=0, sticky="nsew")
+        tree_frame.grid(row=2, column=0, sticky="nsew")
         tree_frame.grid_rowconfigure(0, weight=1)
         tree_frame.grid_columnconfigure(0, weight=1)
-        self.playlist_tree = ttk.Treeview(
-            tree_frame, columns=PLAYLIST_COLUMNS, show="headings",
+        self.queue_tree = ttk.Treeview(
+            tree_frame, columns=QUEUE_COLUMNS, show="headings",
             selectmode="browse",
         )
-        self.playlist_tree.grid(row=0, column=0, sticky="nsew")
+        self.queue_tree.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(
-            tree_frame, orient="vertical", command=self.playlist_tree.yview
+            tree_frame, orient="vertical", command=self.queue_tree.yview
         )
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.playlist_tree.configure(yscrollcommand=scrollbar.set)
-        for column in PLAYLIST_COLUMNS:
+        self.queue_tree.configure(yscrollcommand=scrollbar.set)
+        for column in QUEUE_COLUMNS:
             anchor = "e" if column == "time" else ("center" if column == "num" else "w")
-            self.playlist_tree.heading(column, text=PLAYLIST_HEADINGS[column],
-                                       anchor=anchor)
-            self.playlist_tree.column(
-                column, width=PLAYLIST_WIDTHS[column], minwidth=32,
+            self.queue_tree.heading(column, text=QUEUE_HEADINGS[column],
+                                    anchor=anchor)
+            self.queue_tree.column(
+                column, width=QUEUE_WIDTHS[column], minwidth=32,
                 stretch=column in {"title", "artist"}, anchor=anchor,
             )
-        self.playlist_tree.tag_configure(
+        self.queue_tree.tag_configure(
             "odd", background=theme.PANEL, foreground=theme.TEXT
         )
-        self.playlist_tree.tag_configure(
+        self.queue_tree.tag_configure(
             "even", background=theme.ROW_ALT, foreground=theme.TEXT
         )
-        self.playlist_tree.tag_configure("playing", foreground=theme.ACCENT_HOVER)
-        self.playlist_tree.bind("<Double-1>", self._double_click)
-        self.playlist_tree.bind("<Return>", lambda _e: self._play_selected())
-        self.playlist_tree.bind("<Delete>", lambda _e: self._remove_selected())
-        self.playlist_tree.bind("<<TreeviewSelect>>",
-                                lambda _e: self._update_playlist_controls())
-        self.playlist_tree.bind("<Button-3>", self._context_menu)
+        self.queue_tree.tag_configure("playing", foreground=theme.ACCENT_HOVER)
+        self.queue_tree.bind("<Double-1>", self._double_click)
+        self.queue_tree.bind("<Return>", lambda _e: self._play_selected())
+        self.queue_tree.bind("<Delete>", lambda _e: self._remove_selected())
+        self.queue_tree.bind("<<TreeviewSelect>>",
+                             lambda _e: self._update_queue_controls())
+        self.queue_tree.bind("<Button-3>", self._context_menu)
 
         footer = ttk.Frame(card, style="Card.TFrame")
-        footer.grid(row=4, column=0, sticky="ew", pady=(10, 0))
+        footer.grid(row=3, column=0, sticky="ew", pady=(10, 0))
         self.play_selected_button = RoundButton(
             footer, text="Play", icon=self._icon("play", 14),
             command=self._play_selected, kind="accent",
             surface=theme.PANEL, radius=8,
         )
         self.play_selected_button.pack(side="left")
-        self.add_current_button = RoundButton(
-            footer, text="Add current", icon=self._icon("plus", 14),
-            command=self._add_current, kind="normal",
-            surface=theme.PANEL, radius=8,
-        )
-        self.add_current_button.pack(side="left", padx=(8, 0))
-
-        self.down_button = RoundButton(
-            footer, icon=self._icon("arrow_down", 16),
-            command=lambda: self._move_selected(1), kind="icon",
-            surface=theme.PANEL, radius=8,
-        )
-        self.down_button.pack(side="right", padx=(4, 0))
-        self.up_button = RoundButton(
-            footer, icon=self._icon("arrow_up", 16),
-            command=lambda: self._move_selected(-1), kind="icon",
-            surface=theme.PANEL, radius=8,
-        )
-        self.up_button.pack(side="right", padx=(4, 0))
         self.remove_button = RoundButton(
             footer, icon=self._icon("trash", 16), command=self._remove_selected,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.remove_button.pack(side="right", padx=(8, 0))
+        self.remove_button.pack(side="left", padx=(8, 0))
+        self.clear_button = RoundButton(
+            footer, text="Clear upcoming", command=self._clear_upcoming,
+            kind="normal", surface=theme.PANEL, radius=8,
+        )
+        self.clear_button.pack(side="right")
 
     # ------------------------------------------------------------------ icons
     def _icon(self, name: str, size: int = 18,
@@ -291,9 +250,16 @@ class PlayerScreen(ttk.Frame):
     # ------------------------------------------------------------------ player state
     def set_track(self, track: dict[str, Any] | None) -> None:
         new_id = track.get("id") if track else None
-        if new_id == self._track_id and (track is not None or self._empty_shown):
+        signature = (
+            (new_id, track.get("title"), track.get("artist"),
+             track.get("album"), track.get("duration"), track.get("art_key"))
+            if track is not None else None
+        )
+        if signature == self._track_signature and (
+                track is not None or self._empty_shown):
             return
         self._track_id = new_id
+        self._track_signature = signature
         self._empty_shown = track is None
         if track is None:
             self.title_label.configure(text="Nothing playing")
@@ -321,8 +287,7 @@ class PlayerScreen(ttk.Frame):
             text=formatting.duration(track.get("duration", 0)) if track else "0:00"
         )
         self._length = int(float(track.get("duration") or 0) * 1000) if track else 0
-        if hasattr(self, "playlist_tree"):
-            self._render_playlist()
+        self.refresh_queue(force=True)
 
     def set_playing(self, playing: bool) -> None:
         self.play_button.set_icon(
@@ -404,6 +369,8 @@ class PlayerScreen(ttk.Frame):
             player.set_volume(100)
             self.set_volume(player.volume)
             self.app.player_bar.set_volume(player.volume)
+        else:
+            self.set_volume(100)
         return "break"
 
     def _toggle(self) -> None:
@@ -481,302 +448,146 @@ class PlayerScreen(ttk.Frame):
             self.set_repeat(mode)
             self.app.player_bar.set_repeat(mode)
 
-    # ------------------------------------------------------------------ playlists
-    def refresh_playlists(self, select_id: int | None = None) -> None:
-        self._playlists = self.app.db.playlists()
-        names = [str(item.get("name") or "Playlist") for item in self._playlists]
-        self.playlist_box.configure(values=names)
-        ids = {int(item["id"]) for item in self._playlists}
-
-        target: int | None
-        if select_id is not None and int(select_id) in ids:
-            target = int(select_id)
-        elif self._playlist_id in ids:
-            target = self._playlist_id
-        elif self._playlists:
-            target = int(self._playlists[0]["id"])
-        else:
-            target = None
-
-        self._playlist_id = target
-        if target is None:
-            self.playlist_var.set("")
-            self._playlist_tracks = []
-            self._render_playlist()
-            self._update_playlist_meta()
-        else:
-            item = next(p for p in self._playlists if int(p["id"]) == target)
-            self.playlist_var.set(str(item.get("name") or "Playlist"))
-            self._load_playlist(target)
-        self._update_playlist_controls()
-
-    def select_playlist(self, playlist_id: int | None) -> None:
-        self.refresh_playlists(select_id=playlist_id)
-
-    def selected_playlist_id(self) -> int | None:
-        return self._playlist_id
-
-    def _playlist_selected(self, _event=None) -> None:
-        index = self.playlist_box.current()
-        if index < 0 or index >= len(self._playlists):
+    # ------------------------------------------------------------------ queue
+    def refresh_queue(self, force: bool = False) -> None:
+        player = self._player()
+        queue = list(player.queue) if player is not None else []
+        index = player.index if player is not None else None
+        signature = (
+            tuple((t.get("id"), t.get("title"), t.get("artist"),
+                   t.get("duration")) for t in queue),
+            index,
+        )
+        if not force and signature == self._queue_signature:
             return
-        self._playlist_id = int(self._playlists[index]["id"])
-        self._load_playlist(self._playlist_id)
-        self._update_playlist_controls()
-
-    def _load_playlist(self, playlist_id: int | None) -> None:
-        if playlist_id is None:
-            self._playlist_tracks = []
-        else:
-            self._playlist_tracks = self.app.db.playlist_tracks(int(playlist_id))
-        self._render_playlist()
-        self._update_playlist_meta()
-        self._update_playlist_controls()
-
-    def _render_playlist(self) -> None:
-        if not hasattr(self, "playlist_tree"):
-            return
-        self.playlist_tree.delete(*self.playlist_tree.get_children())
-        playing_id = None
-        player = self.app.player
-        if player is not None and player.current:
-            playing_id = player.current.get("id")
-        for index, track in enumerate(self._playlist_tracks):
-            is_playing = track.get("id") == playing_id
-            tags = ["even" if index % 2 else "odd"]
+        self._queue_signature = signature
+        self.queue_tree.delete(*self.queue_tree.get_children())
+        for position, track in enumerate(queue):
+            is_playing = position == index
+            tags = ["even" if position % 2 else "odd"]
             if is_playing:
                 tags.append("playing")
-            self.playlist_tree.insert(
-                "", "end", iid=str(track["id"]),
+            self.queue_tree.insert(
+                "", "end", iid=str(position),
                 values=(
-                    "\u25b6" if is_playing else str(index + 1),
+                    "\u25b6" if is_playing else str(position + 1),
                     track.get("title", ""), track.get("artist", ""),
                     formatting.duration(track.get("duration", 0)),
                 ),
                 tags=tuple(tags),
             )
+        if index is not None and 0 <= index < len(queue):
+            try:
+                self.queue_tree.see(str(index))
+            except tk.TclError:
+                pass
+        self._update_queue_meta(queue)
+        self._update_queue_controls()
 
-    def _update_playlist_meta(self) -> None:
-        if not hasattr(self, "playlist_meta"):
-            return
-        if self._playlist_id is None:
-            self.playlist_meta.configure(
-                text="Create a playlist to collect songs from your library."
+    def _update_queue_meta(self, queue: list[dict[str, Any]]) -> None:
+        if not queue:
+            self.queue_meta.configure(
+                text="The queue is empty. Play a song or add one from the library."
             )
             return
-        item = next(
-            (p for p in self._playlists if int(p["id"]) == self._playlist_id),
-            None,
+        seconds = sum(float(t.get("duration") or 0) for t in queue)
+        self.queue_meta.configure(
+            text=f"{len(queue):,} songs \u00b7 {formatting.duration_long(seconds)}"
         )
-        count = len(self._playlist_tracks)
-        if count == 0:
-            self.playlist_meta.configure(
-                text="Empty \u00b7 add songs from your library or the button below."
-            )
-            return
-        seconds = sum(float(t.get("duration") or 0) for t in self._playlist_tracks)
-        name = item.get("name") if item else "Playlist"
-        self.playlist_meta.configure(
-            text=f"{name} \u00b7 {count:,} songs \u00b7 "
-                 f"{formatting.duration_long(seconds)}"
-        )
-
-    def _update_playlist_controls(self) -> None:
-        if not hasattr(self, "play_selected_button"):
-            return
-        has_playlist = self._playlist_id is not None
-        has_tracks = bool(self._playlist_tracks)
-        try:
-            has_selection = bool(self.playlist_tree.selection())
-        except tk.TclError:
-            has_selection = False
-
-        for button, enabled in (
-            (self.rename_button, has_playlist),
-            (self.delete_button, has_playlist),
-            (self.add_current_button, has_playlist),
-            (self.play_selected_button, has_tracks),
-            (self.remove_button, has_selection),
-            (self.up_button, has_selection),
-            (self.down_button, has_selection),
-        ):
-            button.state(["!disabled"] if enabled else ["disabled"])
 
     def _selected_index(self) -> int | None:
-        selection = self.playlist_tree.selection()
+        selection = self.queue_tree.selection()
         if not selection:
             return None
         try:
-            track_id = int(selection[0])
+            return int(selection[0])
         except (TypeError, ValueError):
             return None
-        return next(
-            (i for i, track in enumerate(self._playlist_tracks)
-             if track.get("id") == track_id),
-            None,
-        )
 
-    def _select_playlist_track(self, track_id: Any) -> None:
-        iid = str(track_id)
-        try:
-            if self.playlist_tree.exists(iid):
-                self.playlist_tree.selection_set(iid)
-                self.playlist_tree.focus(iid)
-                self.playlist_tree.see(iid)
-        except tk.TclError:
-            pass
-
-    def _playlist_name(self) -> str:
-        item = next(
-            (p for p in self._playlists if int(p["id"]) == self._playlist_id),
-            None,
-        )
-        return str(item.get("name")) if item else "the playlist"
-
-    def _play_selected(self) -> None:
-        if not self._playlist_tracks:
-            return
-        index = self._selected_index()
-        if index is None:
-            index = 0
-        self.app.play_tracks(list(self._playlist_tracks), index)
-
-    def _double_click(self, event) -> None:
-        iid = self.playlist_tree.identify_row(event.y)
-        if not iid:
-            return
-        index = next(
-            (i for i, track in enumerate(self._playlist_tracks)
-             if str(track.get("id")) == iid),
-            None,
-        )
-        if index is not None:
-            self.app.play_tracks(list(self._playlist_tracks), index)
-
-    def _new_playlist(self) -> None:
-        name = ask_string(
-            self.app.root, "New playlist", "Name for the new playlist:",
-            "New playlist", "Create",
-        )
-        if not name:
-            return
-        playlist_id = self.app.db.create_playlist(name)
-        self.refresh_playlists(select_id=playlist_id)
-        self.app.toast(f"Created playlist \u201c{name}\u201d.")
-
-    def _rename_playlist(self) -> None:
-        if self._playlist_id is None:
-            return
-        current = self._playlist_name()
-        name = ask_string(
-            self.app.root, "Rename playlist", "New name for this playlist:",
-            current, "Rename",
-        )
-        if not name or name == current:
-            return
-        if self.app.db.rename_playlist(self._playlist_id, name):
-            self.refresh_playlists(select_id=self._playlist_id)
-            self.app.toast(f"Renamed playlist to \u201c{name}\u201d.")
-
-    def _delete_playlist(self) -> None:
-        if self._playlist_id is None:
-            return
-        name = self._playlist_name()
-        confirmed = ask_confirm(
-            self.app.root, "Delete playlist",
-            f"Delete the playlist \u201c{name}\u201d?\n\n"
-            "The songs stay in your library.",
-            confirm_text="Delete playlist",
-        )
-        if not confirmed:
-            return
-        self.app.db.delete_playlist(self._playlist_id)
-        self.refresh_playlists()
-        self.app.toast(f"Deleted playlist \u201c{name}\u201d.")
-
-    def _add_current(self) -> None:
-        if self._playlist_id is None:
-            self.app.toast("Create or select a playlist first.")
+    def _update_queue_controls(self) -> None:
+        if not hasattr(self, "play_selected_button"):
             return
         player = self._player()
-        if player is None or not player.current:
-            self.app.toast("Nothing is playing right now.")
+        queue = player.queue if player is not None else []
+        index = player.index if player is not None else None
+        selected = self._selected_index()
+        can_remove = selected is not None and selected != index
+        can_clear = bool(index is not None and index < len(queue) - 1)
+        for button, enabled in (
+            (self.play_selected_button, bool(queue)),
+            (self.remove_button, can_remove),
+            (self.clear_button, can_clear),
+        ):
+            button.state(["!disabled"] if enabled else ["disabled"])
+
+    def _play_selected(self) -> None:
+        index = self._selected_index()
+        player = self._player()
+        if player is None or index is None:
             return
-        track = player.current
-        track_id = track.get("id")
-        if track_id is None:
-            self.app.toast("That song is not in your library.")
+        if player.play_index(index):
+            self.refresh_queue(force=True)
+
+    def _double_click(self, event) -> None:
+        iid = self.queue_tree.identify_row(event.y)
+        if not iid:
             return
-        if self.app.db.add_to_playlist(self._playlist_id, int(track_id)):
-            playlist_id = self._playlist_id
-            self.refresh_playlists(select_id=playlist_id)
-            self._select_playlist_track(track_id)
-            self.app.refresh_playlist_views()
-            self.app.toast(f"Added \u201c{track.get('title', 'song')}\u201d to "
-                           f"{self._playlist_name()}.")
-        else:
-            self.app.toast("That song is already in this playlist.")
+        player = self._player()
+        if player is not None and player.play_index(int(iid)):
+            self.refresh_queue(force=True)
 
     def _remove_selected(self) -> None:
         index = self._selected_index()
-        if index is None or self._playlist_id is None:
+        player = self._player()
+        if player is None or index is None:
             return
-        track = self._playlist_tracks[index]
-        if self.app.db.remove_from_playlist(self._playlist_id, int(track["id"])):
-            playlist_id = self._playlist_id
-            self.refresh_playlists(select_id=playlist_id)
-            self.app.refresh_playlist_views()
+        if player.index is not None and index == player.index:
+            self.app.toast("The song that is playing can't be removed from the queue.")
+            return
+        track = player.queue[index]
+        if player.remove_from_queue(index):
+            self.refresh_queue(force=True)
             self.app.toast(f"Removed \u201c{track.get('title', 'song')}\u201d "
-                           "from the playlist.")
+                           "from the queue.")
 
-    def _move_selected(self, direction: int) -> None:
-        index = self._selected_index()
-        if index is None or self._playlist_id is None:
+    def _clear_upcoming(self) -> None:
+        player = self._player()
+        if player is None:
             return
-        track = self._playlist_tracks[index]
-        if self.app.db.move_playlist_track(
-            self._playlist_id, int(track["id"]), direction
-        ):
-            playlist_id = self._playlist_id
-            self.refresh_playlists(select_id=playlist_id)
-            self._select_playlist_track(track["id"])
+        removed = player.clear_upcoming()
+        self.refresh_queue(force=True)
+        if removed:
+            self.app.toast(f"Removed {removed:,} upcoming song"
+                           f"{'' if removed == 1 else 's'} from the queue.")
+        else:
+            self.app.toast("There are no upcoming songs to clear.")
 
     def _show_in_library(self) -> None:
         index = self._selected_index()
-        if index is None:
+        player = self._player()
+        if player is None or index is None:
             return
-        track = self._playlist_tracks[index]
-        self.app.reveal_in_library(int(track["id"]))
+        track = player.queue[index]
+        if track.get("id") is not None:
+            self.app.reveal_in_library(int(track["id"]))
 
     def _context_menu(self, event) -> None:
-        iid = self.playlist_tree.identify_row(event.y)
+        iid = self.queue_tree.identify_row(event.y)
         if not iid:
             return
-        self.playlist_tree.selection_set(iid)
-        self._update_playlist_controls()
+        self.queue_tree.selection_set(iid)
+        self._update_queue_controls()
         menu = tk.Menu(
             self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
             activebackground=theme.SELECT, activeforeground=theme.TEXT,
             bd=1, relief="solid", font=theme.font(9),
         )
-        menu.add_command(label="Play", command=self._play_selected)
-        menu.add_command(
-            label="Play next", command=self._play_next_selected
-        )
-        menu.add_separator()
-        menu.add_command(label="Move up", command=lambda: self._move_selected(-1))
-        menu.add_command(label="Move down", command=lambda: self._move_selected(1))
+        menu.add_command(label="Play now", command=self._play_selected)
         menu.add_separator()
         menu.add_command(label="Show in library", command=self._show_in_library)
-        menu.add_command(label="Remove from playlist",
+        menu.add_command(label="Remove from queue",
                          command=self._remove_selected)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
-
-    def _play_next_selected(self) -> None:
-        index = self._selected_index()
-        if index is None:
-            return
-        self.app.play_next(self._playlist_tracks[index])

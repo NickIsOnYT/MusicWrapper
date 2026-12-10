@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS playlists (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
     created_at  REAL NOT NULL,
-    updated_at  REAL NOT NULL
+    updated_at  REAL NOT NULL,
+    cover       BLOB
 );
 
 CREATE TABLE IF NOT EXISTS playlist_tracks (
@@ -96,7 +97,16 @@ class Database:
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(playlists)")
+        }
+        if "cover" not in columns:
+            self._conn.execute("ALTER TABLE playlists ADD COLUMN cover BLOB")
 
     # ------------------------------------------------------------------ library
     def upsert_track(self, meta: dict[str, Any]) -> int:
@@ -203,6 +213,19 @@ class Database:
             self._conn.execute("DELETE FROM folders WHERE path=?", (_norm(path),))
             self._conn.commit()
 
+    # ------------------------------------------------------------------ albums
+    def albums(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT album, MIN(artist) AS artist, COUNT(*) AS track_count,
+                          MAX(art_key) AS art_key
+                   FROM tracks
+                   WHERE album NOT IN ('', 'Unknown Album')
+                   GROUP BY album COLLATE NOCASE
+                   ORDER BY album COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
@@ -223,6 +246,7 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT p.id, p.name, p.created_at, p.updated_at,
+                          p.cover IS NOT NULL AS has_cover,
                           (SELECT COUNT(*) FROM playlist_tracks pt
                             WHERE pt.playlist_id = p.id) AS track_count
                    FROM playlists p
@@ -234,6 +258,7 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 """SELECT p.id, p.name, p.created_at, p.updated_at,
+                          p.cover IS NOT NULL AS has_cover,
                           (SELECT COUNT(*) FROM playlist_tracks pt
                             WHERE pt.playlist_id = p.id) AS track_count
                    FROM playlists p WHERE p.id=?""",
@@ -270,6 +295,37 @@ class Database:
                 "DELETE FROM playlists WHERE id=?", (int(playlist_id),)
             )
             self._conn.commit()
+
+    def set_playlist_cover(self, playlist_id: int, data: bytes | None) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE playlists SET cover=?, updated_at=? WHERE id=?",
+                (data, time.time(), int(playlist_id)),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def playlist_cover(self, playlist_id: int) -> bytes | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT cover FROM playlists WHERE id=?", (int(playlist_id),)
+            ).fetchone()
+        if not row or row["cover"] is None:
+            return None
+        return bytes(row["cover"])
+
+    def playlist_cover_keys(self, playlist_id: int,
+                            limit: int = 4) -> list[str | None]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT t.art_key
+                   FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+                   WHERE pt.playlist_id = ?
+                   ORDER BY pt.position, pt.id
+                   LIMIT ?""",
+                (int(playlist_id), max(1, int(limit))),
+            ).fetchall()
+        return [row["art_key"] for row in rows]
 
     def playlist_tracks(self, playlist_id: int) -> list[dict[str, Any]]:
         with self._lock:

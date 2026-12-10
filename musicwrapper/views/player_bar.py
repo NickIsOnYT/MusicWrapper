@@ -21,6 +21,7 @@ class PlayerBar(ttk.Frame):
         self.columnconfigure(2, minsize=280, weight=0)
         self.rowconfigure(1, weight=1)
         self._track_id: int | None = None
+        self._track_signature: Any = None
         self._empty_shown = False
         self._length = 0
         self._art_photo: ImageTk.PhotoImage | None = None
@@ -134,8 +135,8 @@ class PlayerBar(ttk.Frame):
         self.volume_label.pack(side="left", padx=(6, 0))
 
         self.expand_button = RoundButton(
-            tools, icon=self._icon("expand", 18), command=self._expand,
-            kind="icon", surface=theme.PANEL, radius=8,
+            tools, icon=self._icon("expand", 26), command=self._expand,
+            kind="icon", surface=theme.PANEL, radius=10,
         )
         self.expand_button.pack(side="left", padx=(10, 0))
 
@@ -156,9 +157,16 @@ class PlayerBar(ttk.Frame):
     # ------------------------------------------------------------------ public
     def set_track(self, track: dict[str, Any] | None) -> None:
         new_id = track.get("id") if track else None
-        if new_id == self._track_id and (track is not None or self._empty_shown):
+        signature = (
+            (new_id, track.get("title"), track.get("artist"),
+             track.get("album"), track.get("duration"), track.get("art_key"))
+            if track is not None else None
+        )
+        if signature == self._track_signature and (
+                track is not None or self._empty_shown):
             return
         self._track_id = new_id
+        self._track_signature = signature
         self._empty_shown = track is None
         if track is None:
             self.title_label.configure(text="Nothing playing")
@@ -225,7 +233,7 @@ class PlayerBar(ttk.Frame):
     def set_expanded(self, expanded: bool) -> None:
         self._expanded = bool(expanded)
         self.expand_button.set_icon(
-            self._icon("collapse" if self._expanded else "expand", 18)
+            self._icon("collapse" if self._expanded else "expand", 26)
         )
 
     def update_progress(self, position: int, length: int) -> None:

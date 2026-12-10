@@ -6,9 +6,9 @@ from datetime import datetime
 from tkinter import ttk
 from typing import Any
 
-from PIL import ImageTk
-
-from .. import artwork, config, icons, theme, wrapped_config
+from .. import config, icons, theme, wrapped_config
+from ..thumbar import ThumbarButtons
+from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
 from ..ui_pickers import DatePickerPopup, TimePickerPopup
 
@@ -17,13 +17,19 @@ class SettingsView(ttk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
         super().__init__(master, style="TFrame")
         self.app = app
-        self._logo_photo: ImageTk.PhotoImage | None = None
         self._wrapped_entries: list[tuple[ttk.Entry, tk.BooleanVar]] = []
         self._suppress_save = False
         self._picker: tk.Toplevel | None = None
 
         settings = wrapped_config.load(app.db)
         self.dark_var = tk.BooleanVar(value=theme.MODE == "dark")
+        self.open_maximized = tk.BooleanVar(value=self._open_maximized_enabled())
+        self.taskbar_controls = tk.BooleanVar(
+            value=self._taskbar_controls_enabled()
+        )
+        self.close_to_tray = tk.BooleanVar(value=self._close_to_tray_enabled())
+        self._taskbar_available = ThumbarButtons.available()
+        self._tray_available = TrayIcon.available()
 
         self.start_enabled = tk.BooleanVar(value=settings.start_enabled)
         self.start_date = tk.StringVar(value=wrapped_config.format_md(settings.start, False))
@@ -54,7 +60,6 @@ class SettingsView(ttk.Frame):
         self._library_tab()
         self._playback_tab()
         self._wrapped_tab()
-        self._about_tab()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
     def _tab(self, title: str) -> ttk.Frame:
@@ -82,6 +87,70 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(body, text="Use dark colours across the app.",
                   style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
+
+        window = self._card(
+            tab, "Window",
+            "Choose how the main window opens, returns from the tray and "
+            "appears in the taskbar preview.",
+        )
+        ttk.Checkbutton(
+            window, text="Always open the main window maximized",
+            variable=self.open_maximized, style="Settings.TCheckbutton",
+            command=self._toggle_open_maximized,
+        ).pack(anchor="w")
+        ttk.Label(
+            window,
+            text="The main window fills the screen on startup. MusicWrapper "
+                 "also remembers its normal size and position.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        taskbar_check = ttk.Checkbutton(
+            window,
+            text="Show previous, play/pause and next in the taskbar preview",
+            variable=self.taskbar_controls, style="Settings.TCheckbutton",
+            command=self._toggle_taskbar_controls,
+        )
+        taskbar_check.pack(anchor="w", pady=(12, 0))
+        if self._taskbar_available:
+            ttk.Label(
+                window,
+                text="Controls playback from the thumbnail shown when you "
+                     "hover over MusicWrapper's taskbar button.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+        else:
+            taskbar_check.state(["disabled"])
+            ttk.Label(
+                window,
+                text="Taskbar preview controls require Windows and the "
+                     "comtypes package.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        tray = self._card(
+            tab, "System tray",
+            "Keep MusicWrapper running in the notification area when the "
+            "window is closed. The tray menu can reopen it or quit for good.",
+        )
+        check = ttk.Checkbutton(
+            tray, text="Close button hides MusicWrapper to the tray",
+            variable=self.close_to_tray, style="Settings.TCheckbutton",
+            command=self._toggle_close_to_tray,
+        )
+        check.pack(anchor="w")
+        if self._tray_available:
+            ttk.Label(
+                tray, text="Click the tray icon to reopen MusicWrapper.",
+                style="CardMuted.TLabel",
+            ).pack(anchor="w", pady=(2, 0))
+        else:
+            check.state(["disabled"])
+            ttk.Label(
+                tray, text="The system tray needs the pystray package. "
+                           "Install it with: pip install pystray",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
 
     def _library_tab(self) -> None:
         tab = self._tab("Library")
@@ -219,28 +288,6 @@ class SettingsView(ttk.Frame):
             entry.bind("<Return>", lambda _e: self._save_wrapped())
             self._wrapped_entries.append((entry, enabled))
 
-    def _about_tab(self) -> None:
-        tab = self._tab("About")
-        body = self._card(tab, f"About {config.APP_NAME}")
-        logo = artwork.logo_photo(44, theme.PANEL)
-        row = ttk.Frame(body, style="Card.TFrame")
-        row.pack(anchor="w")
-        if logo is not None:
-            self._logo_photo = logo
-            tk.Label(row, image=logo, bg=theme.PANEL, bd=0).pack(
-                side="left", padx=(0, 10)
-            )
-        text = ttk.Frame(row, style="Card.TFrame")
-        text.pack(side="left")
-        ttk.Label(text, text=config.APP_NAME, style="Card.TLabel",
-                  font=theme.font(10, "bold")).pack(anchor="w")
-        ttk.Label(text, text=f"Version {config.VERSION}",
-                  style="CardMuted.TLabel").pack(anchor="w")
-        ttk.Label(
-            body, text=f"Data folder:\n{config.DATA_DIR}",
-            style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w", pady=(12, 0))
-
     # ------------------------------------------------------------------ public
     def selected_tab(self) -> int:
         try:
@@ -282,6 +329,35 @@ class SettingsView(ttk.Frame):
 
     def _toggle_dark(self) -> None:
         self.app.set_theme_mode("dark" if self.dark_var.get() else "light")
+
+    def _open_maximized_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("open_maximized", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_open_maximized(self) -> None:
+        self.app.set_open_maximized(bool(self.open_maximized.get()))
+
+    def _taskbar_controls_enabled(self) -> bool:
+        try:
+            return (
+                self.app.db.get_setting("taskbar_controls", "1") or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def _toggle_taskbar_controls(self) -> None:
+        self.app.set_taskbar_controls(bool(self.taskbar_controls.get()))
+
+    def _close_to_tray_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("close_to_tray", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_close_to_tray(self) -> None:
+        self.app.set_close_to_tray(bool(self.close_to_tray.get()))
 
     def _wrapped_toggled(self) -> None:
         self._sync_wrapped_state()

@@ -142,6 +142,48 @@ class Player:
         insert_at = min(len(self.queue), self.index + 1)
         self.queue.insert(insert_at, track)
 
+    def enqueue(self, track: dict[str, Any]) -> bool:
+        """Append one track to the current queue, or start playing it."""
+        if self.current is None or not self.queue:
+            return self.play_queue([track], 0)
+        self.queue.append(track)
+        return True
+
+    def enqueue_many(self, tracks: list[dict[str, Any]]) -> int:
+        if not tracks:
+            return 0
+        if self.current is None or not self.queue:
+            self.play_queue(tracks, 0)
+            return len(tracks)
+        self.queue.extend(tracks)
+        return len(tracks)
+
+    def play_index(self, index: int) -> bool:
+        if not self.queue or index < 0 or index >= len(self.queue):
+            return False
+        self.index = index
+        return self._start(self.queue[index])
+
+    def remove_from_queue(self, index: int) -> bool:
+        """Remove a queued track by position; the playing track is kept."""
+        if not self.queue or index < 0 or index >= len(self.queue):
+            return False
+        if self.index is not None and index == self.index:
+            return False
+        self.queue.pop(index)
+        if self.index is not None and index < self.index:
+            self.index -= 1
+        return True
+
+    def clear_upcoming(self) -> int:
+        """Drop every queued track after the one currently playing."""
+        if self.index is None:
+            return 0
+        removed = max(0, len(self.queue) - self.index - 1)
+        if removed:
+            self.queue = self.queue[: self.index + 1]
+        return removed
+
     def toggle(self) -> bool:
         if self.current is None:
             if self.queue:

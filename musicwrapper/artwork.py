@@ -1,13 +1,14 @@
 """Load cover art and the user-supplied application logo."""
 from __future__ import annotations
 
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 from tkinter import ttk
 
-from . import config, theme
+from . import config, icons, theme
 
 _ART_CACHE: dict[tuple[str, int], Image.Image | None] = {}
 _UNKNOWN_CACHE: dict[tuple[int, str], Image.Image] = {}
@@ -102,6 +103,71 @@ def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoIma
         image = placeholder(size, background)
     image = rounded(image, max(3, round(size * 0.12)), background)
     return ImageTk.PhotoImage(image)
+
+
+def cover_from_bytes(data: bytes | None, size: int,
+                     background: str) -> Image.Image | None:
+    """Decode stored playlist image bytes into a rounded square cover."""
+    if not data:
+        return None
+    size = max(1, int(size))
+    try:
+        with Image.open(BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source)
+            image = ImageOps.fit(image.convert("RGB"), (size, size), Image.LANCZOS)
+    except Exception:
+        return None
+    return rounded(image, max(3, round(size * 0.11)), background)
+
+
+def read_cover_file(path: str | Path, size: int = 384) -> bytes | None:
+    """Read an image file into compact square JPEG bytes for a playlist."""
+    try:
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source)
+            image = ImageOps.fit(image.convert("RGB"), (size, size), Image.LANCZOS)
+            output = BytesIO()
+            image.save(output, "JPEG", quality=90)
+            return output.getvalue()
+    except Exception:
+        return None
+
+
+def playlist_cover(art_keys: list[str | None] | None, custom: bytes | None,
+                   size: int, background: str) -> Image.Image:
+    """Custom playlist image, or a 2x2 grid of the first four track covers."""
+    size = max(1, int(size))
+    if custom:
+        image = cover_from_bytes(custom, size, background)
+        if image is not None:
+            return image
+    keys = [key for key in (art_keys or []) if key is not None][:4]
+    if not keys:
+        canvas = Image.new("RGB", (size, size), theme.SURFACE_3)
+        icon = icons.render("playlist", max(10, size // 2), theme.MUTED)
+        canvas.paste(icon, ((size - icon.width) // 2, (size - icon.height) // 2), icon)
+        return rounded(canvas, max(3, size // 10), background)
+
+    gap = max(1, size // 16)
+    cell = max(1, (size - gap) // 2)
+    canvas = Image.new("RGB", (size, size), background)
+    positions = [(0, 0), (size - cell, 0), (0, size - cell), (size - cell, size - cell)]
+    for key, position in zip(keys, positions):
+        art = load_art(key, cell)
+        if art is None:
+            art = Image.new("RGB", (cell, cell), theme.SURFACE_3)
+        else:
+            art = rounded(art, max(2, cell // 10), background)
+        canvas.paste(art, position)
+    return rounded(canvas, max(3, size // 10), background)
+
+
+def playlist_cover_photo(art_keys: list[str | None] | None, custom: bytes | None,
+                         size: int, parent: Any,
+                         background: str | None = None) -> ImageTk.PhotoImage:
+    bg = background or _widget_bg(parent) or theme.SIDEBAR
+    image = playlist_cover(art_keys, custom, size, bg)
+    return ImageTk.PhotoImage(image, master=parent)
 
 
 def load_logo(size: int, background: str | None = None) -> Image.Image | None:

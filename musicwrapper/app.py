@@ -13,10 +13,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any
 
-from . import artwork, config, metadata, theme, win_theme, wrapped_config
+from . import artwork, config, metadata, theme, thumbar, win_theme, wrapped_config
 from .db import Database
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
+from .tray import TrayIcon
 from .ui_controls import Toast
 from .ui_dialogs import ask_confirm, ask_string
 from .ui_menu import MenuBar
@@ -48,6 +49,9 @@ class MusicWrapperApp:
         theme.apply_ttk(self.root)
 
         self.folder_filter: str | None = None
+        self.playlist_filter: int | None = None
+        self.album_filter: str | None = None
+        self.sidebar_mode = "folders"
         self.scanning = False
         self._scan_thread: threading.Thread | None = None
         self._scan_cancel: threading.Event | None = None
@@ -62,6 +66,15 @@ class MusicWrapperApp:
         self.log_window: LogWindow | None = None
         self.metadata_dialog: MetadataDialog | None = None
         self.player_screen: PlayerScreen | None = None
+        self._player_expanded = False
+        self._tray: TrayIcon | None = None
+        self._thumbar: thumbar.ThumbarButtons | None = None
+        self._tray_events: queue.Queue[str] = queue.Queue()
+        self._hidden_to_tray = False
+        self._tray_hidden_windows: list[tk.Misc] = []
+        self._normal_geometry: str | None = None
+        self._hidden_window_state = "normal"
+        self._hidden_window_geometry: str | None = None
 
         self.player: Player | None = None
         self.player_error = ""
@@ -79,7 +92,6 @@ class MusicWrapperApp:
         self._setup_window()
         self._build()
         self._bind_keys()
-        self._sync_log_button()
 
         self._apply_player_state()
         self.refresh_sidebar()
@@ -93,6 +105,7 @@ class MusicWrapperApp:
         # ignore DWM attributes set before the first show.
         self.root.after(120, self._apply_native_window_theme)
         self.root.after(250, self._restore_log_window)
+        self.root.after(200, self._init_thumbar)
 
     # ------------------------------------------------------------------ window
     def _setup_window(self) -> None:
@@ -112,9 +125,52 @@ class MusicWrapperApp:
                 self.root.geometry(geometry)
         else:
             self.root.geometry(geometry)
+        # Remember the restored (non-maximized) geometry so the window can be
+        # reopened at its previous size and position.
+        self._normal_geometry = geometry
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
         self._apply_window_icon()
         try:
-            self.root.protocol("WM_DELETE_WINDOW", self.close)
+            self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
+        except tk.TclError:
+            pass
+        if self._open_maximized_enabled():
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+
+    def _on_root_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+            geometry = self.root.geometry()
+        except tk.TclError:
+            return
+        if geometry and not geometry.startswith("1x1"):
+            self._normal_geometry = geometry
+
+    def _open_maximized_enabled(self) -> bool:
+        try:
+            return (self.db.get_setting("open_maximized", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def set_open_maximized(self, enabled: bool) -> None:
+        try:
+            self.db.set_setting("open_maximized", "1" if enabled else "0")
+        except Exception:
+            pass
+        try:
+            zoomed = self.root.state() == "zoomed"
+            if enabled:
+                self.root.state("zoomed")
+            elif zoomed:
+                self.root.state("normal")
+                if self._normal_geometry:
+                    self.root.geometry(self._normal_geometry)
         except tk.TclError:
             pass
 
@@ -142,23 +198,12 @@ class MusicWrapperApp:
                 None,
                 ("Exit", self.close, ""),
             ]),
-            ("Playback", [
-                ("Play / Pause", self._toggle_playback, "Space"),
-                ("Previous", lambda: self._skip(-1), "Ctrl+Left"),
-                ("Next", lambda: self._skip(1), "Ctrl+Right"),
-                None,
-                ("Shuffle", self._toggle_shuffle, ""),
-                ("Repeat", self._cycle_repeat, ""),
-            ]),
             ("View", [
                 ("Library", lambda: self.show_view("library"), "Ctrl+1"),
-                ("Player screen", self.toggle_player_screen, "Ctrl+4"),
                 ("Wrapped\u2026", lambda: self.show_view("wrapped"), "Ctrl+2"),
                 ("Settings\u2026", lambda: self.show_view("settings"), "Ctrl+3"),
                 None,
                 ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
-                None,
-                ("Find in library\u2026", self.focus_search, "Ctrl+F"),
             ]),
             ("Help", [
                 ("About MusicWrapper", self._about, ""),
@@ -199,7 +244,6 @@ class MusicWrapperApp:
 
         self.player_screen = None
         self.toast_widget = Toast(self.root, bottom_offset=116)
-        self.sidebar.refresh_folders(self.db.folders())
 
     def _bind_keys(self) -> None:
         self.root.bind("<space>", self._key_space)
@@ -228,8 +272,7 @@ class MusicWrapperApp:
         return "break"
 
     def _key_escape(self, _event=None):
-        screen = self._screen()
-        if screen is not None and screen.winfo_ismapped():
+        if self._player_expanded:
             self.hide_player_screen()
             return "break"
         return None
@@ -249,12 +292,58 @@ class MusicWrapperApp:
     def _skip(self, direction: int) -> None:
         if self._text_focus():
             return
-        if self.player is None:
-            return
         if direction > 0:
-            self.player.next()
+            self._transport_next()
         else:
+            self._transport_previous()
+
+    def _transport_previous(self) -> None:
+        if self.player is not None:
             self.player.previous()
+
+    def _transport_next(self) -> None:
+        if self.player is not None:
+            self.player.next()
+
+    def _taskbar_controls_enabled(self) -> bool:
+        try:
+            return (
+                self.db.get_setting("taskbar_controls", "1") or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def set_taskbar_controls(self, enabled: bool) -> None:
+        try:
+            self.db.set_setting("taskbar_controls", "1" if enabled else "0")
+        except Exception:
+            pass
+        if enabled:
+            if self._thumbar is not None:
+                self._thumbar.set_visible(True)
+            else:
+                self._init_thumbar()
+        elif self._thumbar is not None:
+            self._thumbar.set_visible(False)
+
+    def _init_thumbar(self) -> None:
+        if self._closing:
+            return
+        if self._thumbar is not None:
+            self._thumbar.set_visible(self._taskbar_controls_enabled())
+            return
+        if not self._taskbar_controls_enabled():
+            return
+        if not thumbar.ThumbarButtons.available():
+            return
+        controller = thumbar.ThumbarButtons(
+            self.root, self._transport_previous, self._toggle_playback,
+            self._transport_next,
+        )
+        if controller.start():
+            self._thumbar = controller
+            if self.player is not None:
+                controller.set_playing(self.player.playing)
 
     def focus_search(self) -> None:
         self.show_view("library")
@@ -278,6 +367,7 @@ class MusicWrapperApp:
             self.show_library()
 
     def show_library(self) -> None:
+        self.hide_player_screen()
         try:
             self.root.deiconify()
             self.root.lift()
@@ -295,20 +385,22 @@ class MusicWrapperApp:
         except tk.TclError:
             return None
 
-    def show_player_screen(self, playlist_id: int | None = None) -> None:
+    def show_player_screen(self) -> None:
         screen = self._screen()
         if screen is None:
             screen = PlayerScreen(self.stage, self)
             self.player_screen = screen
         screen.place(relx=0, rely=0, relwidth=1, relheight=1)
         screen.tkraise()
-        if playlist_id is not None:
-            screen.select_playlist(playlist_id)
-        else:
-            screen.refresh_playlists()
+        screen.refresh_queue(force=True)
         self.player_bar.set_expanded(True)
+        self._player_expanded = True
         self._apply_player_state()
-        self.show_library()
+        try:
+            self.root.deiconify()
+            self.root.lift()
+        except tk.TclError:
+            pass
         screen.focus_set()
 
     def hide_player_screen(self) -> None:
@@ -322,14 +414,10 @@ class MusicWrapperApp:
             self.player_bar.set_expanded(False)
         except tk.TclError:
             pass
+        self._player_expanded = False
 
     def toggle_player_screen(self) -> None:
-        screen = self._screen()
-        try:
-            expanded = bool(screen is not None and screen.winfo_ismapped())
-        except tk.TclError:
-            expanded = False
-        if expanded:
+        if self._player_expanded:
             self.hide_player_screen()
         else:
             self.show_player_screen()
@@ -380,7 +468,6 @@ class MusicWrapperApp:
                 self.db.set_setting("show_log", "0")
             except Exception:
                 pass
-            self._sync_log_button()
 
     def wrapped_settings_changed(self) -> None:
         self.mark_wrapped_dirty()
@@ -395,15 +482,6 @@ class MusicWrapperApp:
             window.view.mark_dirty()
 
     # ------------------------------------------------------------------ debug log
-    def _sync_log_button(self) -> None:
-        visible = bool(
-            self.log_window is not None and self.log_window.winfo_exists()
-        )
-        try:
-            self.library_view.set_log_visible(visible)
-        except Exception:
-            pass
-
     def show_log_window(self, geometry: str | None = None, focus: bool = True,
                         level: int | None = None) -> None:
         window = self.log_window
@@ -420,7 +498,6 @@ class MusicWrapperApp:
             self.db.set_setting("show_log", "1")
         except Exception:
             pass
-        self._sync_log_button()
 
     def toggle_log_window(self) -> None:
         window = self.log_window
@@ -441,7 +518,6 @@ class MusicWrapperApp:
             self.db.set_setting("show_log", "0")
         except Exception:
             pass
-        self._sync_log_button()
         if window is not None:
             try:
                 if window.winfo_exists():
@@ -565,8 +641,7 @@ class MusicWrapperApp:
         log_geometry = self.log_window.geometry() if log_open else None
         log_level = self.log_window._threshold() if log_open else None
         screen = self._screen()
-        player_expanded = bool(screen is not None and screen.winfo_ismapped())
-        playlist_id = screen.selected_playlist_id() if player_expanded else None
+        player_expanded = bool(self._player_expanded and screen is not None)
 
         for child in list(self.root.winfo_children()):
             child.destroy()
@@ -602,8 +677,7 @@ class MusicWrapperApp:
             self.show_log_window(geometry=log_geometry, focus=False,
                                  level=log_level)
         if player_expanded:
-            self.show_player_screen(playlist_id=playlist_id)
-        self._sync_log_button()
+            self.show_player_screen()
 
     def _apply_native_window_theme(self) -> None:
         if not self._closing:
@@ -644,19 +718,71 @@ class MusicWrapperApp:
 
     # ------------------------------------------------------------------ library actions
     def refresh_sidebar(self) -> None:
-        self.sidebar.refresh_folders(self.db.folders())
+        folders = self.db.folders()
+        playlists = self.db.playlists()
+        albums = self.db.albums()
+
+        playlist_ids = {int(item["id"]) for item in playlists}
+        if self.playlist_filter is not None and int(self.playlist_filter) not in playlist_ids:
+            self.playlist_filter = None
+        album_names = {str(item.get("album") or "").casefold() for item in albums}
+        if self.album_filter is not None and str(self.album_filter).casefold() not in album_names:
+            self.album_filter = None
+
+        self.sidebar.refresh_folders(folders)
+        self.sidebar.refresh_playlists(playlists)
+        self.sidebar.refresh_albums(albums)
         self.sidebar.refresh_stats(self.db.library_stats())
+
+    def clear_filters(self) -> None:
+        self.folder_filter = None
+        self.playlist_filter = None
+        self.album_filter = None
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_sidebar_mode(self, mode: str) -> None:
+        if mode not in {"folders", "playlists", "albums"}:
+            mode = "folders"
+        self.sidebar_mode = mode
+        self.folder_filter = None
+        self.playlist_filter = None
+        self.album_filter = None
+        self.sidebar.set_mode(mode)
+        self.library_view.refresh(preserve_scroll=False)
 
     def set_folder_filter(self, path: str | None) -> None:
         if path is not None and self.folder_filter == path:
             path = None
         self.folder_filter = path
-        self.sidebar.set_filter(path)
+        self.playlist_filter = None
+        self.album_filter = None
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_playlist_filter(self, playlist_id: int | None) -> None:
+        if playlist_id is not None and self.playlist_filter == playlist_id:
+            playlist_id = None
+        self.playlist_filter = playlist_id
+        self.folder_filter = None
+        self.album_filter = None
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_album_filter(self, album: str | None) -> None:
+        if album is not None and self.album_filter == album:
+            album = None
+        self.album_filter = album
+        self.folder_filter = None
+        self.playlist_filter = None
+        self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
     def filter_library_by(self, text: str) -> None:
         self.folder_filter = None
-        self.sidebar.set_filter(None)
+        self.playlist_filter = None
+        self.album_filter = None
+        self.sidebar.sync_selection()
         self.show_view("library")
         self.library_view.set_search_text(text)
 
@@ -667,6 +793,7 @@ class MusicWrapperApp:
             self.toast(self.player_error or "Playback is unavailable.")
             return
         self.player.play_queue(tracks, index)
+        self._refresh_queue_views()
 
     def play_track_id(self, track_id: int) -> None:
         track = self.db.get_track(track_id)
@@ -683,16 +810,126 @@ class MusicWrapperApp:
             self.play_tracks([track], 0)
         else:
             self.player.play_next(track)
+            self._refresh_queue_views()
             self.toast(f"Playing next: {track.get('title', 'song')}", 2200)
 
-    # ------------------------------------------------------------------ playlists
-    def refresh_playlist_views(self, select_id: int | None = None) -> None:
+    def enqueue_tracks(self, tracks: list[dict[str, Any]]) -> None:
+        """Append songs to the play queue, starting playback when idle."""
+        tracks = [track for track in tracks if track]
+        if not tracks:
+            return
+        if self.player is None:
+            self.toast(self.player_error or "Playback is unavailable.")
+            return
+        started = self.player.current is None
+        added = self.player.enqueue_many(tracks)
+        if added <= 0:
+            return
+        self._refresh_queue_views()
+        if started:
+            if added == 1:
+                self.toast(f"Playing \u201c{tracks[0].get('title', 'song')}\u201d.")
+            else:
+                self.toast(f"Playing {added:,} songs from the queue.")
+        else:
+            suffix = "" if added == 1 else "s"
+            self.toast(f"Added {added:,} song{suffix} to the queue.")
+
+    def _refresh_queue_views(self) -> None:
         screen = self._screen()
         if screen is not None:
             try:
-                screen.refresh_playlists(select_id=select_id)
+                screen.refresh_queue(force=True)
             except tk.TclError:
                 pass
+
+    # ------------------------------------------------------------------ playlists
+    def refresh_playlist_views(self, select_id: int | None = None) -> None:
+        """Refresh the playlist list shown in the sidebar."""
+        self.refresh_sidebar()
+
+    def play_playlist(self, playlist_id: int) -> None:
+        tracks = self.db.playlist_tracks(int(playlist_id))
+        if not tracks:
+            self.toast("That playlist is empty.")
+            return
+        self.play_tracks(tracks, 0)
+
+    def add_current_to_playlist(self, playlist_id: int) -> None:
+        current = self.player.current if self.player is not None else None
+        if not current:
+            self.toast("Play a song first.")
+            return
+        self.add_to_playlist(playlist_id, [current])
+
+    def rename_playlist_dialog(self, playlist_id: int) -> None:
+        item = self.db.get_playlist(int(playlist_id))
+        if not item:
+            self.refresh_sidebar()
+            self.toast("That playlist no longer exists.")
+            return
+        current = str(item.get("name") or "Playlist")
+        name = ask_string(
+            self.root, "Rename playlist", "New name for the playlist:",
+            current, "Rename",
+        )
+        if not name or name == current:
+            return
+        if self.db.rename_playlist(int(playlist_id), name):
+            self.refresh_sidebar()
+            self.toast(f"Renamed playlist to \u201c{name}\u201d.")
+        else:
+            self.toast("Could not rename that playlist.")
+
+    def delete_playlist_dialog(self, playlist_id: int) -> None:
+        item = self.db.get_playlist(int(playlist_id))
+        if not item:
+            self.refresh_sidebar()
+            self.toast("That playlist no longer exists.")
+            return
+        name = str(item.get("name") or "this playlist")
+        confirmed = ask_confirm(
+            self.root, "Delete playlist",
+            f"Delete \u201c{name}\u201d?\n\nThe songs stay in your library.",
+            confirm_text="Delete",
+        )
+        if not confirmed:
+            return
+        if self.playlist_filter == int(playlist_id):
+            self.playlist_filter = None
+        self.db.delete_playlist(int(playlist_id))
+        self.refresh_sidebar()
+        self.library_view.refresh(preserve_scroll=False)
+        self.toast(f"Deleted playlist \u201c{name}\u201d.")
+
+    def choose_playlist_cover(self, playlist_id: int) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Choose a playlist image",
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        data = artwork.read_cover_file(path)
+        if data is None:
+            self.toast("Could not read that image.")
+            return
+        if not self.db.set_playlist_cover(int(playlist_id), data):
+            self.refresh_sidebar()
+            self.toast("That playlist no longer exists.")
+            return
+        self.refresh_sidebar()
+        self.toast("Updated the playlist image.")
+
+    def reset_playlist_cover(self, playlist_id: int) -> None:
+        if self.db.set_playlist_cover(int(playlist_id), None):
+            self.refresh_sidebar()
+            self.toast("Removed the playlist image.")
+        else:
+            self.refresh_sidebar()
+            self.toast("That playlist no longer exists.")
 
     def add_to_playlist(self, playlist_id: int, tracks: list[dict[str, Any]]) -> None:
         if not tracks:
@@ -711,6 +948,8 @@ class MusicWrapperApp:
         item = self.db.get_playlist(int(playlist_id))
         name = item.get("name") if item else "playlist"
         self.refresh_playlist_views(select_id=int(playlist_id))
+        if added and self.playlist_filter == int(playlist_id):
+            self.library_view.refresh(preserve_scroll=False)
         if added:
             suffix = "" if added == 1 else "s"
             self.toast(f"Added {added:,} song{suffix} to \u201c{name}\u201d.")
@@ -732,7 +971,9 @@ class MusicWrapperApp:
             log.exception("Could not create playlist")
             self.toast(f"Could not create the playlist: {exc}")
             return
-        self.refresh_playlist_views(select_id=playlist_id)
+        self.refresh_sidebar()
+        self.set_sidebar_mode("playlists")
+        self.set_playlist_filter(playlist_id)
         if tracks:
             self.add_to_playlist(playlist_id, tracks)
         else:
@@ -742,8 +983,10 @@ class MusicWrapperApp:
         self.hide_player_screen()
         self.show_view("library")
         self.folder_filter = None
+        self.playlist_filter = None
+        self.album_filter = None
         try:
-            self.sidebar.set_filter(None)
+            self.sidebar.sync_selection()
         except Exception:
             pass
         try:
@@ -977,6 +1220,8 @@ class MusicWrapperApp:
         screen = self._screen()
         if screen is not None:
             screen.set_playing(playing)
+        if self._thumbar is not None:
+            self._thumbar.set_playing(playing)
 
     def _on_player_error(self, message: str) -> None:
         self.toast(message, 4200)
@@ -992,6 +1237,9 @@ class MusicWrapperApp:
             self.root.title(config.APP_NAME)
 
     def _tick(self) -> None:
+        if self._closing:
+            return
+        self._poll_tray_events()
         if self._closing:
             return
         if self.player is not None:
@@ -1035,6 +1283,121 @@ class MusicWrapperApp:
                     60_000, self._check_wrapped_popup
                 )
 
+    # ------------------------------------------------------------------ tray
+    def set_close_to_tray(self, enabled: bool) -> None:
+        try:
+            self.db.set_setting("close_to_tray", "1" if enabled else "0")
+        except Exception:
+            pass
+        if not enabled and self._hidden_to_tray:
+            self._restore_from_tray()
+
+    def _close_to_tray_enabled(self) -> bool:
+        try:
+            return (self.db.get_setting("close_to_tray", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _on_close_requested(self) -> None:
+        if self._closing:
+            return
+        if self._close_to_tray_enabled() and self._hide_to_tray():
+            return
+        self.close()
+
+    def _hide_to_tray(self) -> bool:
+        if self._hidden_to_tray:
+            return True
+        if self._tray is None:
+            self._tray = TrayIcon(
+                lambda: self._tray_events.put("show"),
+                lambda: self._tray_events.put("quit"),
+                on_action=lambda action: self._tray_events.put(action),
+            )
+        if not self._tray.show():
+            self._tray = None
+            return False
+        try:
+            self._hidden_window_state = self.root.state()
+            self._hidden_window_geometry = (
+                self._normal_geometry
+                if self._hidden_window_state == "zoomed"
+                else self.root.geometry()
+            )
+        except tk.TclError:
+            self._hidden_window_state = "normal"
+            self._hidden_window_geometry = self._normal_geometry
+        hidden: list[tk.Misc] = []
+        for window in (self.root, self.settings_window, self.wrapped_window,
+                       self.log_window, self.metadata_dialog):
+            if window is None:
+                continue
+            try:
+                if window.winfo_exists() and window.winfo_viewable():
+                    window.withdraw()
+                    hidden.append(window)
+            except tk.TclError:
+                continue
+        self._tray_hidden_windows = hidden
+        self._hidden_to_tray = True
+        self._tray.notify(
+            "MusicWrapper is still running. Use the tray icon to reopen it."
+        )
+        return True
+
+    def _restore_from_tray(self) -> None:
+        if not self._hidden_to_tray:
+            return
+        self._hidden_to_tray = False
+        windows, self._tray_hidden_windows = self._tray_hidden_windows, []
+        for window in windows:
+            try:
+                if window.winfo_exists():
+                    window.deiconify()
+            except tk.TclError:
+                continue
+        try:
+            self.root.deiconify()
+            if self._hidden_window_state == "zoomed":
+                self.root.state("zoomed")
+            elif self._hidden_window_geometry:
+                self.root.geometry(self._hidden_window_geometry)
+        except tk.TclError:
+            pass
+        self._hidden_window_state = "normal"
+        self._hidden_window_geometry = None
+        self._stop_tray()
+        if self._thumbar is not None:
+            self._thumbar.ensure()
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _stop_tray(self) -> None:
+        tray, self._tray = self._tray, None
+        if tray is not None:
+            tray.stop()
+
+    def _poll_tray_events(self) -> None:
+        while True:
+            try:
+                event = self._tray_events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "show":
+                self._restore_from_tray()
+            elif event == "quit":
+                self.close()
+                return
+            elif event == "previous":
+                self._transport_previous()
+            elif event == "toggle":
+                self._toggle_playback()
+            elif event == "next":
+                self._transport_next()
+
     # ------------------------------------------------------------------ shutdown
     def close(self) -> None:
         if self._closing:
@@ -1052,6 +1415,11 @@ class MusicWrapperApp:
             except Exception:
                 pass
         self._closing = True
+        self._stop_tray()
+        if self._thumbar is not None:
+            self._thumbar.stop()
+            self._thumbar = None
+        self._tray_hidden_windows = []
         for after_id in (self._wrapped_popup_after, self._tick_after):
             if after_id is not None:
                 try:
@@ -1059,7 +1427,8 @@ class MusicWrapperApp:
                 except tk.TclError:
                     pass
         try:
-            self.db.set_setting("geometry", self.root.geometry())
+            geometry = self._normal_geometry or self.root.geometry()
+            self.db.set_setting("geometry", geometry)
         except Exception:
             pass
         if self._scan_cancel is not None:

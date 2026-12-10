@@ -1,3 +1,5 @@
 python-vlc>=3.0.21203
 mutagen>=1.47.0
 Pillow>=10.0.0
+pystray>=0.19.5
+comtypes>=1.2.0; sys_platform == "win32"

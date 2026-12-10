@@ -28,6 +28,19 @@ SORT_OPTIONS = (
 )
 SORT_LABELS = dict(SORT_OPTIONS)
 SORT_KEYS = tuple(key for key, _label in SORT_OPTIONS)
+VIEW_OPTIONS = (
+    ("details", "Details"),
+    ("details_plus", "Details+"),
+    ("grid", "Grid"),
+)
+VIEW_LABELS = dict(VIEW_OPTIONS)
+VIEW_KEYS = tuple(key for key, _label in VIEW_OPTIONS)
+DETAIL_PLUS_COLUMNS = ("artist", "album", "genre", "time")
+GRID_COVER = 128
+GRID_TILE_W = 158
+GRID_TILE_H = 200
+GRID_GAP = 14
+GRID_PAD = 14
 
 
 class LibraryView(ttk.Frame):
@@ -47,12 +60,23 @@ class LibraryView(ttk.Frame):
         except Exception:
             direction = "asc"
         self._ascending = direction != "desc"
+        try:
+            saved_view = self.app.db.get_setting("library_view", "details") or "details"
+        except Exception:
+            saved_view = "details"
+        self._view_mode = saved_view if saved_view in VIEW_LABELS else "details"
         self._search = ""
         self._search_after: str | None = None
         self._playing_id: int | None = None
+        self._selected_id: int | None = None
         self._empty_mode = ""
         self._empty_photo: ImageTk.PhotoImage | None = None
         self._search_icon: ImageTk.PhotoImage | None = None
+        self._art_cache: dict[tuple[str | None, int], ImageTk.PhotoImage] = {}
+        self._grid_photos: list[ImageTk.PhotoImage] = []
+        self._grid_redraw_after: str | None = None
+        self._grid_rendering = False
+        self._grid_first = 0.0
         self._build()
         self.refresh()
 
@@ -93,7 +117,7 @@ class LibraryView(ttk.Frame):
             font=theme.font(8, "bold"), padx=9, pady=3, cursor="hand2",
             bd=0, highlightthickness=0,
         )
-        self.filter_chip.bind("<Button-1>", lambda _e: self.app.set_folder_filter(None))
+        self.filter_chip.bind("<Button-1>", lambda _e: self.app.clear_filters())
 
         self.play_all_button = RoundButton(
             toolbar, text="Play all",
@@ -101,20 +125,6 @@ class LibraryView(ttk.Frame):
             command=self._play_all, kind="normal", surface=theme.BG, radius=8,
         )
         self.play_all_button.pack(side="right")
-
-        self.edit_button = RoundButton(
-            toolbar, icon=icons.photo(toolbar, "edit", 16, theme.ICON),
-            command=self._edit_selected, kind="icon", surface=theme.BG, radius=8,
-        )
-        self.edit_button.pack(side="right", padx=(0, 6))
-        self.edit_button.state(["disabled"])
-
-        self.log_button = RoundButton(
-            toolbar, icon=icons.photo(toolbar, "terminal", 16, theme.ICON),
-            command=self.app.toggle_log_window, kind="icon",
-            surface=theme.BG, radius=8,
-        )
-        self.log_button.pack(side="right", padx=(0, 6))
 
         self.direction_button = RoundButton(
             toolbar, icon=icons.photo(toolbar, "arrow_up", 16, theme.ICON),
@@ -130,6 +140,14 @@ class LibraryView(ttk.Frame):
         )
         self.sort_box.pack(side="right")
         self.sort_box.bind("<<ComboboxSelected>>", self._sort_choice_changed)
+
+        self.view_var = tk.StringVar(value=VIEW_LABELS[self._view_mode])
+        self.view_box = ttk.Combobox(
+            toolbar, textvariable=self.view_var, state="readonly", width=9,
+            values=[label for _key, label in VIEW_OPTIONS],
+        )
+        self.view_box.pack(side="right", padx=(0, 6))
+        self.view_box.bind("<<ComboboxSelected>>", self._view_choice_changed)
 
         self.scan_frame = ttk.Frame(self, style="TFrame")
         self.scan_progress = ttk.Progressbar(self.scan_frame, mode="indeterminate",
@@ -156,21 +174,39 @@ class LibraryView(ttk.Frame):
         self.tree_frame.grid_rowconfigure(0, weight=1)
         self.tree_frame.grid_columnconfigure(0, weight=1)
 
-        for column in COLUMNS:
-            anchor = "e" if column == "time" else ("center" if column == "num" else "w")
-            self.tree.heading(
-                column, text=HEADINGS[column], anchor=anchor,
-                command=(lambda c=column: self._sort_by(c)) if column != "num" else "",
-            )
-            self.tree.column(column, width=WIDTHS[column], minwidth=44,
-                             stretch=column in {"title", "artist", "album", "genre"},
-                             anchor=anchor)
+        self._configure_tree()
         self.tree.tag_configure("odd", background=theme.PANEL, foreground=theme.TEXT)
         self.tree.tag_configure("even", background=theme.ROW_ALT, foreground=theme.TEXT)
         self.tree.tag_configure("playing", foreground=theme.ACCENT_HOVER)
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
         self.tree.bind("<Button-3>", self._context_menu)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        self.grid_frame = ttk.Frame(self.body, style="Card.TFrame")
+        self.grid_frame.grid_rowconfigure(0, weight=1)
+        self.grid_frame.grid_columnconfigure(0, weight=1)
+        self.grid_canvas = tk.Canvas(
+            self.grid_frame, bg=theme.PANEL, highlightthickness=0, bd=0,
+        )
+        self.grid_canvas.grid(row=0, column=0, sticky="nsew")
+        self.grid_scrollbar = ttk.Scrollbar(
+            self.grid_frame, orient="vertical", command=self.grid_canvas.yview,
+        )
+        self.grid_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.grid_canvas.configure(yscrollcommand=self._on_grid_yscroll)
+        self.grid_canvas.bind("<Configure>", lambda _e: self._schedule_grid_redraw())
+        self.grid_canvas.bind("<Button-1>", self._grid_click)
+        self.grid_canvas.bind("<Double-1>", self._grid_double_click)
+        self.grid_canvas.bind("<Button-3>", self._grid_context_menu)
+        self.grid_canvas.bind("<Return>", lambda _e: self._play_selected())
+        self.grid_canvas.bind("<Motion>", self._grid_motion)
+        # Tk on Windows delivers the wheel to the focused widget, so listen on
+        # the window and only react while the pointer is over the grid.
+        self._toplevel = self.winfo_toplevel()
+        self._wheel_binding = self._toplevel.bind(
+            "<MouseWheel>", self._grid_wheel, add="+"
+        )
 
         self.empty_frame = ttk.Frame(self.body, style="Card.TFrame")
 
@@ -185,14 +221,276 @@ class LibraryView(ttk.Frame):
         self.sort_label.pack(side="right")
 
         self.tree_frame.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda _event: self._update_selection())
         self._sync_sort_controls()
+
+    # ------------------------------------------------------------------ view modes
+    def _configure_tree(self) -> None:
+        if self._view_mode == "details_plus":
+            columns = DETAIL_PLUS_COLUMNS
+            self.tree.configure(columns=columns, show=("tree", "headings"),
+                                style="LibraryLarge.Treeview")
+            self.tree.heading("#0", text=HEADINGS["title"], anchor="w",
+                              command=lambda: self._sort_by("title"))
+            self.tree.column("#0", width=WIDTHS["title"], minwidth=220,
+                             stretch=True, anchor="w")
+        else:
+            columns = COLUMNS
+            self.tree.configure(columns=columns, show="headings",
+                                style="Treeview")
+            for column in columns:
+                anchor = "e" if column == "time" else (
+                    "center" if column == "num" else "w"
+                )
+                self.tree.heading(
+                    column, text=HEADINGS[column], anchor=anchor,
+                    command=((lambda c=column: self._sort_by(c))
+                             if column != "num" else ""),
+                )
+                self.tree.column(
+                    column, width=WIDTHS[column], minwidth=44,
+                    stretch=column in {"title", "artist", "album", "genre"},
+                    anchor=anchor,
+                )
+            return
+
+        for column in columns:
+            anchor = "e" if column == "time" else "w"
+            self.tree.heading(
+                column, text=HEADINGS[column], anchor=anchor,
+                command=lambda c=column: self._sort_by(c),
+            )
+            self.tree.column(
+                column, width=WIDTHS[column], minwidth=44,
+                stretch=column in {"artist", "album", "genre"}, anchor=anchor,
+            )
+
+    def _view_choice_changed(self, _event=None) -> None:
+        label = self.view_var.get()
+        key = next((k for k, text in VIEW_OPTIONS if text == label), None)
+        if key is None or key == self._view_mode:
+            return
+        self._set_view_mode(key)
+
+    def _set_view_mode(self, mode: str) -> None:
+        if mode not in VIEW_LABELS:
+            return
+        self._view_mode = mode
+        self._persist_view()
+        self._sync_view_controls()
+        self._configure_tree()
+        self._apply(preserve_scroll=False)
+
+    def _sync_view_controls(self) -> None:
+        if not hasattr(self, "view_var"):
+            return
+        label = VIEW_LABELS.get(self._view_mode, "Details")
+        if self.view_var.get() != label:
+            self.view_var.set(label)
+
+    def _persist_view(self) -> None:
+        try:
+            self.app.db.set_setting("library_view", self._view_mode)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ grid
+    def _on_grid_yscroll(self, first: str, last: str) -> None:
+        self.grid_scrollbar.set(first, last)
+        try:
+            value = float(first)
+        except (TypeError, ValueError):
+            return
+        if self._grid_rendering:
+            self._grid_first = value
+            return
+        if abs(value - self._grid_first) < 1e-9:
+            return
+        self._grid_first = value
+        self._schedule_grid_redraw()
+
+    def _schedule_grid_redraw(self) -> None:
+        if self._view_mode != "grid" or self._grid_redraw_after is not None:
+            return
+        self._grid_redraw_after = self.after_idle(self._render_grid)
+
+    def _grid_metrics(self) -> tuple[int, int, int, int, int]:
+        width = max(self.grid_canvas.winfo_width(), GRID_TILE_W + GRID_PAD * 2)
+        columns = max(
+            1, (width - GRID_PAD * 2 + GRID_GAP) // (GRID_TILE_W + GRID_GAP)
+        )
+        total_width = columns * GRID_TILE_W + (columns - 1) * GRID_GAP
+        left = max(GRID_PAD, (width - total_width) // 2)
+        rows = (len(self._visible) + columns - 1) // columns
+        total_height = (
+            GRID_PAD * 2 + rows * GRID_TILE_H + max(0, rows - 1) * GRID_GAP
+        )
+        return width, columns, left, rows, total_height
+
+    def _render_grid(self) -> None:
+        self._grid_redraw_after = None
+        if self._view_mode != "grid":
+            return
+        self._grid_rendering = True
+        try:
+            self._draw_grid()
+        finally:
+            self._grid_rendering = False
+            try:
+                self._grid_first = float(self.grid_canvas.yview()[0])
+            except (tk.TclError, IndexError):
+                self._grid_first = 0.0
+
+    def _draw_grid(self) -> None:
+        canvas = self.grid_canvas
+        canvas.delete("all")
+        self._grid_photos = []
+        if not self._visible:
+            canvas.configure(scrollregion=(0, 0, max(1, canvas.winfo_width()), 1))
+            return
+        width, columns, left, rows, total_height = self._grid_metrics()
+        canvas.configure(scrollregion=(0, 0, width, max(1, total_height)))
+        view_top = canvas.canvasy(0)
+        view_bottom = view_top + max(1, canvas.winfo_height())
+        first_row = max(
+            0, int((view_top - GRID_PAD) // (GRID_TILE_H + GRID_GAP)) - 1
+        )
+        last_row = min(
+            rows - 1,
+            int((view_bottom - GRID_PAD) // (GRID_TILE_H + GRID_GAP)) + 1,
+        )
+        for row in range(first_row, last_row + 1):
+            for column in range(columns):
+                index = row * columns + column
+                if index >= len(self._visible):
+                    break
+                track = self._visible[index]
+                x = left + column * (GRID_TILE_W + GRID_GAP)
+                y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
+                selected = track.get("id") == self._selected_id
+                playing = track.get("id") == self._playing_id
+                fill = theme.SELECT if selected else theme.PANEL
+                outline = (theme.ACCENT if selected else
+                           (theme.ACCENT_HOVER if playing else theme.BORDER))
+                canvas.create_rectangle(
+                    x, y, x + GRID_TILE_W, y + GRID_TILE_H,
+                    fill=fill, outline=outline, width=1,
+                )
+                cover = self._art_photo(track.get("art_key"), GRID_COVER, canvas)
+                self._grid_photos.append(cover)
+                canvas.create_image(
+                    x + (GRID_TILE_W - GRID_COVER) // 2, y + 8,
+                    image=cover, anchor="nw",
+                )
+                title = self._shorten(
+                    str(track.get("title") or "Unknown title"), 40,
+                )
+                if playing:
+                    title = "\u25b6  " + title
+                artist = self._shorten(
+                    str(track.get("artist") or "Unknown artist"), 34,
+                )
+                canvas.create_text(
+                    x + GRID_TILE_W // 2, y + GRID_COVER + 14,
+                    text=title, width=GRID_TILE_W - 20, justify="center",
+                    anchor="n", fill=(theme.ACCENT_HOVER if playing else theme.TEXT),
+                    font=theme.font(9, "bold"),
+                )
+                canvas.create_text(
+                    x + GRID_TILE_W // 2, y + GRID_COVER + 44,
+                    text=artist, width=GRID_TILE_W - 20, justify="center",
+                    anchor="n", fill=theme.MUTED, font=theme.font(8),
+                )
+
+    def _art_photo(self, art_key: str | None, size: int,
+                   parent: tk.Misc) -> ImageTk.PhotoImage:
+        key = (art_key, int(size))
+        photo = self._art_cache.get(key)
+        if photo is None:
+            photo = artwork.cover_photo(art_key, size, parent)
+            self._art_cache[key] = photo
+        return photo
+
+    @staticmethod
+    def _shorten(text: str, limit: int) -> str:
+        return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
+
+    def _grid_index_at(self, x: int, y: int) -> int | None:
+        if not self._visible:
+            return None
+        _width, columns, left, rows, _height = self._grid_metrics()
+        if x < left:
+            return None
+        column = int((x - left) // (GRID_TILE_W + GRID_GAP))
+        if column < 0 or column >= columns:
+            return None
+        cell_x = left + column * (GRID_TILE_W + GRID_GAP)
+        if x > cell_x + GRID_TILE_W:
+            return None
+        content_y = self.grid_canvas.canvasy(y)
+        row = int((content_y - GRID_PAD) // (GRID_TILE_H + GRID_GAP))
+        if row < 0 or row >= rows:
+            return None
+        cell_y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
+        if content_y > cell_y + GRID_TILE_H:
+            return None
+        index = row * columns + column
+        return index if index < len(self._visible) else None
+
+    def _grid_click(self, event) -> None:
+        self.grid_canvas.focus_set()
+        index = self._grid_index_at(event.x, event.y)
+        if index is None:
+            return
+        self._selected_id = int(self._visible[index]["id"])
+        self._schedule_grid_redraw()
+
+    def _grid_double_click(self, event) -> None:
+        index = self._grid_index_at(event.x, event.y)
+        if index is not None:
+            self._play_id(int(self._visible[index]["id"]))
+
+    def _grid_context_menu(self, event) -> str:
+        index = self._grid_index_at(event.x, event.y)
+        if index is None:
+            return "break"
+        track = self._visible[index]
+        self._selected_id = int(track["id"])
+        self._schedule_grid_redraw()
+        self._open_track_menu(track, event.x_root, event.y_root)
+        return "break"
+
+    def _grid_wheel(self, event) -> str | None:
+        if self._view_mode != "grid" or not self.grid_canvas.winfo_ismapped():
+            return None
+        try:
+            pointer_x, pointer_y = self.grid_canvas.winfo_pointerxy()
+            left = self.grid_canvas.winfo_rootx()
+            top = self.grid_canvas.winfo_rooty()
+        except tk.TclError:
+            return None
+        if not (left <= pointer_x < left + self.grid_canvas.winfo_width()
+                and top <= pointer_y < top + self.grid_canvas.winfo_height()):
+            return None
+        step = -3 if getattr(event, "delta", 0) > 0 else 3
+        self.grid_canvas.yview_scroll(step, "units")
+        return "break"
+
+    def _grid_motion(self, event) -> None:
+        index = self._grid_index_at(event.x, event.y)
+        self.grid_canvas.configure(cursor="hand2" if index is not None else "")
 
     # ------------------------------------------------------------------ data
     def refresh(self, preserve_scroll: bool = True) -> None:
-        previous = self.tree.yview()[0] if preserve_scroll else 0.0
+        previous = self._current_scroll() if preserve_scroll else 0.0
         self._all_tracks = self.app.db.all_tracks()
         self._apply(preserve_scroll, previous)
+
+    def _current_scroll(self) -> float:
+        try:
+            view = (self.grid_canvas if self._view_mode == "grid" else self.tree)
+            return float(view.yview()[0])
+        except (tk.TclError, IndexError):
+            return 0.0
 
     def _on_search(self, *_args) -> None:
         self._search = self.search_var.get()
@@ -210,9 +508,32 @@ class LibraryView(ttk.Frame):
     def _folder_filter(self) -> str | None:
         return getattr(self.app, "folder_filter", None)
 
+    def _playlist_filter(self) -> int | None:
+        return getattr(self.app, "playlist_filter", None)
+
+    def _album_filter(self) -> str | None:
+        return getattr(self.app, "album_filter", None)
+
     def _filtered(self) -> list[dict[str, Any]]:
         tracks = self._all_tracks
         folder = self._folder_filter()
+        playlist_id = self._playlist_filter()
+        album = self._album_filter()
+        if playlist_id is not None:
+            try:
+                ids = {
+                    int(item["id"])
+                    for item in self.app.db.playlist_tracks(int(playlist_id))
+                }
+            except Exception:
+                ids = set()
+            tracks = [t for t in tracks if int(t.get("id", 0)) in ids]
+        elif album:
+            key = str(album).casefold()
+            tracks = [
+                t for t in tracks
+                if str(t.get("album", "")).casefold() == key
+            ]
         if folder:
             prefix = os.path.normcase(os.path.normpath(folder)) + os.sep
             tracks = [t for t in tracks if os.path.normcase(t["path"]).startswith(prefix)]
@@ -253,50 +574,92 @@ class LibraryView(ttk.Frame):
 
     def _apply(self, preserve_scroll: bool = True, previous: float = 0.0) -> None:
         self._visible = self._sort_tracks(self._filtered())
-        self._render_tree()
-        self._update_labels()
-        self._update_empty_state()
-        self._update_headings()
-        self._update_selection()
+        if self._view_mode == "grid":
+            if not preserve_scroll:
+                try:
+                    self.grid_canvas.yview_moveto(0)
+                except tk.TclError:
+                    pass
+            self._update_labels()
+            self._update_empty_state()
+            self._schedule_grid_redraw()
+        else:
+            self._render_tree()
+            self._update_labels()
+            self._update_empty_state()
+            self._update_headings()
         if preserve_scroll:
             self.after_idle(lambda: self._restore_scroll(previous))
 
     def _restore_scroll(self, previous: float) -> None:
         try:
-            self.tree.yview_moveto(previous)
+            view = (self.grid_canvas if self._view_mode == "grid" else self.tree)
+            view.yview_moveto(previous)
         except tk.TclError:
             pass
 
     # ------------------------------------------------------------------ render
+    @staticmethod
+    def _detail_plus_title(track: dict[str, Any], playing: bool) -> str:
+        # A tree row draws its image and text with no gap; pad the title so it
+        # does not touch the cover art.
+        prefix = "\u25b6  " if playing else ""
+        return prefix + "    " + str(track.get("title", ""))
+
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        detail_plus = self._view_mode == "details_plus"
         for index, track in enumerate(self._visible):
-            is_playing = track["id"] == self._playing_id
-            number = "\u25b6" if is_playing else str(index + 1)
+            is_playing = track.get("id") == self._playing_id
             tags = ["even" if index % 2 else "odd"]
             if is_playing:
                 tags.append("playing")
-            self.tree.insert(
-                "", "end", iid=str(track["id"]),
-                values=(number, track.get("title", ""), track.get("artist", ""),
-                        track.get("album", ""), track.get("genre", ""),
-                        formatting.duration(track.get("duration", 0))),
-                tags=tuple(tags),
-            )
+            if detail_plus:
+                title = self._detail_plus_title(track, is_playing)
+                photo = self._art_photo(track.get("art_key"), 40, self.tree)
+                self.tree.insert(
+                    "", "end", iid=str(track["id"]), text=title, image=photo,
+                    values=(track.get("artist", ""), track.get("album", ""),
+                            track.get("genre", ""),
+                            formatting.duration(track.get("duration", 0))),
+                    tags=tuple(tags),
+                )
+            else:
+                number = "\u25b6" if is_playing else str(index + 1)
+                self.tree.insert(
+                    "", "end", iid=str(track["id"]),
+                    values=(number, track.get("title", ""), track.get("artist", ""),
+                            track.get("album", ""), track.get("genre", ""),
+                            formatting.duration(track.get("duration", 0))),
+                    tags=tuple(tags),
+                )
+        if self._selected_id is not None:
+            iid = str(self._selected_id)
+            if self.tree.exists(iid):
+                self.tree.selection_set(iid)
 
     def _update_labels(self) -> None:
         stats = self.app.db.library_stats()
         total = int(stats.get("tracks", 0))
         visible = len(self._visible)
         folder = self._folder_filter()
+        playlist_id = self._playlist_filter()
+        album = self._album_filter()
+        chip = ""
+        filtered = bool(folder or playlist_id is not None or album)
         if folder:
             name = os.path.basename(os.path.normpath(folder)) or folder
             self.subtitle_label.configure(text=f"Showing music from {name}")
-            self.filter_chip.configure(text=f"Folder: {name}  \u00d7")
-            if not self.filter_chip.winfo_ismapped():
-                self.filter_chip.pack(side="left", padx=(10, 0))
+            chip = f"Folder: {name}  \u00d7"
+        elif playlist_id is not None:
+            item = self.app.db.get_playlist(int(playlist_id))
+            name = str(item.get("name") if item else "Playlist")
+            self.subtitle_label.configure(text=f"Showing playlist {name}")
+            chip = f"Playlist: {name}  \u00d7"
+        elif album:
+            self.subtitle_label.configure(text=f"Showing album {album}")
+            chip = f"Album: {album}  \u00d7"
         else:
-            self.filter_chip.pack_forget()
             if total:
                 self.subtitle_label.configure(
                     text=f"{total:,} songs \u00b7 "
@@ -305,8 +668,15 @@ class LibraryView(ttk.Frame):
             else:
                 self.subtitle_label.configure(text="")
 
-        parts = [f"{visible:,} of {total:,} songs" if (self._search or folder)
-                 else f"{total:,} songs"]
+        if chip:
+            self.filter_chip.configure(text=chip)
+            if not self.filter_chip.winfo_ismapped():
+                self.filter_chip.pack(side="left", padx=(10, 0))
+        else:
+            self.filter_chip.pack_forget()
+
+        parts = [f"{visible:,} of {total:,} songs"
+                 if (self._search or filtered) else f"{total:,} songs"]
         if visible:
             shown_seconds = sum(float(t.get("duration") or 0) for t in self._visible)
             parts.append(formatting.duration_long(shown_seconds))
@@ -324,7 +694,15 @@ class LibraryView(ttk.Frame):
         )
 
     def _update_headings(self) -> None:
-        for column in COLUMNS:
+        if self._view_mode == "details_plus":
+            columns = DETAIL_PLUS_COLUMNS
+            arrow = ""
+            if self._sort_key == "title":
+                arrow = "  \u2191" if self._ascending else "  \u2193"
+            self.tree.heading("#0", text=HEADINGS["title"] + arrow)
+        else:
+            columns = COLUMNS
+        for column in columns:
             if column == "num":
                 self.tree.heading(column, text=HEADINGS[column])
                 continue
@@ -350,8 +728,8 @@ class LibraryView(ttk.Frame):
             button_text, command = "Clear search", self._clear_search
         elif mode == "folder":
             title = "Nothing here yet"
-            message = "No songs from this folder are in your library."
-            button_text, command = "Show all songs", lambda: self.app.set_folder_filter(None)
+            message = "No songs match this folder, playlist or album."
+            button_text, command = "Show all songs", self.app.clear_filters
         else:
             title = "Your library is empty"
             message = "Add a folder to scan for music."
@@ -383,6 +761,7 @@ class LibraryView(ttk.Frame):
             if mode != self._empty_mode or not self.empty_frame.winfo_ismapped():
                 self._build_empty(mode)
             self.tree_frame.pack_forget()
+            self.grid_frame.pack_forget()
             self.empty_frame.pack(fill="both", expand=True)
             self.play_all_button.state(["disabled"])
             if mode == "library":
@@ -391,7 +770,13 @@ class LibraryView(ttk.Frame):
                 self.add_button.pack(side="right", anchor="n")
         else:
             self.empty_frame.pack_forget()
-            self.tree_frame.pack(fill="both", expand=True)
+            if self._view_mode == "grid":
+                self.tree_frame.pack_forget()
+                self.grid_frame.pack(fill="both", expand=True)
+                self._schedule_grid_redraw()
+            else:
+                self.grid_frame.pack_forget()
+                self.tree_frame.pack(fill="both", expand=True)
             self.play_all_button.state(["!disabled"])
             if not self.add_button.winfo_ismapped():
                 self.add_button.pack(side="right", anchor="n")
@@ -448,13 +833,27 @@ class LibraryView(ttk.Frame):
             pass
 
     # ------------------------------------------------------------------ selection
-    def selected_track(self) -> dict[str, Any] | None:
+    def _on_tree_select(self, _event=None) -> None:
         selection = self.tree.selection()
         if not selection:
-            return None
+            return
         try:
-            track_id = int(selection[0])
+            self._selected_id = int(selection[0])
         except (TypeError, ValueError):
+            pass
+
+    def selected_track(self) -> dict[str, Any] | None:
+        if self._view_mode == "grid":
+            track_id = self._selected_id
+        else:
+            selection = self.tree.selection()
+            if not selection:
+                return None
+            try:
+                track_id = int(selection[0])
+            except (TypeError, ValueError):
+                return None
+        if track_id is None:
             return None
         return next(
             (track for track in self._visible if track.get("id") == track_id),
@@ -462,43 +861,39 @@ class LibraryView(ttk.Frame):
         )
 
     def select_track(self, track_id: int) -> None:
+        self._selected_id = int(track_id)
+        if self._view_mode == "grid":
+            self._scroll_grid_to(int(track_id))
+            self._schedule_grid_redraw()
+            return
         iid = str(track_id)
         if not self.tree.exists(iid):
             return
         self.tree.selection_set(iid)
         self.tree.focus(iid)
         self.tree.see(iid)
-        self._update_selection()
 
-    def _update_selection(self) -> None:
-        if not hasattr(self, "edit_button"):
+    def _scroll_grid_to(self, track_id: int) -> None:
+        index = next(
+            (i for i, track in enumerate(self._visible)
+             if track.get("id") == track_id),
+            None,
+        )
+        if index is None:
             return
-        try:
-            enabled = bool(self.tree.selection())
-        except tk.TclError:
-            enabled = False
-        self.edit_button.state(["!disabled"] if enabled else ["disabled"])
-
-    def _edit_selected(self) -> None:
-        track = self.selected_track()
-        if track is None:
-            self.app.toast("Select a song to edit its metadata.")
+        _width, columns, _left, _rows, total_height = self._grid_metrics()
+        if total_height <= 0:
             return
-        self.app.edit_metadata(track)
-
-    def set_log_visible(self, visible: bool) -> None:
-        if not hasattr(self, "log_button"):
-            return
-        try:
-            self.log_button.set_kind("icon_active" if visible else "icon")
-            self.log_button.set_icon(
-                icons.photo(
-                    self.log_button, "terminal", 16,
-                    theme.ACCENT if visible else theme.ICON,
-                )
+        row = index // max(1, columns)
+        top = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
+        view_top = self.grid_canvas.canvasy(0)
+        view_height = max(1, self.grid_canvas.winfo_height())
+        if top < view_top:
+            self.grid_canvas.yview_moveto(top / total_height)
+        elif top + GRID_TILE_H > view_top + view_height:
+            self.grid_canvas.yview_moveto(
+                max(0.0, (top + GRID_TILE_H - view_height) / total_height)
             )
-        except tk.TclError:
-            pass
 
     # ------------------------------------------------------------------ actions
 
@@ -508,9 +903,9 @@ class LibraryView(ttk.Frame):
             self._play_id(int(iid))
 
     def _play_selected(self) -> None:
-        selection = self.tree.selection()
-        if selection:
-            self._play_id(int(selection[0]))
+        track = self.selected_track()
+        if track is not None:
+            self._play_id(int(track["id"]))
 
     def _play_id(self, track_id: int) -> None:
         for index, track in enumerate(self._visible):
@@ -541,15 +936,26 @@ class LibraryView(ttk.Frame):
         if not iid:
             return
         self.tree.selection_set(iid)
-        track_id = int(iid)
-        track = next((t for t in self._visible if t["id"] == track_id), None)
-        if not track:
+        try:
+            track_id = int(iid)
+        except (TypeError, ValueError):
             return
+        track = next((t for t in self._visible if t["id"] == track_id), None)
+        if track:
+            self._open_track_menu(track, event.x_root, event.y_root)
+
+    def _open_track_menu(self, track: dict[str, Any], x_root: int,
+                         y_root: int) -> None:
+        track_id = int(track["id"])
         menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
                        activebackground=theme.SELECT, activeforeground=theme.TEXT,
                        bd=1, relief="solid", font=theme.font(9))
         menu.add_command(label="Play", command=lambda: self._play_id(track_id))
         menu.add_command(label="Play next", command=lambda: self.app.play_next(track))
+        menu.add_command(
+            label="Add to queue",
+            command=lambda: self.app.enqueue_tracks([track]),
+        )
         self._add_playlist_menu(menu, [track])
         if len(self._visible) > 1:
             self._add_playlist_menu(menu, list(self._visible), bulk=True)
@@ -564,7 +970,7 @@ class LibraryView(ttk.Frame):
         menu.add_command(label="Remove from library",
                          command=lambda: self.app.remove_track(track))
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            menu.tk_popup(x_root, y_root)
         finally:
             menu.grab_release()
 
@@ -602,20 +1008,38 @@ class LibraryView(ttk.Frame):
     def set_now_playing(self, track_id: int | None) -> None:
         old = self._playing_id
         self._playing_id = track_id
+        if self._view_mode == "grid":
+            self._schedule_grid_redraw()
+            return
         for value_id in {old, track_id}:
             if value_id is None:
                 continue
             iid = str(value_id)
             if not self.tree.exists(iid):
                 continue
-            values = list(self.tree.item(iid, "values"))
-            index = next((i for i, t in enumerate(self._visible) if t["id"] == value_id), None)
-            if not values or index is None:
+            index = next(
+                (i for i, t in enumerate(self._visible) if t["id"] == value_id),
+                None,
+            )
+            if index is None:
                 continue
-            values[0] = "\u25b6" if value_id == track_id else str(index + 1)
             tags = [tag for tag in self.tree.item(iid, "tags") if tag != "playing"]
             if value_id == track_id:
                 tags.append("playing")
+            if self._view_mode == "details_plus":
+                track = next(
+                    (t for t in self._visible if t["id"] == value_id), None,
+                )
+                title = (
+                    self._detail_plus_title(track, value_id == track_id)
+                    if track else ""
+                )
+                self.tree.item(iid, text=title, tags=tuple(tags))
+                continue
+            values = list(self.tree.item(iid, "values"))
+            if not values:
+                continue
+            values[0] = "\u25b6" if value_id == track_id else str(index + 1)
             self.tree.item(iid, values=values, tags=tuple(tags))
 
     def destroy(self) -> None:
@@ -625,6 +1049,18 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._search_after = None
+        if self._grid_redraw_after is not None:
+            try:
+                self.after_cancel(self._grid_redraw_after)
+            except tk.TclError:
+                pass
+            self._grid_redraw_after = None
+        if getattr(self, "_wheel_binding", None):
+            try:
+                self._toplevel.unbind("<MouseWheel>", self._wheel_binding)
+            except tk.TclError:
+                pass
+            self._wheel_binding = None
         super().destroy()
 
     def set_scan_status(self, text: str | None, active: bool) -> None:

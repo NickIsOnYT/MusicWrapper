@@ -1,4 +1,4 @@
-"""Left folder rail with the supplied logo and library summary."""
+"""Left navigation rail with folders, playlists and albums."""
 from __future__ import annotations
 
 import os
@@ -10,6 +10,10 @@ from typing import Any
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
 
+MODE_LABELS = ("Folders", "Playlists", "Albums")
+MODE_KEYS = {"Folders": "folders", "Playlists": "playlists", "Albums": "albums"}
+MODE_NAMES = {value: label for label, value in MODE_KEYS.items()}
+
 
 class Sidebar(tk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
@@ -17,8 +21,13 @@ class Sidebar(tk.Frame):
         self.app = app
         self.grid_propagate(False)
         self.pack_propagate(False)
-        self._filter: str | None = None
-        self._paths: list[str | None] = []
+        self._mode = getattr(app, "sidebar_mode", "folders")
+        self._folders: list[dict[str, Any]] = []
+        self._playlists: list[dict[str, Any]] = []
+        self._albums: list[dict[str, Any]] = []
+        self._values: list[Any] = []
+        self._row_images: list[Any] = []
+        self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
         self._updating = False
         self._logo_photo = None
         self._build()
@@ -42,33 +51,41 @@ class Sidebar(tk.Frame):
 
         header = tk.Frame(self, bg=theme.SIDEBAR)
         header.grid(row=1, column=0, sticky="ew", padx=(16, 10), pady=(8, 6))
-        tk.Label(header, text="FOLDERS", bg=theme.SIDEBAR, fg=theme.MUTED,
-                 font=theme.font(8, "bold"), bd=0,
-                 highlightthickness=0).pack(side="left")
-        add_button = RoundButton(
+        self.mode_var = tk.StringVar(value=MODE_NAMES.get(self._mode, "Folders"))
+        self.mode_box = ttk.Combobox(
+            header, textvariable=self.mode_var, state="readonly", width=10,
+            values=list(MODE_LABELS), style="Sidebar.TCombobox",
+        )
+        self.mode_box.pack(side="left")
+        self.mode_box.bind("<<ComboboxSelected>>", self._on_mode_change)
+        self.add_button = RoundButton(
             header, text="Add", icon=icons.photo(header, "plus", 16, theme.ICON),
             command=self.app.add_folder_dialog, kind="tool",
             surface=theme.SIDEBAR, radius=7,
         )
-        add_button.pack(side="right")
+        self.new_button = RoundButton(
+            header, text="New", icon=icons.photo(header, "plus", 16, theme.ICON),
+            command=lambda: self.app.create_playlist_with([]), kind="tool",
+            surface=theme.SIDEBAR, radius=7,
+        )
+        self._sync_mode_buttons()
 
         list_row = tk.Frame(self, bg=theme.SIDEBAR)
         list_row.grid(row=2, column=0, sticky="nsew", padx=(10, 6), pady=(0, 8))
         list_row.grid_rowconfigure(0, weight=1)
         list_row.grid_columnconfigure(0, weight=1)
-        self.folder_list = tk.Listbox(
-            list_row, bg=theme.SIDEBAR, fg=theme.TEXT,
-            selectbackground=theme.SELECT, selectforeground=theme.TEXT,
-            relief="flat", bd=0, highlightthickness=0, activestyle="none",
-            exportselection=False, font=theme.font(9),
+        self.item_list = ttk.Treeview(
+            list_row, show="tree", selectmode="browse",
+            style="Sidebar.Treeview",
         )
-        self.folder_list.grid(row=0, column=0, sticky="nsew")
+        self.item_list.grid(row=0, column=0, sticky="nsew")
+        self.item_list.column("#0", width=176, stretch=True)
         scrollbar = ttk.Scrollbar(list_row, orient="vertical",
-                                  command=self.folder_list.yview)
+                                  command=self.item_list.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
-        self.folder_list.configure(yscrollcommand=scrollbar.set)
-        self.folder_list.bind("<<ListboxSelect>>", self._on_select)
-        self.folder_list.bind("<Button-3>", self._folder_menu)
+        self.item_list.configure(yscrollcommand=scrollbar.set)
+        self.item_list.bind("<<TreeviewSelect>>", self._on_select)
+        self.item_list.bind("<Button-3>", self._item_menu)
 
         footer = tk.Frame(self, bg=theme.SIDEBAR)
         footer.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 14))
@@ -82,35 +99,41 @@ class Sidebar(tk.Frame):
                                     bd=0, highlightthickness=0)
         self.summary_sub.pack(anchor="w", pady=(1, 0))
 
+    def _sync_mode_buttons(self) -> None:
+        self.add_button.pack_forget()
+        self.new_button.pack_forget()
+        if self._mode == "folders":
+            self.add_button.pack(side="right")
+        elif self._mode == "playlists":
+            self.new_button.pack(side="right")
+
     # ------------------------------------------------------------------ public
-    def set_filter(self, path: str | None) -> None:
-        self._filter = path
-        target = 0
-        if path is not None:
-            normal = os.path.normcase(os.path.normpath(path))
-            for index, candidate in enumerate(self._paths):
-                if candidate is not None and os.path.normcase(candidate) == normal:
-                    target = index
-                    break
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODE_NAMES:
+            mode = "folders"
+        self._mode = mode
         self._updating = True
         try:
-            if self.folder_list.size() > target:
-                self.folder_list.selection_clear(0, "end")
-                self.folder_list.selection_set(target)
-                self.folder_list.see(target)
+            self.mode_var.set(MODE_NAMES[mode])
         finally:
             self._updating = False
+        self._sync_mode_buttons()
+        self._render_list()
 
     def refresh_folders(self, folders: list[dict[str, Any]]) -> None:
-        self.folder_list.delete(0, "end")
-        self._paths = [None]
-        self.folder_list.insert("end", "All songs")
-        for folder in folders:
-            path = str(folder["path"])
-            name = Path(path).name or path
-            self._paths.append(path)
-            self.folder_list.insert("end", name)
-        self.set_filter(self.app.folder_filter)
+        self._folders = list(folders)
+        if self._mode == "folders":
+            self._render_list()
+
+    def refresh_playlists(self, playlists: list[dict[str, Any]]) -> None:
+        self._playlists = list(playlists)
+        if self._mode == "playlists":
+            self._render_list()
+
+    def refresh_albums(self, albums: list[dict[str, Any]]) -> None:
+        self._albums = list(albums)
+        if self._mode == "albums":
+            self._render_list()
 
     def refresh_stats(self, stats: dict[str, Any]) -> None:
         tracks = int(stats.get("tracks", 0))
@@ -124,29 +147,208 @@ class Sidebar(tk.Frame):
             text=f"{formatting.duration_long(stats.get('seconds', 0))} \u00b7 {artists:,} artists"
         )
 
+    def sync_selection(self) -> None:
+        target = 0
+        if self._mode == "folders":
+            current = getattr(self.app, "folder_filter", None)
+            if current:
+                normal = os.path.normcase(os.path.normpath(current))
+                for index, value in enumerate(self._values):
+                    if value is None:
+                        continue
+                    if os.path.normcase(os.path.normpath(str(value))) == normal:
+                        target = index
+                        break
+        elif self._mode == "playlists":
+            current = getattr(self.app, "playlist_filter", None)
+            for index, value in enumerate(self._values):
+                if current is not None and value == current:
+                    target = index
+                    break
+        else:
+            current = getattr(self.app, "album_filter", None)
+            if current:
+                key = str(current).casefold()
+                for index, value in enumerate(self._values):
+                    if value is not None and str(value).casefold() == key:
+                        target = index
+                        break
+        if not self._values:
+            return
+        target = min(target, len(self._values) - 1)
+        iid = str(target)
+        if not self.item_list.exists(iid):
+            return
+        self._updating = True
+        try:
+            self.item_list.selection_set(iid)
+            self.item_list.focus(iid)
+            self.item_list.see(iid)
+        finally:
+            self._updating = False
+
+    # Kept for callers that used the old folder-only API.
+    def set_filter(self, _path: str | None) -> None:
+        self.sync_selection()
+
+    # ------------------------------------------------------------------ list data
+    def _folder_items(self) -> list[tuple[Any, str, str]]:
+        items: list[tuple[Any, str, str]] = [(None, "All songs", "library")]
+        used = {"All songs"}
+        for folder in self._folders:
+            path = str(folder["path"])
+            name = Path(path).name or path
+            if name in used:
+                parent = Path(path).parent.name
+                name = f"{name} ({parent})" if parent else path
+            base = name
+            counter = 2
+            while name in used:
+                name = f"{base} {counter}"
+                counter += 1
+            used.add(name)
+            items.append((path, name, "folder"))
+        return items
+
+    def _playlist_items(self) -> list[tuple[Any, str, Any]]:
+        items: list[tuple[Any, str, Any]] = [(None, "All songs", None)]
+        used: set[str] = set()
+        for playlist in self._playlists:
+            playlist_id = int(playlist["id"])
+            name = str(playlist.get("name") or "Playlist")
+            label = name
+            counter = 2
+            while label in used:
+                label = f"{name} ({counter})"
+                counter += 1
+            used.add(label)
+            items.append((playlist_id, label, playlist))
+        return items
+
+    def _album_items(self) -> list[tuple[Any, str, Any]]:
+        items: list[tuple[Any, str, Any]] = [(None, "All albums", None)]
+        seen: set[str] = set()
+        for album in self._albums:
+            name = str(album.get("album") or "").strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((name, name, album.get("art_key")))
+        return items
+
+    def _playlist_cover_bytes(self, playlist: dict[str, Any]) -> bytes | None:
+        playlist_id = int(playlist["id"])
+        updated = float(playlist.get("updated_at") or 0)
+        cached = self._cover_cache.get(playlist_id)
+        if cached is not None and cached[0] == updated:
+            return cached[1]
+        data = (
+            self.app.db.playlist_cover(playlist_id)
+            if playlist.get("has_cover") else None
+        )
+        self._cover_cache[playlist_id] = (updated, data)
+        return data
+
+    def _row_photo(self, value: Any, payload: Any):
+        # Every row uses a 34px square so icons and cover art share the same
+        # left edge, text column and vertical centre.
+        size = 34
+        if self._mode == "folders":
+            return icons.photo(self.item_list, payload or "folder", size, theme.ICON)
+        if self._mode == "albums":
+            if value is None:
+                return icons.photo(self.item_list, "library", size, theme.ICON)
+            return artwork.cover_photo(payload, size, self.item_list)
+        if value is None:
+            return icons.photo(self.item_list, "library", size, theme.ICON)
+        playlist = payload or {}
+        art_keys = self.app.db.playlist_cover_keys(int(value))
+        cover = self._playlist_cover_bytes(playlist)
+        return artwork.playlist_cover_photo(
+            art_keys, cover, size, self.item_list, theme.SIDEBAR
+        )
+
+    def _render_list(self) -> None:
+        if self._mode == "playlists":
+            items = self._playlist_items()
+        elif self._mode == "albums":
+            items = self._album_items()
+        else:
+            items = self._folder_items()
+        self._values = [value for value, _label, _payload in items]
+        self._updating = True
+        try:
+            self.item_list.delete(*self.item_list.get_children())
+            self._row_images = []
+            for index, (value, label, payload) in enumerate(items):
+                photo = self._row_photo(value, payload)
+                self._row_images.append(photo)
+                self.item_list.insert(
+                    "", "end", iid=str(index), text="  " + label, image=photo,
+                )
+        finally:
+            self._updating = False
+        self.sync_selection()
+
     # ------------------------------------------------------------------ events
+    def _on_mode_change(self, _event=None) -> None:
+        if self._updating:
+            return
+        mode = MODE_KEYS.get(self.mode_var.get(), "folders")
+        if mode != self._mode:
+            self.app.set_sidebar_mode(mode)
+
     def _on_select(self, _event=None) -> None:
         if self._updating:
             return
-        selection = self.folder_list.curselection()
+        selection = self.item_list.selection()
         if not selection:
             return
-        index = selection[0]
-        if index >= len(self._paths):
+        try:
+            index = int(selection[0])
+        except ValueError:
             return
-        path = self._paths[index]
-        self.app.set_folder_filter(path)
+        if index >= len(self._values):
+            return
+        value = self._values[index]
+        if self._mode == "playlists":
+            if value == getattr(self.app, "playlist_filter", None):
+                return
+            self.app.set_playlist_filter(value)
+        elif self._mode == "albums":
+            if value == getattr(self.app, "album_filter", None):
+                return
+            self.app.set_album_filter(value)
+        else:
+            if value == getattr(self.app, "folder_filter", None):
+                return
+            self.app.set_folder_filter(value)
         self.app.show_view("library")
 
-    def _folder_menu(self, event) -> None:
-        index = self.folder_list.nearest(event.y)
-        if index < 0 or index >= len(self._paths):
-            return
-        path = self._paths[index]
-        if path is None:
-            return
-        self.folder_list.selection_clear(0, "end")
-        self.folder_list.selection_set(index)
+    def _item_menu(self, event) -> str:
+        iid = self.item_list.identify_row(event.y)
+        if not iid:
+            return "break"
+        try:
+            index = int(iid)
+        except ValueError:
+            return "break"
+        if index < 0 or index >= len(self._values):
+            return "break"
+        value = self._values[index]
+        if value is None:
+            return "break"
+        self.item_list.selection_set(iid)
+        if self._mode == "folders":
+            return self._folder_menu(event, str(value))
+        if self._mode == "playlists":
+            return self._playlist_menu(event, int(value))
+        return "break"
+
+    def _folder_menu(self, event, path: str) -> str:
         menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
                        activebackground=theme.SELECT, activeforeground=theme.TEXT,
                        bd=1, relief="solid", font=theme.font(9))
@@ -161,3 +363,34 @@ class Sidebar(tk.Frame):
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+        return "break"
+
+    def _playlist_menu(self, event, playlist_id: int) -> str:
+        playlist = next(
+            (item for item in self._playlists
+             if int(item["id"]) == int(playlist_id)),
+            {},
+        )
+        menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+                       activebackground=theme.SELECT, activeforeground=theme.TEXT,
+                       bd=1, relief="solid", font=theme.font(9))
+        menu.add_command(label="Play playlist",
+                         command=lambda: self.app.play_playlist(playlist_id))
+        menu.add_command(label="Add current song",
+                         command=lambda: self.app.add_current_to_playlist(playlist_id))
+        menu.add_separator()
+        menu.add_command(label="Change image\u2026",
+                         command=lambda: self.app.choose_playlist_cover(playlist_id))
+        if playlist.get("has_cover"):
+            menu.add_command(label="Remove image",
+                             command=lambda: self.app.reset_playlist_cover(playlist_id))
+        menu.add_separator()
+        menu.add_command(label="Rename playlist\u2026",
+                         command=lambda: self.app.rename_playlist_dialog(playlist_id))
+        menu.add_command(label="Delete playlist",
+                         command=lambda: self.app.delete_playlist_dialog(playlist_id))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
