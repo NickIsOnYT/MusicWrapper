@@ -3,4 +3,4 @@ mutagen>=1.47.0
 Pillow>=10.0.0
 pystray>=0.19.5
 comtypes>=1.2.0; sys_platform == "win32"
-pyinstaller==6.22.3
+pyinstaller>=6.22.3
