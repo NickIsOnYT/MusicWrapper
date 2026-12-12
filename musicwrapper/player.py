@@ -173,6 +173,11 @@ class Player:
         self.queue.pop(index)
         if self.index is not None and index < self.index:
             self.index -= 1
+        if self._history:
+            self._history = [
+                position - 1 if position > index else position
+                for position in self._history if position != index
+            ]
         return True
 
     def clear_upcoming(self) -> int:
@@ -182,6 +187,17 @@ class Player:
         removed = max(0, len(self.queue) - self.index - 1)
         if removed:
             self.queue = self.queue[: self.index + 1]
+        return removed
+
+    def clear_previous(self) -> int:
+        """Drop every queued track before the one currently playing."""
+        if self.index is None:
+            return 0
+        removed = max(0, self.index)
+        if removed:
+            self.queue = self.queue[self.index:]
+            self.index = 0
+            self._history.clear()
         return removed
 
     def toggle(self) -> bool:

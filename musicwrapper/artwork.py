@@ -105,6 +105,43 @@ def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoIma
     return ImageTk.PhotoImage(image)
 
 
+def row_cover_photo(art_key: str | None, size: int, parent: Any,
+                    background: str, playing: bool = False) -> ImageTk.PhotoImage:
+    """Cover art with an optional play badge drawn over its left edge.
+
+    The image is always exactly ``size`` wide, so the row text does not move
+    when playback changes, and rows that are not playing have no empty gutter
+    reserved for the arrow.
+    """
+    size = max(1, int(size))
+    image = load_art(art_key, size)
+    if image is None:
+        image = placeholder(size, background)
+    image = rounded(image, max(3, round(size * 0.12)), background)
+    if playing:
+        image = image.convert("RGBA")
+        diameter = max(12, round(size * 0.42))
+        left = 1
+        top = (size - diameter) // 2
+        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        draw.ellipse(
+            (left, top, left + diameter - 1, top + diameter - 1),
+            fill=(0, 0, 0, 145),
+        )
+        arrow = icons.render(
+            "play", max(7, round(diameter * 0.58)),
+            theme.mix(theme.ACCENT, "#FFFFFF", 0.45),
+        )
+        overlay.alpha_composite(
+            arrow,
+            (left + (diameter - arrow.width) // 2,
+             top + (diameter - arrow.height) // 2),
+        )
+        image = Image.alpha_composite(image, overlay).convert("RGB")
+    return ImageTk.PhotoImage(image, master=parent)
+
+
 def cover_from_bytes(data: bytes | None, size: int,
                      background: str) -> Image.Image | None:
     """Decode stored playlist image bytes into a rounded square cover."""

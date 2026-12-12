@@ -45,11 +45,16 @@ def main() -> None:
     )
     log_bus()
     log = logging.getLogger("musicwrapper")
+    from musicwrapper.single_instance import AlreadyRunning
+
     try:
         from musicwrapper.app import MusicWrapperApp
 
         app = MusicWrapperApp()
         app.run()
+    except AlreadyRunning:
+        log.info("MusicWrapper is already running; brought it to the front.")
+        return
     except Exception:
         log.exception("MusicWrapper crashed")
         try:

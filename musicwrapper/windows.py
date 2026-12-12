@@ -34,6 +34,8 @@ class BaseWindow(tk.Toplevel):
         self.view.pack(fill="both", expand=True)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _e: self.close())
+        for sequence in ("<Map>", "<FocusIn>", "<FocusOut>"):
+            self.bind(sequence, self._apply_native_theme, add="+")
         self.deiconify()
         self.lift()
         try:
@@ -45,12 +47,18 @@ class BaseWindow(tk.Toplevel):
         if focus:
             self.focus_force()
 
-    def _apply_native_theme(self) -> None:
+    def _apply_native_theme(self, _event=None) -> None:
         try:
             if self.winfo_exists():
                 win_theme.apply_window(self)
         except Exception:
             pass
+        if _event is not None:
+            # DWM can reset the caption after the restore animation finishes.
+            try:
+                self.after(220, win_theme.apply_window, self)
+            except Exception:
+                pass
 
     def _centered(self, size: str) -> str:
         try:

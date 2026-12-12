@@ -75,13 +75,16 @@ class RoundButton(tk.Canvas):
     def _colors(self) -> tuple[str, str, str]:
         if self._disabled:
             if self._kind == "accent":
-                return theme.mix(theme.ACCENT, theme.PANEL, 0.62), theme.mix(
-                    theme.ACCENT, theme.PANEL, 0.62
-                ), theme.WHITE
+                return theme.mix(theme.ACCENT_BUTTON, theme.PANEL, 0.62), theme.mix(
+                    theme.ACCENT_BUTTON, theme.PANEL, 0.62
+                ), theme.ACCENT_BUTTON_TEXT
             return theme.BUTTON_DISABLED, theme.BUTTON_DISABLED, theme.FAINT
         if self._kind == "accent":
-            base, hover, pressed = theme.ACCENT, theme.ACCENT_HOVER, theme.ACCENT_HOVER
-            foreground, border = theme.WHITE, theme.ACCENT
+            base, hover, pressed = (
+                theme.ACCENT_BUTTON, theme.ACCENT_BUTTON_HOVER,
+                theme.ACCENT_BUTTON_PRESSED,
+            )
+            foreground, border = theme.ACCENT_BUTTON_TEXT, theme.ACCENT_BUTTON
         elif self._kind == "tool":
             base, hover, pressed = theme.SIDEBAR, theme.BUTTON_HOVER, theme.BUTTON_PRESSED
             foreground, border = theme.TEXT_SOFT, theme.SIDEBAR

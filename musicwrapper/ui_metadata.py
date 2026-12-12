@@ -43,9 +43,13 @@ class MetadataDialog(tk.Toplevel):
         self.genre_var = tk.StringVar(value=str(track.get("genre") or ""))
         year = track.get("year")
         track_no = track.get("track_number")
+        disc_no = track.get("disc_number")
         self.year_var = tk.StringVar(value="" if year in (None, "") else str(year))
         self.track_var = tk.StringVar(
             value="" if track_no in (None, "") else str(track_no)
+        )
+        self.disc_var = tk.StringVar(
+            value="" if disc_no in (None, "") else str(disc_no)
         )
 
         self._build()
@@ -127,7 +131,12 @@ class MetadataDialog(tk.Toplevel):
         ttk.Label(numbers, text="Track number", style="CardMuted.TLabel").pack(
             side="left", padx=(0, 6)
         )
-        ttk.Entry(numbers, textvariable=self.track_var, width=8,
+        ttk.Entry(numbers, textvariable=self.track_var, width=6,
+                  justify="center").pack(side="left", padx=(0, 16))
+        ttk.Label(numbers, text="Disc number", style="CardMuted.TLabel").pack(
+            side="left", padx=(0, 6)
+        )
+        ttk.Entry(numbers, textvariable=self.disc_var, width=6,
                   justify="center").pack(side="left")
         ttk.Label(
             form, text="Leave a field blank to clear that tag.",
@@ -246,6 +255,7 @@ class MetadataDialog(tk.Toplevel):
             return
         year_text = self.year_var.get().strip()
         track_text = self.track_var.get().strip()
+        disc_text = self.disc_var.get().strip()
         if year_text:
             if not year_text.isdigit() or not 1 <= int(year_text) <= 9999:
                 self.error_label.configure(text="Year must be a number from 1 to 9999.")
@@ -254,6 +264,10 @@ class MetadataDialog(tk.Toplevel):
             if not track_text.isdigit() or int(track_text) < 0:
                 self.error_label.configure(text="Track number must be a whole number.")
                 return
+        if disc_text:
+            if not disc_text.isdigit() or int(disc_text) < 0:
+                self.error_label.configure(text="Disc number must be a whole number.")
+                return
         values = {
             "title": self.title_var.get().strip(),
             "artist": self.artist_var.get().strip(),
@@ -261,6 +275,7 @@ class MetadataDialog(tk.Toplevel):
             "genre": self.genre_var.get().strip(),
             "year": int(year_text) if year_text else None,
             "track_number": int(track_text) if track_text else None,
+            "disc_number": int(disc_text) if disc_text else None,
         }
         self.error_label.configure(text="")
         self._saving = True

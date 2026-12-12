@@ -13,7 +13,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any
 
-from . import artwork, config, metadata, theme, thumbar, win_theme, wrapped_config
+from . import (artwork, config, m3u, media_keys, metadata, single_instance,
+               theme, thumbar, win_theme, wrapped_config)
 from .db import Database
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
@@ -39,7 +40,23 @@ class MusicWrapperApp:
         self.db = Database()
         saved_theme = self.db.get_setting("theme", LIGHT_THEME) or LIGHT_THEME
         theme.set_mode(saved_theme)
+        theme.set_accent(
+            self.db.get_setting("accent_color", theme.DEFAULT_ACCENT)
+        )
+        theme.set_button_color(self.db.get_setting("button_color", ""))
         win_theme.prepare_app_mode(theme.MODE)
+
+        self._instance_events: queue.Queue[str] = queue.Queue()
+        self._instance_guard: single_instance.InstanceGuard | None = None
+        if self._single_instance_enabled():
+            guard = single_instance.InstanceGuard(config.DATA_DIR)
+            if not guard.claim(self._request_instance_activation):
+                try:
+                    self.db.close()
+                except Exception:
+                    pass
+                raise single_instance.AlreadyRunning
+            self._instance_guard = guard
 
         self.root = tk.Tk()
         self.root.title(config.APP_NAME)
@@ -60,6 +77,8 @@ class MusicWrapperApp:
         self._closing = False
         self._tick_after: str | None = None
         self._theme_after: str | None = None
+        self._native_theme_after: str | None = None
+        self._pending_toast: tuple[str, int] | None = None
         self._wrapped_popup_after: str | None = None
         self.settings_window: SettingsWindow | None = None
         self.wrapped_window: WrappedWindow | None = None
@@ -70,6 +89,8 @@ class MusicWrapperApp:
         self._tray: TrayIcon | None = None
         self._thumbar: thumbar.ThumbarButtons | None = None
         self._tray_events: queue.Queue[str] = queue.Queue()
+        self._media_events: queue.Queue[str] = queue.Queue()
+        self._media_listener: media_keys.MediaKeyListener | None = None
         self._hidden_to_tray = False
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
@@ -92,6 +113,8 @@ class MusicWrapperApp:
         self._setup_window()
         self._build()
         self._bind_keys()
+        if self._media_keys_enabled():
+            self._start_media_keys()
 
         self._apply_player_state()
         self.refresh_sidebar()
@@ -129,6 +152,9 @@ class MusicWrapperApp:
         # reopened at its previous size and position.
         self._normal_geometry = geometry
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        # These fire for descendants too, so the handler debounces the work.
+        for sequence in ("<Map>", "<Unmap>", "<FocusIn>", "<Visibility>"):
+            self.root.bind(sequence, self._on_native_theme_event, add="+")
         self._apply_window_icon()
         try:
             self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
@@ -193,6 +219,8 @@ class MusicWrapperApp:
         menus = [
             ("File", [
                 ("Add folder\u2026", self.add_folder_dialog, "Ctrl+O"),
+                ("Import M3U playlist\u2026", self.import_m3u_dialog, ""),
+                ("Export queue as M3U\u2026", self.export_queue_m3u_dialog, ""),
                 ("Rescan all folders", self.rescan_all, ""),
                 ("Edit metadata\u2026", self.edit_selected_metadata, "F2"),
                 None,
@@ -325,6 +353,76 @@ class MusicWrapperApp:
                 self._init_thumbar()
         elif self._thumbar is not None:
             self._thumbar.set_visible(False)
+
+    def _single_instance_enabled(self) -> bool:
+        try:
+            return (
+                self.db.get_setting("single_instance", "1") or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def set_single_instance(self, enabled: bool) -> None:
+        try:
+            self.db.set_setting("single_instance", "1" if enabled else "0")
+        except Exception:
+            pass
+        if enabled:
+            if self._instance_guard is None:
+                guard = single_instance.InstanceGuard(config.DATA_DIR)
+                if guard.claim(self._request_instance_activation):
+                    self._instance_guard = guard
+                else:
+                    guard.release()
+                    self.toast("Another MusicWrapper window is already running.")
+        elif self._instance_guard is not None:
+            self._instance_guard.release()
+            self._instance_guard = None
+
+    def _request_instance_activation(self) -> None:
+        # Called from the guard's worker thread; the main loop polls this queue.
+        self._instance_events.put("activate")
+
+    def _media_keys_enabled(self) -> bool:
+        try:
+            return (self.db.get_setting("media_keys", "1") or "1") == "1"
+        except Exception:
+            return True
+
+    def set_media_keys(self, enabled: bool) -> None:
+        """Persist the setting and start or stop global media-key handling."""
+        try:
+            self.db.set_setting("media_keys", "1" if enabled else "0")
+        except Exception:
+            log.exception("Could not save the media-key setting")
+        if not enabled:
+            self._stop_media_keys()
+            return
+        if not media_keys.available():
+            self.toast("Media-key control requires Windows.")
+            return
+        self._start_media_keys()
+        if self._media_listener is None:
+            self.toast(
+                "Media keys are already in use by another program."
+            )
+
+    def _start_media_keys(self) -> None:
+        if self._media_listener is not None or not media_keys.available():
+            return
+        listener = media_keys.MediaKeyListener(self._media_events.put)
+        if listener.start():
+            self._media_listener = listener
+            log.info(
+                "Media keys ready: %s", ", ".join(listener.registered)
+            )
+        else:
+            log.warning("No global media keys could be registered")
+
+    def _stop_media_keys(self) -> None:
+        listener, self._media_listener = self._media_listener, None
+        if listener is not None:
+            listener.stop()
 
     def _init_thumbar(self) -> None:
         if self._closing:
@@ -608,6 +706,39 @@ class MusicWrapperApp:
                 pass
         self._theme_after = self.root.after_idle(self._rebuild_ui)
 
+    def set_accent_color(self, color: str) -> None:
+        """Persist and apply a new accent colour, rebuilding resolved widgets."""
+        accent = theme.set_accent(color)
+        try:
+            self.db.set_setting("accent_color", accent)
+        except Exception:
+            log.exception("Could not save the accent colour")
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+        self._pending_toast = (f"Accent colour set to {accent}.", 3200)
+
+    def set_button_color(self, color: str | None) -> None:
+        """Persist and apply a separate fill colour for accent buttons."""
+        button = theme.set_button_color(color)
+        try:
+            self.db.set_setting("button_color", button)
+        except Exception:
+            log.exception("Could not save the button colour")
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+        if button:
+            self._pending_toast = (f"Button colour set to {button}.", 3200)
+        else:
+            self._pending_toast = ("Button colour follows the accent.", 3200)
+
     def _rebuild_ui(self) -> None:
         self._theme_after = None
         if self._closing:
@@ -678,10 +809,43 @@ class MusicWrapperApp:
                                  level=log_level)
         if player_expanded:
             self.show_player_screen()
+        pending = self._pending_toast
+        self._pending_toast = None
+        if pending is not None:
+            self.toast(*pending)
 
     def _apply_native_window_theme(self) -> None:
+        if self._closing:
+            return
+        win_theme.apply_window(self.root)
+        for window in (self.settings_window, self.wrapped_window,
+                       self.log_window):
+            try:
+                if window is not None and window.winfo_exists():
+                    win_theme.apply_window(window)
+            except tk.TclError:
+                continue
+
+    def _on_native_theme_event(self, _event=None) -> None:
+        # Windows can drop the dark caption when a window is minimized,
+        # restored or reactivated. Reapply once events settle, then once more
+        # after DWM has finished the restore animation.
+        if self._closing:
+            return
+        if self._native_theme_after is not None:
+            try:
+                self.root.after_cancel(self._native_theme_after)
+            except tk.TclError:
+                pass
+        self._native_theme_after = self.root.after(
+            90, self._finish_native_theme_event
+        )
+
+    def _finish_native_theme_event(self) -> None:
+        self._native_theme_after = None
+        self._apply_native_window_theme()
         if not self._closing:
-            win_theme.apply_window(self.root)
+            self.root.after(220, self._apply_native_window_theme)
 
     def _apply_player_state(self) -> None:
         screen = self._screen()
@@ -979,6 +1143,156 @@ class MusicWrapperApp:
         else:
             self.toast(f"Created playlist \u201c{name}\u201d.")
 
+    def save_queue_as_playlist(self) -> None:
+        player = self.player
+        tracks = list(player.queue) if player is not None else []
+        unique: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for track in tracks:
+            try:
+                track_id = int(track["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if track_id in seen:
+                continue
+            seen.add(track_id)
+            unique.append(track)
+        if not unique:
+            self.toast("Play a song first so the queue has something to save.")
+            return
+        self.create_playlist_with(unique)
+
+    def import_m3u_dialog(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Import M3U playlist",
+            filetypes=[
+                ("M3U playlists", "*.m3u *.m3u8"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            entries = m3u.parse_m3u(path)
+        except Exception as exc:
+            log.exception("Could not read M3U playlist %s", path)
+            self.toast(f"Could not read that playlist: {exc}")
+            return
+        if not entries:
+            self.toast("That playlist does not reference any files.")
+            return
+
+        suggested = Path(path).stem or "Imported playlist"
+        name = ask_string(
+            self.root, "Import M3U playlist", "Name for the imported playlist:",
+            suggested, "Import",
+        )
+        if not name:
+            return
+
+        existing = {
+            os.path.normcase(os.path.normpath(str(t.get("path") or ""))): t
+            for t in self.db.all_tracks()
+        }
+        tracks: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        missing = unreadable = 0
+        added_to_library = 0
+        for entry in entries:
+            key = os.path.normcase(os.path.normpath(entry))
+            track = existing.get(key)
+            if track is None:
+                if (not os.path.isfile(entry)
+                        or Path(entry).suffix.lower() not in config.AUDIO_EXTENSIONS):
+                    missing += 1
+                    continue
+                try:
+                    track = metadata.read_track(entry)
+                    track["id"] = self.db.upsert_track(track)
+                    existing[key] = track
+                    added_to_library += 1
+                except Exception:
+                    unreadable += 1
+                    continue
+            try:
+                track_id = int(track["id"])
+            except (KeyError, TypeError, ValueError):
+                unreadable += 1
+                continue
+            if track_id in seen:
+                continue
+            seen.add(track_id)
+            tracks.append(track)
+
+        if not tracks:
+            self.toast("No playable songs from that playlist were found.")
+            return
+
+        try:
+            playlist_id = self.db.create_playlist(name)
+        except Exception as exc:
+            log.exception("Could not create imported playlist")
+            self.toast(f"Could not create the playlist: {exc}")
+            return
+        for track in tracks:
+            try:
+                self.db.add_to_playlist(playlist_id, int(track["id"]))
+            except Exception:
+                log.exception("Could not add imported track %s", track.get("id"))
+        if added_to_library:
+            self.library_view.refresh(preserve_scroll=True)
+        self.refresh_sidebar()
+        self.set_sidebar_mode("playlists")
+        self.set_playlist_filter(playlist_id)
+        skipped = missing + unreadable
+        suffix = f" ({skipped:,} skipped)" if skipped else ""
+        self.toast(
+            f"Imported {len(tracks):,} song{'' if len(tracks) == 1 else 's'} "
+            f"into \u201c{name}\u201d{suffix}."
+        )
+
+    def _export_m3u(self, tracks: list[dict[str, Any]], suggested: str) -> None:
+        if not tracks:
+            self.toast("There are no songs to export.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Export M3U playlist",
+            defaultextension=".m3u",
+            initialfile=f"{suggested}.m3u",
+            filetypes=[
+                ("M3U playlists", "*.m3u"),
+                ("M3U8 playlists", "*.m3u8"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        try:
+            written = m3u.write_m3u(path, tracks)
+        except Exception as exc:
+            log.exception("Could not write M3U playlist %s", path)
+            self.toast(f"Could not export the playlist: {exc}")
+            return
+        self.toast(
+            f"Exported {written:,} song{'' if written == 1 else 's'} to "
+            f"\u201c{Path(path).name}\u201d."
+        )
+
+    def export_queue_m3u_dialog(self) -> None:
+        player = self.player
+        tracks = list(player.queue) if player is not None else []
+        self._export_m3u(tracks, "MusicWrapper queue")
+
+    def export_playlist_m3u_dialog(self, playlist_id: int) -> None:
+        item = self.db.get_playlist(int(playlist_id))
+        name = str(item.get("name") if item else "Playlist")
+        tracks = self.db.playlist_tracks(int(playlist_id))
+        safe = "".join(
+            character if character not in '\\/:*?"<>|' else "-"
+            for character in name
+        ).strip() or "Playlist"
+        self._export_m3u(tracks, safe)
+
     def reveal_in_library(self, track_id: int) -> None:
         self.hide_player_screen()
         self.show_view("library")
@@ -1240,6 +1554,8 @@ class MusicWrapperApp:
         if self._closing:
             return
         self._poll_tray_events()
+        self._poll_instance_events()
+        self._poll_media_events()
         if self._closing:
             return
         if self.player is not None:
@@ -1340,9 +1656,6 @@ class MusicWrapperApp:
                 continue
         self._tray_hidden_windows = hidden
         self._hidden_to_tray = True
-        self._tray.notify(
-            "MusicWrapper is still running. Use the tray icon to reopen it."
-        )
         return True
 
     def _restore_from_tray(self) -> None:
@@ -1398,6 +1711,53 @@ class MusicWrapperApp:
             elif event == "next":
                 self._transport_next()
 
+    def _poll_instance_events(self) -> None:
+        while True:
+            try:
+                event = self._instance_events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "activate":
+                self._activate_window()
+
+    def _poll_media_events(self) -> None:
+        while True:
+            try:
+                event = self._media_events.get_nowait()
+            except queue.Empty:
+                return
+            if event == "toggle":
+                self._toggle_playback()
+            elif event == "next":
+                self._transport_next()
+            elif event == "previous":
+                self._transport_previous()
+            elif event == "stop":
+                if self.player is not None:
+                    self.player.stop()
+
+    def _activate_window(self) -> None:
+        """Bring the running app to the front after a second launch."""
+        if self._closing:
+            return
+        self._restore_from_tray()
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            # Briefly pin the window so Windows does not reject the foreground
+            # request from a process that did not receive the last click.
+            self.root.attributes("-topmost", True)
+            self.root.after(150, self._drop_topmost)
+        except tk.TclError:
+            pass
+
+    def _drop_topmost(self) -> None:
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
     # ------------------------------------------------------------------ shutdown
     def close(self) -> None:
         if self._closing:
@@ -1415,7 +1775,11 @@ class MusicWrapperApp:
             except Exception:
                 pass
         self._closing = True
+        if self._instance_guard is not None:
+            self._instance_guard.release()
+            self._instance_guard = None
         self._stop_tray()
+        self._stop_media_keys()
         if self._thumbar is not None:
             self._thumbar.stop()
             self._thumbar = None

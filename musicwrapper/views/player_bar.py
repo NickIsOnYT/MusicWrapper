@@ -90,7 +90,7 @@ class PlayerBar(ttk.Frame):
         seek_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         seek_row.columnconfigure(1, weight=1)
         self.elapsed_label = ttk.Label(seek_row, text="0:00", style="PanelMuted.TLabel",
-                                       font=theme.mono(8), width=6, anchor="e")
+                                       font=theme.mono(8), width=8, anchor="center")
         self.elapsed_label.grid(row=0, column=0, padx=(0, 8))
         self.seek_var = tk.DoubleVar(value=0.0)
         self.seek = ttk.Scale(
@@ -98,10 +98,11 @@ class PlayerBar(ttk.Frame):
             variable=self.seek_var, command=self._seek_changed,
         )
         self.seek.grid(row=0, column=1, sticky="ew")
-        self.seek.bind("<ButtonPress-1>", self._seek_press)
+        self.seek.bind("<Button-1>", self._seek_press)
+        self.seek.bind("<B1-Motion>", self._seek_motion)
         self.seek.bind("<ButtonRelease-1>", self._seek_release)
         self.total_label = ttk.Label(seek_row, text="0:00", style="PanelMuted.TLabel",
-                                     font=theme.mono(8), width=6, anchor="w")
+                                     font=theme.mono(8), width=8, anchor="center")
         self.total_label.grid(row=0, column=2, padx=(8, 0))
 
         tools = ttk.Frame(self, style="Panel.TFrame")
@@ -302,28 +303,65 @@ class PlayerBar(ttk.Frame):
         if player is not None:
             player.previous()
 
-    def _seek_press(self, _event=None) -> None:
+    def _seek_fraction(self, x: int) -> float:
+        width = max(1, self.seek.winfo_width())
+        pad = 9
+        return max(0.0, min(1.0, (x - pad) / max(1, width - pad * 2)))
+
+    def _apply_seek_fraction(self, fraction: float) -> None:
+        self._updating_seek = True
+        try:
+            self.seek_var.set(fraction)
+        finally:
+            self._updating_seek = False
+        self.elapsed_label.configure(
+            text=formatting.duration(fraction * self._length / 1000)
+        )
+
+    def _seek_press(self, event=None) -> str:
         self._dragging = True
+        if event is not None:
+            self._apply_seek_fraction(self._seek_fraction(event.x))
+        return "break"
+
+    def _seek_motion(self, event=None) -> str:
+        if not self._dragging or event is None:
+            return "break"
+        self._apply_seek_fraction(self._seek_fraction(event.x))
+        return "break"
 
     def _seek_changed(self, value) -> None:
-        if self._updating_seek or self._length <= 0:
+        if self._updating_seek:
             return
         try:
-            preview = float(value) * self._length
+            fraction = float(value)
         except (TypeError, ValueError):
             return
-        self.elapsed_label.configure(text=formatting.duration(preview / 1000))
+        if self._length <= 0:
+            return
+        self.elapsed_label.configure(
+            text=formatting.duration(fraction * self._length / 1000)
+        )
+        if not self._dragging:
+            player = self._player()
+            if player is not None:
+                player.seek(fraction * self._length / 1000)
 
-    def _seek_release(self, _event=None) -> None:
+    def _seek_release(self, event=None) -> str:
+        if not self._dragging:
+            return "break"
         self._dragging = False
         player = self._player()
         if player is None or self._length <= 0:
-            return
+            return "break"
+        if event is not None:
+            self._apply_seek_fraction(self._seek_fraction(event.x))
         try:
             fraction = float(self.seek_var.get())
         except (TypeError, ValueError):
-            return
+            return "break"
         player.seek(fraction * self._length / 1000)
+        return "break"
 
     def _volume_changed(self, value) -> None:
         if self._updating_volume:

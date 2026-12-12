@@ -53,6 +53,8 @@ LIGHT = {
     "BAR": "#F2B183",
     "TOAST_BG": "#333333",
     "TOAST_FG": "#FFFFFF",
+    "TAB_BG": "#E3E3E3",
+    "TAB_SELECTED": "#FFFFFF",
     "ICON": "#3A3A3A",
     "ICON_ACTIVE": "#C8580F",
 }
@@ -103,9 +105,24 @@ DARK = {
     "BAR": "#8A5A38",
     "TOAST_BG": "#E8E8E8",
     "TOAST_FG": "#111111",
+    "TAB_BG": "#232323",
+    "TAB_SELECTED": "#343434",
     "ICON": "#D4D4D4",
     "ICON_ACTIVE": "#FF9A57",
 }
+
+# The accent colour is chosen by the user, so it is kept apart from the two
+# static palettes above and re-applied whenever the light/dark mode changes.
+DEFAULT_ACCENT = "#EBA9BA"
+ACCENT_COLOR = DEFAULT_ACCENT
+ACCENT_TEXT = "#1F1F1F"
+# Filled accent buttons use a deeper shade than the highlight accent so white
+# text stays readable; these are derived in _apply_accent_globals().
+ACCENT_BUTTON = DEFAULT_ACCENT
+ACCENT_BUTTON_HOVER = DEFAULT_ACCENT
+ACCENT_BUTTON_PRESSED = DEFAULT_ACCENT
+ACCENT_BUTTON_TEXT = "#FFFFFF"
+BUTTON_COLOR_OVERRIDE: str | None = None
 
 # Current palette values (kept as module globals for the rest of the app).
 MODE = "light"
@@ -140,6 +157,7 @@ def set_mode(mode: str) -> str:
     MODE = "dark" if str(mode).lower() == "dark" else "light"
     for key, value in (DARK if MODE == "dark" else LIGHT).items():
         globals()[key] = value
+    _apply_accent_globals()
     return MODE
 
 
@@ -156,6 +174,106 @@ def mix(c1: str, c2: str, t: float) -> str:
     a = tuple(int(c1.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
     b = tuple(int(c2.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
     return "#" + "".join(f"{round(a[i] + (b[i] - a[i]) * t):02x}" for i in range(3))
+
+
+def normalise_hex(value: str | None) -> str | None:
+    """Return a canonical ``#rrggbb`` colour, or None if it is invalid."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not text.startswith("#"):
+        text = "#" + text
+    if len(text) != 7:
+        return None
+    try:
+        int(text[1:], 16)
+    except ValueError:
+        return None
+    return text.lower()
+
+
+def _luminance(color: str) -> float:
+    channels = []
+    for index in (1, 3, 5):
+        value = int(color[index:index + 2], 16) / 255.0
+        channels.append(
+            value / 12.92 if value <= 0.04045
+            else ((value + 0.055) / 1.055) ** 2.4
+        )
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_text(color: str | None) -> str:
+    """Pick dark or white text for a filled accent surface."""
+    normalised = normalise_hex(color)
+    if normalised is None:
+        return "#1F1F1F"
+    return "#1F1F1F" if _luminance(normalised) > 0.42 else "#FFFFFF"
+
+
+def _darken_for_button(accent: str, target: float = 0.17) -> str:
+    """Darken light accents until filled buttons read well with white text."""
+    if _luminance(accent) <= target:
+        return accent
+    low, high = 0.0, 0.8
+    for _ in range(14):
+        middle = (low + high) / 2
+        if _luminance(mix(accent, "#000000", middle)) > target:
+            low = middle
+        else:
+            high = middle
+    return mix(accent, "#000000", high)
+
+
+def _apply_accent_globals() -> None:
+    global ACCENT, ACCENT_HOVER, ACCENT_SOFT, ACCENT_TEXT, PINK, PINK_SOFT
+    global BAR, ICON_ACTIVE
+    global ACCENT_BUTTON, ACCENT_BUTTON_HOVER, ACCENT_BUTTON_PRESSED
+    global ACCENT_BUTTON_TEXT
+    accent = ACCENT_COLOR
+    ACCENT = accent
+    if MODE == "dark":
+        ACCENT_HOVER = mix(accent, "#FFFFFF", 0.22)
+        ACCENT_SOFT = mix(accent, PANEL, 0.78)
+        BAR = mix(accent, PANEL, 0.52)
+    else:
+        ACCENT_HOVER = mix(accent, "#000000", 0.24)
+        ACCENT_SOFT = mix(accent, PANEL, 0.76)
+        BAR = mix(accent, PANEL, 0.48)
+    ACCENT_BUTTON = BUTTON_COLOR_OVERRIDE or _darken_for_button(accent)
+    if MODE == "dark":
+        ACCENT_BUTTON_HOVER = mix(ACCENT_BUTTON, "#FFFFFF", 0.14)
+        ACCENT_BUTTON_PRESSED = mix(ACCENT_BUTTON, "#000000", 0.14)
+    else:
+        ACCENT_BUTTON_HOVER = mix(ACCENT_BUTTON, "#000000", 0.14)
+        ACCENT_BUTTON_PRESSED = mix(ACCENT_BUTTON, "#000000", 0.24)
+    ACCENT_BUTTON_TEXT = contrast_text(ACCENT_BUTTON)
+    PINK = ACCENT
+    PINK_SOFT = ACCENT_HOVER
+    ICON_ACTIVE = ACCENT_HOVER
+    ACCENT_TEXT = contrast_text(accent)
+
+
+def set_accent(color: str | None) -> str:
+    """Choose the accent colour and derive matching hover/soft variants."""
+    global ACCENT_COLOR
+    normalised = normalise_hex(color)
+    if normalised is None:
+        normalised = DEFAULT_ACCENT
+    ACCENT_COLOR = normalised
+    _apply_accent_globals()
+    return ACCENT_COLOR
+
+
+def set_button_color(color: str | None) -> str:
+    """Choose an explicit fill for accent buttons, or auto-derive from accent."""
+    global BUTTON_COLOR_OVERRIDE
+    BUTTON_COLOR_OVERRIDE = normalise_hex(color) if color else None
+    _apply_accent_globals()
+    return BUTTON_COLOR_OVERRIDE or ""
+
+
+_apply_accent_globals()
 
 
 def _label(style: ttk.Style, name: str, background: str, foreground: str,
@@ -239,20 +357,21 @@ def apply_ttk(root: tk.Misc) -> None:
     )
     style.configure(
         "Accent.TButton",
-        background=ACCENT,
-        foreground=WHITE,
-        bordercolor=ACCENT,
-        lightcolor=ACCENT,
-        darkcolor=ACCENT,
+        background=ACCENT_BUTTON,
+        foreground=ACCENT_BUTTON_TEXT,
+        bordercolor=ACCENT_BUTTON,
+        lightcolor=ACCENT_BUTTON,
+        darkcolor=ACCENT_BUTTON,
         padding=(10, 5),
         relief="flat",
         borderwidth=1,
     )
     style.map(
         "Accent.TButton",
-        background=[("pressed", ACCENT_HOVER), ("active", ACCENT_HOVER),
-                    ("disabled", mix(ACCENT, PANEL, 0.62))],
-        foreground=[("disabled", WHITE)],
+        background=[("pressed", ACCENT_BUTTON_PRESSED),
+                    ("active", ACCENT_BUTTON_HOVER),
+                    ("disabled", mix(ACCENT_BUTTON, PANEL, 0.62))],
+        foreground=[("disabled", ACCENT_BUTTON_TEXT)],
     )
     style.configure(
         "Player.TButton",
@@ -318,7 +437,7 @@ def apply_ttk(root: tk.Misc) -> None:
         background=[("active", BUTTON_HOVER)],
         foreground=[("active", TEXT)],
         indicatorbackground=[("selected", ACCENT)],
-        indicatorforeground=[("selected", WHITE)],
+        indicatorforeground=[("selected", ACCENT_TEXT)],
     )
     style.configure(
         "Settings.TCheckbutton",
@@ -336,7 +455,7 @@ def apply_ttk(root: tk.Misc) -> None:
         background=[("active", PANEL)],
         foreground=[("active", TEXT)],
         indicatorbackground=[("selected", ACCENT)],
-        indicatorforeground=[("selected", WHITE)],
+        indicatorforeground=[("selected", ACCENT_TEXT)],
     )
     style.configure(
         "Tool.TButton",
@@ -366,11 +485,11 @@ def apply_ttk(root: tk.Misc) -> None:
     )
     style.configure(
         "TNotebook.Tab",
-        background=BUTTON_BG,
+        background=TAB_BG,
         foreground=TEXT_SOFT,
         bordercolor=BORDER,
-        lightcolor=BUTTON_BG,
-        darkcolor=BUTTON_BG,
+        lightcolor=TAB_BG,
+        darkcolor=TAB_BG,
         padding=(16, 9),
         borderwidth=0,
         relief="flat",
@@ -379,11 +498,11 @@ def apply_ttk(root: tk.Misc) -> None:
     )
     style.map(
         "TNotebook.Tab",
-        background=[("selected", PANEL), ("active", BUTTON_HOVER)],
+        background=[("selected", TAB_SELECTED), ("active", BUTTON_HOVER)],
         foreground=[("selected", TEXT), ("active", TEXT)],
-        bordercolor=[("selected", PANEL)],
-        lightcolor=[("selected", PANEL)],
-        darkcolor=[("selected", PANEL)],
+        bordercolor=[("selected", TAB_SELECTED)],
+        lightcolor=[("selected", TAB_SELECTED)],
+        darkcolor=[("selected", TAB_SELECTED)],
         # clam changes the selected tab's padding by default, which makes the
         # tab shrink and appear to sink when clicked. Keep one geometry.
         padding=[("selected", "16 9"), ("!selected", "16 9")],

@@ -43,10 +43,12 @@ except Exception:  # pragma: no cover
     ASF = None  # type: ignore[assignment]
 
 try:  # pragma: no cover - optional mutagen internals
-    from mutagen.id3 import APIC, ID3, PictureType, TALB, TCON, TDRC, TIT2, TPE1, TRCK
+    from mutagen.id3 import (
+        APIC, ID3, PictureType, TALB, TCON, TDRC, TIT2, TPE1, TPOS, TRCK,
+    )
 except Exception:  # pragma: no cover
     APIC = ID3 = PictureType = None  # type: ignore[assignment]
-    TALB = TCON = TDRC = TIT2 = TPE1 = TRCK = None  # type: ignore[assignment]
+    TALB = TCON = TDRC = TIT2 = TPE1 = TPOS = TRCK = None  # type: ignore[assignment]
 
 _COVER_NAMES = ("cover", "folder", "front", "album", "artwork", "albumart", "cover_art")
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
@@ -255,6 +257,7 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
     if not date_tag:
         date_tag = _first(easy.tags if easy is not None else None, "year")
     track_tag = _first(easy.tags if easy is not None else None, "tracknumber")
+    disc_tag = _first(easy.tags if easy is not None else None, "discnumber")
 
     # WAV/AIFF tags are often raw ID3 frames that the easy reader does not expose.
     title = title or _raw_tag(audio, ("TIT2", "TT2"))
@@ -263,6 +266,7 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
     genre = genre or _raw_tag(audio, ("TCON", "TCO"))
     date_tag = date_tag or _raw_tag(audio, ("TDRC", "TYER", "TDRL"))
     track_tag = track_tag or _raw_tag(audio, ("TRCK", "TRK"))
+    disc_tag = disc_tag or _raw_tag(audio, ("TPOS", "TPA"))
 
     if not title:
         title = filename_title
@@ -283,6 +287,11 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
         track_number = int(track_match.group(0))
     elif filename_track:
         track_number = filename_track
+
+    disc_number: int | None = None
+    disc_match = re.search(r"\d+", disc_tag)
+    if disc_match:
+        disc_number = int(disc_match.group(0))
 
     duration = 0.0
     try:
@@ -311,6 +320,7 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
         "genre": clean(genre) or "Unknown Genre",
         "duration": round(duration, 3),
         "track_number": track_number,
+        "disc_number": disc_number,
         "year": year,
         "art_key": art_key,
         "size": size,
@@ -334,6 +344,7 @@ _ID3_FIELDS = {
     "genre": ("TCON", TCON),
     "year": ("TDRC", TDRC),
     "track_number": ("TRCK", TRCK),
+    "disc_number": ("TPOS", TPOS),
 }
 
 _EASY_FIELDS = {
@@ -343,6 +354,7 @@ _EASY_FIELDS = {
     "genre": ("genre",),
     "year": ("date", "year"),
     "track_number": ("tracknumber",),
+    "disc_number": ("discnumber",),
 }
 
 
@@ -485,7 +497,11 @@ def write_track(path: str | os.PathLike[str], values: dict[str, Any],
                 tags.add(frame_class(encoding=3, text=[raw]))
             continue
         if raw:
-            tags[keys[0]] = raw
+            try:
+                tags[keys[0]] = raw
+            except Exception:
+                # Some containers expose only a subset of the easy keys.
+                continue
         else:
             for key in keys:
                 try:

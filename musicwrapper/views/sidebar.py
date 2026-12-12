@@ -385,6 +385,10 @@ class Sidebar(tk.Frame):
             menu.add_command(label="Remove image",
                              command=lambda: self.app.reset_playlist_cover(playlist_id))
         menu.add_separator()
+        menu.add_command(label="Export as M3U\u2026",
+                         command=lambda: self.app.export_playlist_m3u_dialog(
+                             playlist_id))
+        menu.add_separator()
         menu.add_command(label="Rename playlist\u2026",
                          command=lambda: self.app.rename_playlist_dialog(playlist_id))
         menu.add_command(label="Delete playlist",

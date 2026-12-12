@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import calendar
+import colorsys
 import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
 from typing import Callable
+
+from PIL import Image, ImageTk
 
 from . import theme
 from .ui_controls import RoundButton
@@ -182,16 +185,22 @@ class DatePickerPopup(_PickerPopup):
                 )
                 is_today = day == today.day and self._month == today.month
                 background = (
-                    theme.ACCENT if selected
+                    theme.ACCENT_BUTTON if selected
                     else theme.ACCENT_SOFT if is_today
                     else theme.PANEL
                 )
-                foreground = theme.WHITE if selected else theme.TEXT
+                foreground = (
+                    theme.ACCENT_BUTTON_TEXT if selected else theme.TEXT
+                )
                 tk.Button(
                     self._days, text=str(day), width=3, bd=0, relief="flat",
                     overrelief="flat", bg=background, fg=foreground,
-                    activebackground=theme.ACCENT_HOVER if selected else theme.SELECT,
-                    activeforeground=theme.WHITE if selected else theme.TEXT,
+                    activebackground=(
+                        theme.ACCENT_BUTTON_HOVER if selected else theme.SELECT
+                    ),
+                    activeforeground=(
+                        theme.ACCENT_BUTTON_TEXT if selected else theme.TEXT
+                    ),
                     font=theme.font(9, "bold" if selected else "normal"),
                     cursor="hand2", highlightthickness=0, takefocus=0,
                     command=lambda picked=day: self._pick(picked),
@@ -294,5 +303,221 @@ class TimePickerPopup(_PickerPopup):
     def _confirm(self) -> None:
         try:
             self._on_pick(self._hour, self._minute)
+        finally:
+            self.close()
+
+
+class ColorPickerPopup(_PickerPopup):
+    """A compact HSV picker with a saturation/value square and hue strip."""
+
+    _SV_WIDTH = 196
+    _SV_HEIGHT = 138
+    _HUE_HEIGHT = 16
+
+    def __init__(self, anchor: tk.Misc, color: str,
+                 on_pick: Callable[[str], None],
+                 title: str = "Accent colour"):
+        super().__init__(anchor)
+        self._on_pick = on_pick
+        self._title = title
+        self._hue, self._saturation, self._value = self._from_hex(color)
+        self._sv_photo: ImageTk.PhotoImage | None = None
+        self._hue_photo: ImageTk.PhotoImage | None = None
+        self._sv_markers: list[int] = []
+        self._hue_marker: int | None = None
+        self.body.configure(padx=12, pady=10)
+        self._build()
+        self._render_hue()
+        self._render_sv()
+        self._update_preview()
+        self._show()
+
+    @staticmethod
+    def _from_hex(color: str) -> tuple[float, float, float]:
+        normalised = theme.normalise_hex(color) or theme.DEFAULT_ACCENT
+        red = int(normalised[1:3], 16) / 255.0
+        green = int(normalised[3:5], 16) / 255.0
+        blue = int(normalised[5:7], 16) / 255.0
+        return colorsys.rgb_to_hsv(red, green, blue)
+
+    def _hex(self) -> str:
+        red, green, blue = colorsys.hsv_to_rgb(
+            self._hue, self._saturation, self._value
+        )
+        return "#{0:02x}{1:02x}{2:02x}".format(
+            round(red * 255), round(green * 255), round(blue * 255)
+        )
+
+    # ------------------------------------------------------------------ layout
+    def _build(self) -> None:
+        tk.Label(
+            self.body, text=self._title, bg=theme.PANEL, fg=theme.MUTED,
+            font=theme.font(8, "bold"), bd=0, highlightthickness=0,
+        ).pack(anchor="w")
+
+        self.sv_canvas = tk.Canvas(
+            self.body, width=self._SV_WIDTH, height=self._SV_HEIGHT,
+            bg=theme.PANEL, bd=0, highlightthickness=1,
+            highlightbackground=theme.BORDER, cursor="hand2",
+        )
+        self.sv_canvas.pack(pady=(5, 8))
+        self.sv_canvas.bind("<Button-1>", self._sv_click)
+        self.sv_canvas.bind("<B1-Motion>", self._sv_drag)
+
+        self.hue_canvas = tk.Canvas(
+            self.body, width=self._SV_WIDTH, height=self._HUE_HEIGHT,
+            bg=theme.PANEL, bd=0, highlightthickness=1,
+            highlightbackground=theme.BORDER, cursor="hand2",
+        )
+        self.hue_canvas.pack()
+        self.hue_canvas.bind("<Button-1>", self._hue_click)
+        self.hue_canvas.bind("<B1-Motion>", self._hue_drag)
+
+        preview = tk.Frame(self.body, bg=theme.PANEL)
+        preview.pack(fill="x", pady=(10, 0))
+        self.swatch = tk.Canvas(
+            preview, width=46, height=24, bd=0, highlightthickness=1,
+            highlightbackground=theme.BORDER,
+        )
+        self.swatch.pack(side="left")
+        self.hex_label = tk.Label(
+            preview, text="", bg=theme.PANEL, fg=theme.TEXT,
+            font=theme.mono(9), bd=0, highlightthickness=0,
+        )
+        self.hex_label.pack(side="left", padx=(8, 0))
+
+        actions = tk.Frame(self.body, bg=theme.PANEL)
+        actions.pack(fill="x", pady=(12, 0))
+        RoundButton(
+            actions, text="Cancel", command=self.close, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="right")
+        RoundButton(
+            actions, text="Use colour", command=self._confirm, kind="accent",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="right", padx=(0, 6))
+
+    # ------------------------------------------------------------------ drawing
+    def _render_hue(self) -> None:
+        image = Image.new("RGB", (self._SV_WIDTH, self._HUE_HEIGHT))
+        pixels = []
+        for _y in range(self._HUE_HEIGHT):
+            for x in range(self._SV_WIDTH):
+                red, green, blue = colorsys.hsv_to_rgb(
+                    x / max(1, self._SV_WIDTH - 1), 1.0, 1.0
+                )
+                pixels.append((round(red * 255), round(green * 255),
+                               round(blue * 255)))
+        image.putdata(pixels)
+        self._hue_photo = ImageTk.PhotoImage(image, master=self)
+        self.hue_canvas.delete("all")
+        self.hue_canvas.create_image(0, 0, image=self._hue_photo, anchor="nw")
+        x = self._hue * max(1, self._SV_WIDTH - 1)
+        self._hue_marker = self.hue_canvas.create_rectangle(
+            max(0, x - 2), 0, min(self._SV_WIDTH - 1, x + 2), self._HUE_HEIGHT,
+            outline=theme.TEXT, width=2,
+        )
+
+    def _render_sv(self) -> None:
+        # The square is generated at half resolution and smoothly enlarged; that
+        # is visually identical for a gradient and keeps hue dragging smooth.
+        width = max(2, self._SV_WIDTH // 2)
+        height = max(2, self._SV_HEIGHT // 2)
+        image = Image.new("RGB", (width, height))
+        pixels = []
+        for y in range(height):
+            value = 1.0 - y / max(1, height - 1)
+            for x in range(width):
+                saturation = x / max(1, width - 1)
+                red, green, blue = colorsys.hsv_to_rgb(
+                    self._hue, saturation, value
+                )
+                pixels.append((round(red * 255), round(green * 255),
+                               round(blue * 255)))
+        image.putdata(pixels)
+        image = image.resize((self._SV_WIDTH, self._SV_HEIGHT), Image.BILINEAR)
+        self._sv_photo = ImageTk.PhotoImage(image, master=self)
+        self.sv_canvas.delete("all")
+        self.sv_canvas.create_image(0, 0, image=self._sv_photo, anchor="nw")
+        self._draw_sv_marker()
+
+    def _draw_sv_marker(self) -> None:
+        x = self._saturation * max(1, self._SV_WIDTH - 1)
+        y = (1.0 - self._value) * max(1, self._SV_HEIGHT - 1)
+        radius = 5
+        self._sv_markers = [
+            self.sv_canvas.create_oval(
+                x - radius, y - radius, x + radius, y + radius,
+                outline=theme.WHITE, width=2,
+            ),
+            self.sv_canvas.create_oval(
+                x - radius - 1, y - radius - 1, x + radius + 1, y + radius + 1,
+                outline=theme.TEXT, width=1,
+            ),
+        ]
+
+    def _move_sv_marker(self) -> None:
+        x = self._saturation * max(1, self._SV_WIDTH - 1)
+        y = (1.0 - self._value) * max(1, self._SV_HEIGHT - 1)
+        radius = 5
+        if len(self._sv_markers) >= 2:
+            self.sv_canvas.coords(
+                self._sv_markers[0], x - radius, y - radius,
+                x + radius, y + radius,
+            )
+            self.sv_canvas.coords(
+                self._sv_markers[1], x - radius - 1, y - radius - 1,
+                x + radius + 1, y + radius + 1,
+            )
+
+    def _move_hue_marker(self) -> None:
+        if self._hue_marker is not None:
+            x = self._hue * max(1, self._SV_WIDTH - 1)
+            self.hue_canvas.coords(
+                self._hue_marker, max(0, x - 2), 0,
+                min(self._SV_WIDTH - 1, x + 2), self._HUE_HEIGHT,
+            )
+
+    # ------------------------------------------------------------------ events
+    def _sv_click(self, event) -> str:
+        self._set_sv(event.x, event.y)
+        return "break"
+
+    def _sv_drag(self, event) -> str:
+        self._set_sv(event.x, event.y)
+        return "break"
+
+    def _set_sv(self, x: int, y: int) -> None:
+        self._saturation = max(
+            0.0, min(1.0, x / max(1, self._SV_WIDTH - 1))
+        )
+        self._value = 1.0 - max(
+            0.0, min(1.0, y / max(1, self._SV_HEIGHT - 1))
+        )
+        self._move_sv_marker()
+        self._update_preview()
+
+    def _hue_click(self, event) -> str:
+        self._set_hue(event.x)
+        return "break"
+
+    def _hue_drag(self, event) -> str:
+        self._set_hue(event.x)
+        return "break"
+
+    def _set_hue(self, x: int) -> None:
+        self._hue = max(0.0, min(1.0, x / max(1, self._SV_WIDTH - 1)))
+        self._move_hue_marker()
+        self._render_sv()
+        self._update_preview()
+
+    def _update_preview(self) -> None:
+        color = self._hex()
+        self.swatch.configure(bg=color)
+        self.hex_label.configure(text=color.upper())
+
+    def _confirm(self) -> None:
+        try:
+            self._on_pick(self._hex())
         finally:
             self.close()

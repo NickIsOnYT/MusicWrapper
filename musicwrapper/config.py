@@ -36,9 +36,12 @@ ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = DATA_DIR / "musicwrapper.log"
 
 AUDIO_EXTENSIONS = {
-    ".mp3", ".mp2", ".flac", ".m4a", ".mp4", ".aac", ".ogg", ".oga",
+    ".mp3", ".mp2", ".flac", ".m4a", ".mp4", ".m4v", ".aac", ".ogg", ".oga",
     ".opus", ".wav", ".wave", ".aiff", ".aif", ".aifc", ".wma", ".asf",
     ".ape", ".wv", ".mka", ".webm", ".mpc", ".alac", ".tta", ".spx",
+    # Video containers are played as audio only (VLC is started with --no-video).
+    ".mkv", ".avi", ".mov", ".mpg", ".mpeg", ".flv", ".wmv", ".ts", ".m2ts",
+    ".ogv", ".3gp",
 }
 
 SKIP_DIRS = {

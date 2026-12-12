@@ -47,7 +47,7 @@ class WrappedView(ttk.Frame):
         self.year_box.bind("<<ComboboxSelected>>", self._year_selected)
         self.save_button = RoundButton(
             controls, text="Save poster\u2026",
-            icon=icons.photo(controls, "folder", 14, theme.WHITE),
+            icon=icons.photo(controls, "folder", 14, theme.ACCENT_BUTTON_TEXT),
             command=self._save_poster, kind="accent",
             surface=theme.BG, radius=8,
         )
@@ -191,63 +191,93 @@ class WrappedView(ttk.Frame):
             self.save_button.state(["disabled"])
             self.scroll.bind_wheel()
             return
+        settings = wrapped_config.load(self.app.db)
+        components = self._components = settings.components
         self.save_button.state(["!disabled"])
 
-        self._render_hero(stats)
+        if components.get("summary", True):
+            self._render_hero(stats)
 
-        strip = ttk.Frame(self.body, style="TFrame")
-        strip.pack(fill="x", pady=(0, 12))
-        for index in range(4):
-            strip.columnconfigure(index, weight=1, uniform="stats")
-        cards = [
-            ("Minutes listened", formatting.minutes(stats["seconds"])),
-            ("Plays", formatting.number(stats["plays"])),
-            ("Artists", formatting.number(stats["artists"])),
-            ("Listening days", formatting.number(stats["listening_days"])),
-        ]
-        for index, (caption, value) in enumerate(cards):
-            holder = ttk.Frame(strip, style="TFrame")
-            holder.grid(row=0, column=index, sticky="nsew",
-                        padx=(0 if index == 0 else 5, 0 if index == 3 else 5))
-            self._stat_card(holder, caption, value)
+        if components.get("stats", True):
+            strip = ttk.Frame(self.body, style="TFrame")
+            strip.pack(fill="x", pady=(0, 12))
+            for index in range(4):
+                strip.columnconfigure(index, weight=1, uniform="stats")
+            cards = [
+                ("Minutes listened", formatting.minutes(stats["seconds"])),
+                ("Plays", formatting.number(stats["plays"])),
+                ("Artists", formatting.number(stats["artists"])),
+                ("Listening days", formatting.number(stats["listening_days"])),
+            ]
+            for index, (caption, value) in enumerate(cards):
+                holder = ttk.Frame(strip, style="TFrame")
+                holder.grid(row=0, column=index, sticky="nsew",
+                            padx=(0 if index == 0 else 5,
+                                  0 if index == 3 else 5))
+                self._stat_card(holder, caption, value)
 
-        top_row = ttk.Frame(self.body, style="TFrame")
-        top_row.pack(fill="x", pady=(0, 12))
-        top_row.columnconfigure(0, weight=1, uniform="toprow")
-        top_row.columnconfigure(1, weight=1, uniform="toprow")
+        self._render_pair([
+            render for key, render in (
+                ("artists", self._render_artists),
+                ("tracks", self._render_tracks),
+            ) if components.get(key, True)
+        ])
+        self._render_pair([
+            render for key, render in (
+                ("albums", self._render_albums),
+                ("genres", self._render_genres),
+            ) if components.get(key, True)
+        ])
 
-        self._render_artists(top_row)
-        self._render_tracks(top_row)
+        if components.get("months", True):
+            month_card, month_body = self._card(self.body, "Listening by month")
+            month_card.pack(fill="x", pady=(0, 12))
+            month_chart = MonthChart(month_body, height=180)
+            month_chart.pack(fill="x")
+            month_chart.set_data(stats["month_plays"], stats["month_seconds"])
 
-        middle = ttk.Frame(self.body, style="TFrame")
-        middle.pack(fill="x", pady=(0, 12))
-        middle.columnconfigure(0, weight=1, uniform="midrow")
-        middle.columnconfigure(1, weight=1, uniform="midrow")
+        self._render_pair([
+            render for key, render in (
+                ("hours", self._render_hours),
+                ("highlights", self._render_facts),
+            ) if components.get(key, True)
+        ], pady=(0, 0))
 
-        self._render_albums(middle)
-        self._render_genres(middle)
+        if not any(components.values()):
+            self._render_all_disabled()
+        self.scroll.bind_wheel()
 
-        month_card, month_body = self._card(self.body, "Listening by month")
-        month_card.pack(fill="x", pady=(0, 12))
-        month_chart = MonthChart(month_body, height=180)
-        month_chart.pack(fill="x")
-        month_chart.set_data(stats["month_plays"], stats["month_seconds"])
+    def _render_pair(self, renderers: list[Callable[[tk.Misc], ttk.Frame]],
+                     pady: tuple[int, int] = (0, 12)) -> None:
+        """Place one or two cards side by side, or full width on their own."""
+        if not renderers:
+            return
+        row = ttk.Frame(self.body, style="TFrame")
+        row.pack(fill="x", pady=pady)
+        count = len(renderers)
+        for index in range(count):
+            row.columnconfigure(index, weight=1, uniform="pair")
+        for index, render in enumerate(renderers):
+            card = render(row)
+            card.grid(
+                row=0, column=index, sticky="nsew",
+                padx=(0 if index == 0 else 6,
+                      0 if index == count - 1 else 6),
+            )
 
-        bottom = ttk.Frame(self.body, style="TFrame")
-        bottom.pack(fill="x")
-        bottom.columnconfigure(0, weight=1, uniform="bottomrow")
-        bottom.columnconfigure(1, weight=1, uniform="bottomrow")
+    def _render_hours(self, parent: tk.Misc) -> ttk.Frame:
+        stats = self._stats or {}
+        card, body = self._card(parent, "Most active hours")
+        chart = HourChart(body, height=128)
+        chart.pack(fill="x")
+        chart.set_data(stats.get("hour_plays", [0] * 24))
+        return card
 
-        hours_card, hours_body = self._card(bottom, "Most active hours")
-        hours_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        hour_chart = HourChart(hours_body, height=128)
-        hour_chart.pack(fill="x")
-        hour_chart.set_data(stats["hour_plays"])
-
-        facts_card, facts_body = self._card(bottom, "Highlights")
-        facts_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+    def _render_facts(self, parent: tk.Misc) -> ttk.Frame:
+        stats = self._stats or {}
+        card, body = self._card(parent, "Highlights")
         for fact in self._facts(stats)[:5]:
-            row = ttk.Frame(facts_body, style="Card.TFrame")
+            row = ttk.Frame(body, style="Card.TFrame")
             row.pack(fill="x", pady=3)
             ttk.Label(row, text="\u2022", style="CardMuted.TLabel").pack(
                 side="left", anchor="n"
@@ -256,7 +286,19 @@ class WrappedView(ttk.Frame):
                       justify="left", anchor="w").pack(
                 side="left", padx=(7, 0), fill="x", expand=True
             )
-        self.scroll.bind_wheel()
+        return card
+
+    def _render_all_disabled(self) -> None:
+        card = ttk.Frame(self.body, style="Outlined.TFrame", padding=24)
+        card.pack(fill="x", pady=(8, 0))
+        ttk.Label(
+            card, text="All Wrapped sections are turned off.",
+            style="CardTitle.TLabel",
+        ).pack(anchor="w")
+        ttk.Label(
+            card, text="Turn sections back on in Settings > Wrapped.",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
 
     def _render_hero(self, stats: dict[str, Any]) -> None:
         card = ttk.Frame(self.body, style="Outlined.TFrame", padding=(18, 16))
@@ -306,12 +348,11 @@ class WrappedView(ttk.Frame):
             }
             for artist in artists
         ]
-        card = self._ranked_card(
+        return self._ranked_card(
             parent, "Top artists", "", items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
             empty_text="No artist data.",
         )
-        card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
     def _render_tracks(self, parent: tk.Misc) -> None:
         stats = self._stats or {}
@@ -329,12 +370,11 @@ class WrappedView(ttk.Frame):
             }
             for track in tracks
         ]
-        card = self._ranked_card(
+        return self._ranked_card(
             parent, "Top tracks", "", items, art=True,
             on_select=lambda item: self.app.play_track_id(int(item["id"])),
             empty_text="No track history.",
         )
-        card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
     def _render_albums(self, parent: tk.Misc) -> None:
         stats = self._stats or {}
@@ -351,12 +391,11 @@ class WrappedView(ttk.Frame):
             }
             for album in albums
         ]
-        card = self._ranked_card(
+        return self._ranked_card(
             parent, "Top albums", "", items, art=True,
             on_select=lambda item: self.app.filter_library_by(item.get("album", "")),
             empty_text="No album data.",
         )
-        card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
     def _render_genres(self, parent: tk.Misc) -> None:
         stats = self._stats or {}
@@ -372,12 +411,11 @@ class WrappedView(ttk.Frame):
             }
             for genre in genres
         ]
-        card = self._ranked_card(
+        return self._ranked_card(
             parent, "Top genres", "", items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
             empty_text="No genre data.",
         )
-        card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
     def _facts(self, stats: dict[str, Any]) -> list[str]:
         facts: list[str] = []
@@ -428,7 +466,7 @@ class WrappedView(ttk.Frame):
                   style="CardMuted.TLabel").pack(pady=(8, 16))
         RoundButton(
             holder, text="Go to library",
-            icon=icons.photo(holder, "library", 14, theme.WHITE),
+            icon=icons.photo(holder, "library", 14, theme.ACCENT_BUTTON_TEXT),
             command=lambda: self.app.show_view("library"), kind="accent",
             surface=theme.PANEL, radius=8,
         ).pack()
@@ -453,7 +491,8 @@ class WrappedView(ttk.Frame):
         window.configure(cursor="watch")
         window.update_idletasks()
         try:
-            saved = wrapped.generate_poster(stats, path)
+            settings = wrapped_config.load(self.app.db)
+            saved = wrapped.generate_poster(stats, path, settings.components)
         except Exception as exc:
             self.app.toast(f"Could not save poster: {exc}")
             return

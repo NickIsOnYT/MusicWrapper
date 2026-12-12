@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     genre         TEXT NOT NULL DEFAULT '',
     duration      REAL NOT NULL DEFAULT 0,
     track_number  INTEGER,
+    disc_number   INTEGER,
     year          INTEGER,
     art_key       TEXT,
     size          INTEGER,
@@ -101,12 +102,18 @@ class Database:
         self._conn.commit()
 
     def _migrate(self) -> None:
-        columns = {
+        playlist_columns = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(playlists)")
         }
-        if "cover" not in columns:
+        if "cover" not in playlist_columns:
             self._conn.execute("ALTER TABLE playlists ADD COLUMN cover BLOB")
+        track_columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(tracks)")
+        }
+        if "disc_number" not in track_columns:
+            self._conn.execute("ALTER TABLE tracks ADD COLUMN disc_number INTEGER")
 
     # ------------------------------------------------------------------ library
     def upsert_track(self, meta: dict[str, Any]) -> int:
@@ -119,6 +126,7 @@ class Database:
             str(meta.get("genre") or "").strip(),
             float(meta.get("duration") or 0),
             meta.get("track_number"),
+            meta.get("disc_number"),
             meta.get("year"),
             meta.get("art_key"),
             meta.get("size"),
@@ -129,16 +137,17 @@ class Database:
             if row:
                 self._conn.execute(
                     """UPDATE tracks SET title=?, artist=?, album=?, genre=?, duration=?,
-                           track_number=?, year=?, art_key=?, size=?, mtime=? WHERE id=?""",
+                           track_number=?, disc_number=?, year=?, art_key=?, size=?,
+                           mtime=? WHERE id=?""",
                     (*values, row["id"]),
                 )
                 self._conn.commit()
                 return int(row["id"])
             cur = self._conn.execute(
                 """INSERT INTO tracks
-                   (path, title, artist, album, genre, duration, track_number, year,
-                    art_key, size, mtime, added_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (path, title, artist, album, genre, duration, track_number,
+                    disc_number, year, art_key, size, mtime, added_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (path, *values, now),
             )
             self._conn.commit()
@@ -149,7 +158,8 @@ class Database:
             rows = self._conn.execute(
                 """SELECT * FROM tracks
                    ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE,
-                            COALESCE(track_number, 0), title COLLATE NOCASE"""
+                            COALESCE(disc_number, 0), COALESCE(track_number, 0),
+                            title COLLATE NOCASE"""
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -460,13 +470,22 @@ class Database:
     def play_years(self) -> list[int]:
         settings = wrapped_config.load(self)
         with self._lock:
-            rows = self._conn.execute("SELECT started_at FROM plays").fetchall()
-        years = {
-            year
-            for row in rows
-            if (year := wrapped_config.year_for(float(row["started_at"]), settings))
-            is not None
-        }
+            rows = self._conn.execute(
+                """SELECT p.started_at, t.path
+                   FROM plays p JOIN tracks t ON t.id = p.track_id"""
+            ).fetchall()
+        years = set()
+        for row in rows:
+            if settings.ignore_missing:
+                path = str(row["path"] or "")
+                if not path or not os.path.exists(path):
+                    continue
+            stamp = float(row["started_at"])
+            if wrapped_config.is_excluded(stamp, settings):
+                continue
+            year = wrapped_config.year_for(stamp, settings)
+            if year is not None:
+                years.add(year)
         return sorted(years, reverse=True)
 
     def wrapped_stats(self, year: int) -> dict[str, Any]:
@@ -474,11 +493,45 @@ class Database:
         start_dt, stop_dt = wrapped_config.bounds(year, settings)
         start = start_dt.timestamp()
         end = stop_dt.timestamp()
-        params = (start, end)
+        base_params = (start, end)
+
+        clauses: list[str] = []
+        extra_params: list[float] = []
+        for excluded_start, excluded_stop in wrapped_config.exclusion_intervals(
+            year, settings
+        ):
+            clauses.append("NOT (p.started_at >= ? AND p.started_at < ?)")
+            extra_params.extend(
+                (excluded_start.timestamp(), excluded_stop.timestamp())
+            )
+
         with self._lock:
             c = self._conn
+            if settings.ignore_missing:
+                # SQLite cannot inspect the filesystem, so keep the set of
+                # playable tracks in a small temporary table for the joins.
+                c.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _wrapped_keep "
+                    "(id INTEGER PRIMARY KEY)"
+                )
+                c.execute("DELETE FROM _wrapped_keep")
+                rows = c.execute("SELECT id, path FROM tracks").fetchall()
+                keep = [
+                    (int(row["id"]),)
+                    for row in rows
+                    if row["path"] and os.path.exists(str(row["path"]))
+                ]
+                c.executemany(
+                    "INSERT INTO _wrapped_keep(id) VALUES (?)", keep
+                )
+                clauses.append(
+                    "p.track_id IN (SELECT id FROM _wrapped_keep)"
+                )
+            clause = (" AND " + " AND ".join(clauses)) if clauses else ""
+            params = base_params + tuple(extra_params)
+
             totals = c.execute(
-                """SELECT COUNT(*) AS plays,
+                f"""SELECT COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT p.track_id) AS tracks,
                           COUNT(DISTINCT t.artist) AS artists,
@@ -486,37 +539,37 @@ class Database:
                               WHEN t.album NOT IN ('', 'Unknown Album') THEN t.album
                           END) AS albums
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?""",
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}""",
                 params,
             ).fetchone()
             top_artists = c.execute(
-                """SELECT t.artist AS name, COUNT(*) AS plays,
+                f"""SELECT t.artist AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT t.id) AS tracks
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY t.artist COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC, name COLLATE NOCASE
                    LIMIT 10""",
                 params,
             ).fetchall()
             top_tracks = c.execute(
-                """SELECT t.id, t.title, t.artist, t.album, t.genre, t.duration,
+                f"""SELECT t.id, t.title, t.artist, t.album, t.genre, t.duration,
                           t.art_key, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY p.track_id
                    ORDER BY plays DESC, seconds DESC, t.title COLLATE NOCASE
                    LIMIT 10""",
                 params,
             ).fetchall()
             top_albums = c.execute(
-                """SELECT t.album, t.artist, COUNT(*) AS plays,
+                f"""SELECT t.album, t.artist, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           MIN(t.art_key) AS art_key
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                      AND t.album NOT IN ('', 'Unknown Album')
                    GROUP BY t.album COLLATE NOCASE, t.artist COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
@@ -524,10 +577,10 @@ class Database:
                 params,
             ).fetchall()
             top_genres = c.execute(
-                """SELECT t.genre AS name, COUNT(*) AS plays,
+                f"""SELECT t.genre AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                      AND t.genre NOT IN ('', 'Unknown Genre')
                    GROUP BY t.genre COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
@@ -535,53 +588,53 @@ class Database:
                 params,
             ).fetchall()
             monthly = c.execute(
-                """SELECT CAST(strftime('%m', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS m,
+                f"""SELECT CAST(strftime('%m', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS m,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY m""",
                 params,
             ).fetchall()
             hourly = c.execute(
-                """SELECT CAST(strftime('%H', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS h,
+                f"""SELECT CAST(strftime('%H', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS h,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY h""",
                 params,
             ).fetchall()
             days = c.execute(
-                """SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
+                f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY d ORDER BY d""",
                 params,
             ).fetchall()
             top_day_track = c.execute(
-                """SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
+                f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
                           t.title, t.artist, COUNT(*) AS plays
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    GROUP BY d, p.track_id
                    ORDER BY plays DESC, p.track_id
                    LIMIT 1""",
                 params,
             ).fetchone()
             first_play = c.execute(
-                """SELECT p.started_at, t.title, t.artist
+                f"""SELECT p.started_at, t.title, t.artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    ORDER BY p.started_at ASC LIMIT 1""",
                 params,
             ).fetchone()
             last_play = c.execute(
-                """SELECT p.started_at, t.title, t.artist
+                f"""SELECT p.started_at, t.title, t.artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?
+                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
                    ORDER BY p.started_at DESC LIMIT 1""",
                 params,
             ).fetchone()

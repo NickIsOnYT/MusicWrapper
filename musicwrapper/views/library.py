@@ -72,7 +72,7 @@ class LibraryView(ttk.Frame):
         self._empty_mode = ""
         self._empty_photo: ImageTk.PhotoImage | None = None
         self._search_icon: ImageTk.PhotoImage | None = None
-        self._art_cache: dict[tuple[str | None, int], ImageTk.PhotoImage] = {}
+        self._art_cache: dict[Any, ImageTk.PhotoImage] = {}
         self._grid_photos: list[ImageTk.PhotoImage] = []
         self._grid_redraw_after: str | None = None
         self._grid_rendering = False
@@ -93,7 +93,7 @@ class LibraryView(ttk.Frame):
 
         self.add_button = RoundButton(
             header, text="Add folder\u2026",
-            icon=icons.photo(header, "plus", 16, theme.WHITE),
+            icon=icons.photo(header, "plus", 16, theme.ACCENT_BUTTON_TEXT),
             command=self.app.add_folder_dialog, kind="accent",
             surface=theme.BG, radius=8,
         )
@@ -177,7 +177,10 @@ class LibraryView(ttk.Frame):
         self._configure_tree()
         self.tree.tag_configure("odd", background=theme.PANEL, foreground=theme.TEXT)
         self.tree.tag_configure("even", background=theme.ROW_ALT, foreground=theme.TEXT)
-        self.tree.tag_configure("playing", foreground=theme.ACCENT_HOVER)
+        self.tree.tag_configure(
+            "playing", background=theme.ACCENT_SOFT, foreground=theme.ACCENT_HOVER,
+            font=theme.font(9, "bold"),
+        )
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
         self.tree.bind("<Button-3>", self._context_menu)
@@ -368,12 +371,18 @@ class LibraryView(ttk.Frame):
                 y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
                 selected = track.get("id") == self._selected_id
                 playing = track.get("id") == self._playing_id
-                fill = theme.SELECT if selected else theme.PANEL
-                outline = (theme.ACCENT if selected else
-                           (theme.ACCENT_HOVER if playing else theme.BORDER))
+                if selected:
+                    fill = theme.SELECT
+                    outline = theme.ACCENT
+                elif playing:
+                    fill = theme.ACCENT_SOFT
+                    outline = theme.ACCENT
+                else:
+                    fill = theme.PANEL
+                    outline = theme.BORDER
                 canvas.create_rectangle(
                     x, y, x + GRID_TILE_W, y + GRID_TILE_H,
-                    fill=fill, outline=outline, width=1,
+                    fill=fill, outline=outline, width=2 if playing else 1,
                 )
                 cover = self._art_photo(track.get("art_key"), GRID_COVER, canvas)
                 self._grid_photos.append(cover)
@@ -381,11 +390,16 @@ class LibraryView(ttk.Frame):
                     x + (GRID_TILE_W - GRID_COVER) // 2, y + 8,
                     image=cover, anchor="nw",
                 )
+                if playing:
+                    # A small arrow badge in the top-left corner of the tile,
+                    # left of the cover art rather than in the title text.
+                    canvas.create_polygon(
+                        x + 7, y + 7, x + 19, y + 13, x + 7, y + 19,
+                        fill=theme.ACCENT, outline=theme.ACCENT,
+                    )
                 title = self._shorten(
                     str(track.get("title") or "Unknown title"), 40,
                 )
-                if playing:
-                    title = "\u25b6  " + title
                 artist = self._shorten(
                     str(track.get("artist") or "Unknown artist"), 34,
                 )
@@ -554,16 +568,18 @@ class LibraryView(ttk.Frame):
             artist = str(track.get("artist", "")).casefold()
             album = str(track.get("album", "")).casefold()
             number = track.get("track_number") or 0
+            disc = track.get("disc_number") or 0
             if self._sort_key == "title":
                 return (title, artist)
             if self._sort_key == "artist":
-                return (artist, album, number, title)
+                return (artist, album, disc, number, title)
             if self._sort_key == "album":
-                return (album, number, title)
+                return (album, disc, number, title)
             if self._sort_key == "genre":
                 return (str(track.get("genre", "")).casefold(), artist, title)
             if self._sort_key == "year":
-                return (int(track.get("year") or 0), artist, album, number, title)
+                return (int(track.get("year") or 0), artist, album, disc, number,
+                        title)
             if self._sort_key == "added":
                 return (float(track.get("added_at") or 0), artist, album, title)
             if self._sort_key == "time":
@@ -599,24 +615,40 @@ class LibraryView(ttk.Frame):
             pass
 
     # ------------------------------------------------------------------ render
+    def _row_photo(self, art_key: str | None, playing: bool,
+                   background: str) -> ImageTk.PhotoImage:
+        key = ("row", art_key, 40, background, bool(playing))
+        photo = self._art_cache.get(key)
+        if photo is None:
+            photo = artwork.row_cover_photo(
+                art_key, 40, self.tree, background, playing
+            )
+            self._art_cache[key] = photo
+        return photo
+
     @staticmethod
-    def _detail_plus_title(track: dict[str, Any], playing: bool) -> str:
-        # A tree row draws its image and text with no gap; pad the title so it
-        # does not touch the cover art.
-        prefix = "\u25b6  " if playing else ""
-        return prefix + "    " + str(track.get("title", ""))
+    def _detail_plus_title(track: dict[str, Any], playing: bool = False) -> str:
+        # The play badge is drawn over the cover, so the title only needs a
+        # small, constant gap from the artwork.
+        return "    " + str(track.get("title", ""))
 
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         detail_plus = self._view_mode == "details_plus"
         for index, track in enumerate(self._visible):
             is_playing = track.get("id") == self._playing_id
-            tags = ["even" if index % 2 else "odd"]
             if is_playing:
-                tags.append("playing")
+                tags = ["playing"]
+                background = theme.ACCENT_SOFT
+            else:
+                odd = index % 2 == 0
+                tags = ["odd" if odd else "even"]
+                background = theme.PANEL if odd else theme.ROW_ALT
             if detail_plus:
                 title = self._detail_plus_title(track, is_playing)
-                photo = self._art_photo(track.get("art_key"), 40, self.tree)
+                photo = self._row_photo(
+                    track.get("art_key"), is_playing, background
+                )
                 self.tree.insert(
                     "", "end", iid=str(track["id"]), text=title, image=photo,
                     values=(track.get("artist", ""), track.get("album", ""),
@@ -742,7 +774,7 @@ class LibraryView(ttk.Frame):
         button = RoundButton(
             holder, text=button_text,
             icon=icons.photo(holder, "plus" if accent else "library", 14,
-                             theme.WHITE if accent else theme.ICON),
+                             theme.ACCENT_BUTTON_TEXT if accent else theme.ICON),
             command=command, kind="accent" if accent else "normal",
             surface=theme.PANEL, radius=8,
         )
@@ -1023,23 +1055,33 @@ class LibraryView(ttk.Frame):
             )
             if index is None:
                 continue
-            tags = [tag for tag in self.tree.item(iid, "tags") if tag != "playing"]
-            if value_id == track_id:
-                tags.append("playing")
+            track = next(
+                (t for t in self._visible if t["id"] == value_id), None,
+            )
+            is_playing = value_id == track_id
+            if is_playing:
+                tags = ["playing"]
+                background = theme.ACCENT_SOFT
+            else:
+                odd = index % 2 == 0
+                tags = ["odd" if odd else "even"]
+                background = theme.PANEL if odd else theme.ROW_ALT
             if self._view_mode == "details_plus":
-                track = next(
-                    (t for t in self._visible if t["id"] == value_id), None,
-                )
                 title = (
-                    self._detail_plus_title(track, value_id == track_id)
+                    self._detail_plus_title(track, is_playing)
                     if track else ""
                 )
-                self.tree.item(iid, text=title, tags=tuple(tags))
+                photo = self._row_photo(
+                    track.get("art_key") if track else None,
+                    is_playing, background,
+                )
+                self.tree.item(iid, text=title, image=photo,
+                               tags=tuple(tags))
                 continue
             values = list(self.tree.item(iid, "values"))
             if not values:
                 continue
-            values[0] = "\u25b6" if value_id == track_id else str(index + 1)
+            values[0] = "\u25b6" if is_playing else str(index + 1)
             self.tree.item(iid, values=values, tags=tuple(tags))
 
     def destroy(self) -> None:

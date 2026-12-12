@@ -102,6 +102,8 @@ class LogWindow(tk.Toplevel):
         self._reload()
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _event: self.close())
+        for sequence in ("<Map>", "<FocusIn>", "<FocusOut>"):
+            self.bind(sequence, self._apply_native_theme, add="+")
 
         self.deiconify()
         self.lift()
@@ -123,12 +125,17 @@ class LogWindow(tk.Toplevel):
             except tk.TclError:
                 pass
 
-    def _apply_native_theme(self) -> None:
+    def _apply_native_theme(self, _event=None) -> None:
         try:
             if self.winfo_exists():
                 win_theme.apply_window(self)
         except Exception:
             pass
+        if _event is not None:
+            try:
+                self.after(220, win_theme.apply_window, self)
+            except Exception:
+                pass
 
     def _build(self) -> None:
         header = ttk.Frame(self, style="TFrame")

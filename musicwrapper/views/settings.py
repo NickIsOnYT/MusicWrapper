@@ -6,11 +6,64 @@ from datetime import datetime
 from tkinter import ttk
 from typing import Any
 
-from .. import config, icons, theme, wrapped_config
+from .. import config, icons, media_keys, single_instance, theme, wrapped_config
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
-from ..ui_pickers import DatePickerPopup, TimePickerPopup
+from ..ui_pickers import ColorPickerPopup, DatePickerPopup, TimePickerPopup
+
+
+class _PageStack(ttk.Frame):
+    """A notebook-like page stack with no built-in tab strip.
+
+    Settings uses a custom tab bar in its header, so the pages only need to be
+    swapped in the content area.
+    """
+
+    def __init__(self, master: tk.Misc):
+        super().__init__(master, style="TFrame")
+        self._pages: list[tuple[tk.Misc, str]] = []
+        self._selected: tk.Misc | None = None
+
+    def add(self, page: tk.Misc, text: str = "") -> None:
+        self._pages.append((page, text))
+        page.pack_forget()
+        if self._selected is None:
+            self.select(page)
+
+    def tabs(self) -> tuple[tk.Misc, ...]:
+        return tuple(page for page, _text in self._pages)
+
+    def select(self, page: tk.Misc | int | None = None) -> tk.Misc | None:
+        if page is None:
+            return self._selected
+        if isinstance(page, int):
+            page = self._pages[page][0]
+        for child, _text in self._pages:
+            if child is page:
+                child.pack(fill="both", expand=True)
+            else:
+                child.pack_forget()
+        self._selected = page
+        self.event_generate("<<NotebookTabChanged>>")
+        return page
+
+    def index(self, page: tk.Misc) -> int:
+        for index, (child, _text) in enumerate(self._pages):
+            if child is page:
+                return index
+        return -1
+
+    def tab(self, page: tk.Misc | int, option: str | None = None,
+            **kwargs) -> str | dict[str, str]:
+        if isinstance(page, int):
+            page = self._pages[page][0]
+        for child, text in self._pages:
+            if child is page:
+                if option == "text":
+                    return text
+                return {"text": text}
+        return "" if option else {}
 
 
 class SettingsView(ttk.Frame):
@@ -20,6 +73,8 @@ class SettingsView(ttk.Frame):
         self._wrapped_entries: list[tuple[ttk.Entry, tk.BooleanVar]] = []
         self._suppress_save = False
         self._picker: tk.Toplevel | None = None
+        self._tab_scrolls: list[ScrollFrame] = []
+        self._tab_buttons: list[tk.Button] = []
 
         settings = wrapped_config.load(app.db)
         self.dark_var = tk.BooleanVar(value=theme.MODE == "dark")
@@ -28,8 +83,14 @@ class SettingsView(ttk.Frame):
             value=self._taskbar_controls_enabled()
         )
         self.close_to_tray = tk.BooleanVar(value=self._close_to_tray_enabled())
+        self.single_instance = tk.BooleanVar(
+            value=self._single_instance_enabled()
+        )
+        self.media_keys = tk.BooleanVar(value=self._media_keys_enabled())
         self._taskbar_available = ThumbarButtons.available()
         self._tray_available = TrayIcon.available()
+        self._single_instance_available = single_instance.available()
+        self._media_keys_available = media_keys.available()
 
         self.start_enabled = tk.BooleanVar(value=settings.start_enabled)
         self.start_date = tk.StringVar(value=wrapped_config.format_md(settings.start, False))
@@ -40,6 +101,18 @@ class SettingsView(ttk.Frame):
         self.popup_enabled = tk.BooleanVar(value=settings.popup_enabled)
         self.popup_date = tk.StringVar(value=wrapped_config.format_md(settings.popup, False))
         self.popup_time = tk.StringVar(value=wrapped_config.format_time(settings.popup))
+        self.ignore_missing = tk.BooleanVar(value=settings.ignore_missing)
+        self.pause_enabled = tk.BooleanVar(value=settings.pause_enabled)
+        self.pause_start = tk.StringVar(
+            value=wrapped_config.format_md(settings.pause_start, False)
+        )
+        self.pause_stop = tk.StringVar(
+            value=wrapped_config.format_md(settings.pause_stop, False)
+        )
+        self._component_vars = {
+            key: tk.BooleanVar(value=settings.components.get(key, True))
+            for key, _label in wrapped_config.COMPONENTS
+        }
 
         self._build()
         self._sync_wrapped_state()
@@ -49,23 +122,66 @@ class SettingsView(ttk.Frame):
     def _build(self) -> None:
         header = ttk.Frame(self, style="TFrame")
         header.pack(fill="x", padx=24, pady=(20, 10))
-        ttk.Label(header, text="Settings", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(header, text="Changes are saved automatically.",
+        left = ttk.Frame(header, style="TFrame")
+        left.pack(side="left", fill="x", expand=True)
+        ttk.Label(left, text="Settings", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(left, text="Changes are saved automatically.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
+        self._tab_bar = ttk.Frame(header, style="TFrame")
+        self._tab_bar.pack(side="right", anchor="n")
 
-        self.notebook = ttk.Notebook(self)
+        self.notebook = _PageStack(self)
         self.notebook.pack(fill="both", expand=True, padx=18, pady=(0, 18))
 
         self._appearance_tab()
         self._library_tab()
         self._playback_tab()
         self._wrapped_tab()
+        self._build_tab_bar()
+        for scroll in self._tab_scrolls:
+            scroll.bind_wheel()
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
-    def _tab(self, title: str) -> ttk.Frame:
-        frame = ttk.Frame(self.notebook, style="TFrame", padding=(16, 14))
-        self.notebook.add(frame, text=title)
+    def _tab(self, title: str, scrollable: bool = True) -> ttk.Frame:
+        page = ttk.Frame(self.notebook, style="TFrame")
+        self.notebook.add(page, text=title)
+        if not scrollable:
+            return page
+        scroll = ScrollFrame(page, bg=theme.BG)
+        scroll.pack(fill="both", expand=True)
+        self._tab_scrolls.append(scroll)
+        frame = ttk.Frame(scroll.inner, style="TFrame", padding=(16, 14))
+        frame.pack(fill="both", expand=True)
         return frame
+
+    def _build_tab_bar(self) -> None:
+        for index, tab_id in enumerate(self.notebook.tabs()):
+            text = self.notebook.tab(tab_id, "text")
+            button = tk.Button(
+                self._tab_bar, text=text, bd=0, relief="flat",
+                highlightthickness=0, takefocus=0, cursor="hand2",
+                font=theme.font(9, "bold"), padx=14, pady=7,
+                command=lambda selected=index: self.select_tab(selected),
+            )
+            button.pack(side="left", padx=(0, 4))
+            self._tab_buttons.append(button)
+        self._sync_tab_buttons()
+
+    def _sync_tab_buttons(self) -> None:
+        selected = self.selected_tab()
+        for index, button in enumerate(self._tab_buttons):
+            active = index == selected
+            try:
+                button.configure(
+                    bg=theme.TAB_SELECTED if active else theme.TAB_BG,
+                    fg=theme.TEXT if active else theme.TEXT_SOFT,
+                    activebackground=(
+                        theme.TAB_SELECTED if active else theme.BUTTON_HOVER
+                    ),
+                    activeforeground=theme.TEXT,
+                )
+            except tk.TclError:
+                pass
 
     def _card(self, parent: tk.Misc, title: str, subtitle: str = "") -> ttk.Frame:
         card = ttk.Frame(parent, style="Outlined.TFrame", padding=16)
@@ -80,19 +196,74 @@ class SettingsView(ttk.Frame):
 
     def _appearance_tab(self) -> None:
         tab = self._tab("Appearance")
-        body = self._card(tab, "Theme", "Applies to every MusicWrapper window.")
+        body = self._card(tab, "Theme")
         ttk.Checkbutton(
             body, text="Dark mode", variable=self.dark_var,
             style="Settings.TCheckbutton", command=self._toggle_dark,
         ).pack(anchor="w")
-        ttk.Label(body, text="Use dark colours across the app.",
-                  style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
 
-        window = self._card(
-            tab, "Window",
-            "Choose how the main window opens, returns from the tray and "
-            "appears in the taskbar preview.",
+        accent = ttk.Frame(body, style="Card.TFrame")
+        accent.pack(anchor="w", fill="x", pady=(14, 0))
+        ttk.Label(accent, text="Accent colour", style="Card.TLabel",
+                  font=theme.font(9, "bold")).pack(anchor="w")
+        ttk.Label(
+            accent, text="Highlights and the playing track.",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", pady=(2, 6))
+        accent_row = ttk.Frame(accent, style="Card.TFrame")
+        accent_row.pack(anchor="w")
+        self.accent_box = tk.Canvas(
+            accent_row, width=48, height=26, bg=theme.ACCENT, bd=0,
+            highlightthickness=1, highlightbackground=theme.BORDER,
+            cursor="hand2", takefocus=0,
         )
+        self.accent_box.pack(side="left")
+        self.accent_box.bind("<Button-1>", lambda _event: self._open_accent_picker())
+        self.accent_label = ttk.Label(
+            accent_row, text=theme.ACCENT_COLOR.upper(), style="CardMuted.TLabel",
+            font=theme.mono(9),
+        )
+        self.accent_label.pack(side="left", padx=(9, 10))
+        RoundButton(
+            accent_row, text="Choose\u2026", command=self._open_accent_picker,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+
+        button = ttk.Frame(body, style="Card.TFrame")
+        button.pack(anchor="w", fill="x", pady=(14, 0))
+        ttk.Label(button, text="Button colour", style="Card.TLabel",
+                  font=theme.font(9, "bold")).pack(anchor="w")
+        ttk.Label(
+            button, text="Leave on Auto to follow the accent colour.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 6))
+        button_row = ttk.Frame(button, style="Card.TFrame")
+        button_row.pack(anchor="w")
+        self.button_box = tk.Canvas(
+            button_row, width=48, height=26, bg=theme.ACCENT_BUTTON, bd=0,
+            highlightthickness=1, highlightbackground=theme.BORDER,
+            cursor="hand2", takefocus=0,
+        )
+        self.button_box.pack(side="left")
+        self.button_box.bind("<Button-1>", lambda _event: self._open_button_picker())
+        self.button_label = ttk.Label(
+            button_row,
+            text=(theme.BUTTON_COLOR_OVERRIDE.upper()
+                  if theme.BUTTON_COLOR_OVERRIDE else "Auto"),
+            style="CardMuted.TLabel", font=theme.mono(9),
+        )
+        self.button_label.pack(side="left", padx=(9, 10))
+        RoundButton(
+            button_row, text="Choose\u2026", command=self._open_button_picker,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+        if theme.BUTTON_COLOR_OVERRIDE:
+            RoundButton(
+                button_row, text="Use accent", command=self._reset_button_color,
+                kind="normal", surface=theme.PANEL, radius=8,
+            ).pack(side="left", padx=(6, 0))
+
+        window = self._card(tab, "Window")
         ttk.Checkbutton(
             window, text="Always open the main window maximized",
             variable=self.open_maximized, style="Settings.TCheckbutton",
@@ -100,8 +271,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(
             window,
-            text="The main window fills the screen on startup. MusicWrapper "
-                 "also remembers its normal size and position.",
+            text="The normal size and position are remembered.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -112,14 +282,7 @@ class SettingsView(ttk.Frame):
             command=self._toggle_taskbar_controls,
         )
         taskbar_check.pack(anchor="w", pady=(12, 0))
-        if self._taskbar_available:
-            ttk.Label(
-                window,
-                text="Controls playback from the thumbnail shown when you "
-                     "hover over MusicWrapper's taskbar button.",
-                style="CardMuted.TLabel", wraplength=560, justify="left",
-            ).pack(anchor="w", pady=(2, 0))
-        else:
+        if not self._taskbar_available:
             taskbar_check.state(["disabled"])
             ttk.Label(
                 window,
@@ -128,11 +291,28 @@ class SettingsView(ttk.Frame):
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
-        tray = self._card(
-            tab, "System tray",
-            "Keep MusicWrapper running in the notification area when the "
-            "window is closed. The tray menu can reopen it or quit for good.",
+        single_check = ttk.Checkbutton(
+            window,
+            text="Only allow one copy of MusicWrapper at a time",
+            variable=self.single_instance, style="Settings.TCheckbutton",
+            command=self._toggle_single_instance,
         )
+        single_check.pack(anchor="w", pady=(12, 0))
+        if self._single_instance_available:
+            ttk.Label(
+                window,
+                text="A second launch brings the open window to the front.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+        else:
+            single_check.state(["disabled"])
+            ttk.Label(
+                window,
+                text="Single-instance startup requires Windows.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        tray = self._card(tab, "System tray")
         check = ttk.Checkbutton(
             tray, text="Close button hides MusicWrapper to the tray",
             variable=self.close_to_tray, style="Settings.TCheckbutton",
@@ -141,7 +321,7 @@ class SettingsView(ttk.Frame):
         check.pack(anchor="w")
         if self._tray_available:
             ttk.Label(
-                tray, text="Click the tray icon to reopen MusicWrapper.",
+                tray, text="Click the tray icon to reopen it.",
                 style="CardMuted.TLabel",
             ).pack(anchor="w", pady=(2, 0))
         else:
@@ -186,16 +366,35 @@ class SettingsView(ttk.Frame):
         ttk.Label(body, text=status, style="CardMuted.TLabel",
                   wraplength=560, justify="left").pack(anchor="w")
 
+        keys = self._card(
+            tab, "Headset and keyboard media keys",
+            "Control playback from Bluetooth headset buttons or keyboard "
+            "media keys, even in the background.",
+        )
+        check = ttk.Checkbutton(
+            keys, text="Control playback with headset and keyboard media keys",
+            variable=self.media_keys, style="Settings.TCheckbutton",
+            command=self._toggle_media_keys,
+        )
+        check.pack(anchor="w")
+        if self._media_keys_available:
+            ttk.Label(
+                keys,
+                text="Takes over the system media keys while enabled.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+        else:
+            check.state(["disabled"])
+            ttk.Label(
+                keys, text="Media-key control requires Windows.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
     def _wrapped_tab(self) -> None:
-        tab = self._tab("Wrapped")
-        scroll = ScrollFrame(tab, bg=theme.BG)
-        scroll.pack(fill="both", expand=True)
-        body = ttk.Frame(scroll.inner, style="TFrame")
-        body.pack(fill="both", expand=True, padx=2, pady=2)
+        body = self._tab("Wrapped")
 
         counting = self._card(
             body, "Counting window",
-            "Set when a Wrapped year starts and stops counting plays. "
             "Dates repeat every year in local time.",
         )
         self._toggle_row(
@@ -218,11 +417,76 @@ class SettingsView(ttk.Frame):
             surface=theme.PANEL, radius=8,
         ).pack(anchor="w")
 
-        notice = self._card(
-            body, "Ready notification",
-            "Show a popup when a Wrapped is ready. The popup can open the "
-            "Wrapped window for that year.",
+        pause = self._card(
+            body, "No tracking period",
+            "Plays in this range are left out of Wrapped. Dates repeat every "
+            "year.",
         )
+        ttk.Checkbutton(
+            pause, text="Ignore plays in a date range",
+            variable=self.pause_enabled, style="Settings.TCheckbutton",
+            command=self._wrapped_toggled,
+        ).pack(anchor="w")
+        pause_row = ttk.Frame(pause, style="Card.TFrame")
+        pause_row.pack(anchor="w", padx=(22, 0), pady=(3, 8))
+        ttk.Label(pause_row, text="From", style="CardMuted.TLabel").pack(
+            side="left"
+        )
+        pause_start_entry = ttk.Entry(
+            pause_row, textvariable=self.pause_start, width=8,
+            justify="center",
+        )
+        pause_start_entry.pack(side="left", padx=(6, 10))
+        ttk.Label(pause_row, text="to", style="CardMuted.TLabel").pack(
+            side="left"
+        )
+        pause_stop_entry = ttk.Entry(
+            pause_row, textvariable=self.pause_stop, width=8,
+            justify="center",
+        )
+        pause_stop_entry.pack(side="left", padx=(6, 0))
+        ttk.Label(
+            pause_row, text="(Click to pick \u00b7 MM-DD)",
+            style="CardMuted.TLabel",
+        ).pack(side="left", padx=(10, 0))
+        for entry, var in (
+            (pause_start_entry, self.pause_start),
+            (pause_stop_entry, self.pause_stop),
+        ):
+            entry.bind(
+                "<ButtonRelease-1>",
+                lambda _event, target=entry, value=var:
+                    self._open_date_picker(target, value),
+                add="+",
+            )
+            entry.bind("<FocusOut>", lambda _e: self._save_wrapped())
+            entry.bind("<Return>", lambda _e: self._save_wrapped())
+            self._wrapped_entries.append((entry, self.pause_enabled))
+        self.pause_preview = ttk.Label(
+            pause, text="", style="CardMuted.TLabel",
+            wraplength=560, justify="left",
+        )
+        self.pause_preview.pack(anchor="w", pady=(8, 0))
+
+        components = self._card(
+            body, "Sections",
+            "Choose what appears in Wrapped and the exported poster.",
+        )
+        for key, label in wrapped_config.COMPONENTS:
+            ttk.Checkbutton(
+                components, text=label, variable=self._component_vars[key],
+                style="Settings.TCheckbutton",
+                command=self._wrapped_options_changed,
+            ).pack(anchor="w", pady=(0, 1))
+
+        stats = self._card(body, "Statistics")
+        ttk.Checkbutton(
+            stats, text="Exclude tracks whose files are no longer on disk",
+            variable=self.ignore_missing, style="Settings.TCheckbutton",
+            command=self._wrapped_options_changed,
+        ).pack(anchor="w")
+
+        notice = self._card(body, "Ready notification")
         self._toggle_row(
             notice, "Show a popup when Wrapped is ready",
             self.popup_enabled, self.popup_date, self.popup_time,
@@ -238,19 +502,6 @@ class SettingsView(ttk.Frame):
             wraplength=560, justify="left",
         )
         self.wrapped_error.pack(anchor="w", pady=(0, 10))
-
-        notes = self._card(body, "Notes")
-        ttk.Label(
-            notes,
-            text="Plays outside the counting window stay in your history but "
-                 "do not count toward that Wrapped year.\n\n"
-                 "A start in December with a stop in November counts December "
-                 "with the following Wrapped, for example a window of "
-                 "12-01 00:00 to 11-30 23:59.",
-            style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w")
-
-        scroll.bind_wheel()
 
     def _toggle_row(self, parent: tk.Misc, text: str, enabled: tk.BooleanVar,
                     date_var: tk.StringVar, time_var: tk.StringVar) -> None:
@@ -299,9 +550,12 @@ class SettingsView(ttk.Frame):
         try:
             tabs = self.notebook.tabs()
             if tabs:
-                self.notebook.select(tabs[max(0, min(int(index), len(tabs) - 1))])
+                self.notebook.select(
+                    tabs[max(0, min(int(index), len(tabs) - 1))]
+                )
         except (tk.TclError, ValueError):
             pass
+        self._sync_tab_buttons()
 
     def refresh(self) -> None:
         """Reload the Wrapped schedule from storage without rebuilding widgets."""
@@ -317,6 +571,16 @@ class SettingsView(ttk.Frame):
             self.popup_enabled.set(settings.popup_enabled)
             self.popup_date.set(wrapped_config.format_md(settings.popup, False))
             self.popup_time.set(wrapped_config.format_time(settings.popup))
+            self.pause_enabled.set(settings.pause_enabled)
+            self.pause_start.set(
+                wrapped_config.format_md(settings.pause_start, False)
+            )
+            self.pause_stop.set(
+                wrapped_config.format_md(settings.pause_stop, False)
+            )
+            self.ignore_missing.set(settings.ignore_missing)
+            for key, var in self._component_vars.items():
+                var.set(settings.components.get(key, True))
         finally:
             self._suppress_save = False
         self._sync_wrapped_state()
@@ -324,6 +588,7 @@ class SettingsView(ttk.Frame):
 
     # ------------------------------------------------------------------ actions
     def _on_tab_changed(self, _event=None) -> None:
+        self._sync_tab_buttons()
         if hasattr(self, "wrapped_error"):
             self._save_wrapped()
 
@@ -350,6 +615,26 @@ class SettingsView(ttk.Frame):
     def _toggle_taskbar_controls(self) -> None:
         self.app.set_taskbar_controls(bool(self.taskbar_controls.get()))
 
+    def _single_instance_enabled(self) -> bool:
+        try:
+            return (
+                self.app.db.get_setting("single_instance", "1") or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def _toggle_single_instance(self) -> None:
+        self.app.set_single_instance(bool(self.single_instance.get()))
+
+    def _media_keys_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("media_keys", "1") or "1") == "1"
+        except Exception:
+            return True
+
+    def _toggle_media_keys(self) -> None:
+        self.app.set_media_keys(bool(self.media_keys.get()))
+
     def _close_to_tray_enabled(self) -> bool:
         try:
             return (self.app.db.get_setting("close_to_tray", "0") or "0") == "1"
@@ -361,6 +646,9 @@ class SettingsView(ttk.Frame):
 
     def _wrapped_toggled(self) -> None:
         self._sync_wrapped_state()
+        self._save_wrapped()
+
+    def _wrapped_options_changed(self) -> None:
         self._save_wrapped()
 
     def _sync_wrapped_state(self) -> None:
@@ -403,6 +691,34 @@ class SettingsView(ttk.Frame):
             values[f"wrapped_{name}_enabled"] = "1" if enabled.get() else "0"
             values[f"wrapped_{name}"] = raw
 
+        pause_dates = (
+            ("start", self.pause_start),
+            ("stop", self.pause_stop),
+        )
+        for name, date_var in pause_dates:
+            parsed = wrapped_config.parse_md(
+                f"{date_var.get().strip()} 00:00", (0, 0, 0, 0)
+            )
+            if parsed == (0, 0, 0, 0):
+                if self.pause_enabled.get():
+                    self.wrapped_error.configure(
+                        text="Use MM-DD for the no-tracking dates."
+                    )
+                    return False
+                parsed = (1, 1, 0, 0)
+            values[f"wrapped_pause_{name}"] = (
+                f"{parsed[0]:02d}-{parsed[1]:02d} 00:00"
+            )
+        values["wrapped_pause_enabled"] = (
+            "1" if self.pause_enabled.get() else "0"
+        )
+
+        for key, var in self._component_vars.items():
+            values[f"wrapped_show_{key}"] = "1" if var.get() else "0"
+        values["wrapped_ignore_missing"] = (
+            "1" if self.ignore_missing.get() else "0"
+        )
+
         for key, value in values.items():
             self.app.db.set_setting(key, value)
         self.wrapped_error.configure(text="")
@@ -420,6 +736,34 @@ class SettingsView(ttk.Frame):
                 picker.close()
         except tk.TclError:
             pass
+
+    def _open_accent_picker(self) -> None:
+        self._close_picker()
+
+        def picked(color: str) -> None:
+            self._picker = None
+            self.app.set_accent_color(color)
+
+        self._picker = ColorPickerPopup(
+            self.accent_box, theme.ACCENT_COLOR, picked
+        )
+
+    def _open_button_picker(self) -> None:
+        self._close_picker()
+
+        def picked(color: str) -> None:
+            self._picker = None
+            self.app.set_button_color(color)
+
+        self._picker = ColorPickerPopup(
+            self.button_box,
+            theme.BUTTON_COLOR_OVERRIDE or theme.ACCENT_BUTTON,
+            picked,
+            title="Button colour",
+        )
+
+    def _reset_button_color(self) -> None:
+        self.app.set_button_color(None)
 
     def _open_date_picker(self, entry: ttk.Entry, var: tk.StringVar) -> None:
         if entry.instate(["disabled"]):
@@ -494,3 +838,12 @@ class SettingsView(ttk.Frame):
                 text = (f"Next popup: {when.strftime('%b')} {when.day}, "
                         f"{when.year} at {when:%H:%M} for Wrapped {target}.")
             self.popup_preview.configure(text=text)
+        if hasattr(self, "pause_preview"):
+            if not settings.pause_enabled:
+                text = "No no-tracking period."
+            else:
+                text = (
+                    f"Not counting: {wrapped_config.describe_pause(settings)} "
+                    "(repeats every year)."
+                )
+            self.pause_preview.configure(text=text)

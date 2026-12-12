@@ -44,8 +44,11 @@ class PlayerScreen(ttk.Frame):
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
         self.grid_rowconfigure(1, weight=1)
-        self.grid_columnconfigure(0, weight=5)
-        self.grid_columnconfigure(1, weight=4)
+        # Keep the details/queue split at a strict 5:4 ratio. Without a uniform
+        # group, Tk sizes the columns from the title text's requested width, so
+        # the seek bar grew and shrank from song to song.
+        self.grid_columnconfigure(0, weight=5, uniform="player")
+        self.grid_columnconfigure(1, weight=4, uniform="player")
 
         header = ttk.Frame(self, style="TFrame")
         header.grid(row=0, column=0, columnspan=2, sticky="ew",
@@ -97,7 +100,7 @@ class PlayerScreen(ttk.Frame):
         seek_row.grid_columnconfigure(1, weight=1)
         self.elapsed_label = ttk.Label(
             seek_row, text="0:00", style="CardMuted.TLabel",
-            font=theme.mono(9), width=6, anchor="e",
+            font=theme.mono(9), width=8, anchor="center",
         )
         self.elapsed_label.grid(row=0, column=0, padx=(0, 8))
         self.seek_var = tk.DoubleVar(value=0.0)
@@ -106,11 +109,12 @@ class PlayerScreen(ttk.Frame):
             variable=self.seek_var, command=self._seek_changed,
         )
         self.seek.grid(row=0, column=1, sticky="ew")
-        self.seek.bind("<ButtonPress-1>", self._seek_press)
+        self.seek.bind("<Button-1>", self._seek_press)
+        self.seek.bind("<B1-Motion>", self._seek_motion)
         self.seek.bind("<ButtonRelease-1>", self._seek_release)
         self.total_label = ttk.Label(
             seek_row, text="0:00", style="CardMuted.TLabel",
-            font=theme.mono(9), width=6, anchor="w",
+            font=theme.mono(9), width=8, anchor="center",
         )
         self.total_label.grid(row=0, column=2, padx=(8, 0))
 
@@ -178,6 +182,13 @@ class PlayerScreen(ttk.Frame):
             font=theme.font(13, "bold", display=True),
             image=self._icon("playlist", 18), compound="left",
         ).grid(row=0, column=0, sticky="w")
+        self.save_playlist_button = RoundButton(
+            top, text="Save as playlist",
+            icon=self._icon("playlist", 14),
+            command=self._save_queue_playlist, kind="normal",
+            surface=theme.PANEL, radius=8,
+        )
+        self.save_playlist_button.grid(row=0, column=1, sticky="e")
 
         self.queue_meta = ttk.Label(
             card, text="", style="CardMuted.TLabel", font=theme.font(8),
@@ -212,7 +223,10 @@ class PlayerScreen(ttk.Frame):
         self.queue_tree.tag_configure(
             "even", background=theme.ROW_ALT, foreground=theme.TEXT
         )
-        self.queue_tree.tag_configure("playing", foreground=theme.ACCENT_HOVER)
+        self.queue_tree.tag_configure(
+            "playing", background=theme.ACCENT_SOFT, foreground=theme.ACCENT_HOVER,
+            font=theme.font(9, "bold"),
+        )
         self.queue_tree.bind("<Double-1>", self._double_click)
         self.queue_tree.bind("<Return>", lambda _e: self._play_selected())
         self.queue_tree.bind("<Delete>", lambda _e: self._remove_selected())
@@ -222,22 +236,21 @@ class PlayerScreen(ttk.Frame):
 
         footer = ttk.Frame(card, style="Card.TFrame")
         footer.grid(row=3, column=0, sticky="ew", pady=(10, 0))
-        self.play_selected_button = RoundButton(
-            footer, text="Play", icon=self._icon("play", 14),
-            command=self._play_selected, kind="accent",
-            surface=theme.PANEL, radius=8,
-        )
-        self.play_selected_button.pack(side="left")
         self.remove_button = RoundButton(
             footer, icon=self._icon("trash", 16), command=self._remove_selected,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.remove_button.pack(side="left", padx=(8, 0))
+        self.remove_button.pack(side="left")
         self.clear_button = RoundButton(
             footer, text="Clear upcoming", command=self._clear_upcoming,
             kind="normal", surface=theme.PANEL, radius=8,
         )
         self.clear_button.pack(side="right")
+        self.clear_previous_button = RoundButton(
+            footer, text="Clear previous", command=self._clear_previous,
+            kind="normal", surface=theme.PANEL, radius=8,
+        )
+        self.clear_previous_button.pack(side="right", padx=(0, 8))
 
     # ------------------------------------------------------------------ icons
     def _icon(self, name: str, size: int = 18,
@@ -388,28 +401,67 @@ class PlayerScreen(ttk.Frame):
         if player is not None:
             player.previous()
 
-    def _seek_press(self, _event=None) -> None:
+    def _seek_fraction(self, x: int) -> float:
+        width = max(1, self.seek.winfo_width())
+        pad = 9
+        return max(0.0, min(1.0, (x - pad) / max(1, width - pad * 2)))
+
+    def _apply_seek_fraction(self, fraction: float) -> None:
+        self._updating_seek = True
+        try:
+            self.seek_var.set(fraction)
+        finally:
+            self._updating_seek = False
+        self.elapsed_label.configure(
+            text=formatting.duration(fraction * self._length / 1000)
+        )
+
+    def _seek_press(self, event=None) -> str:
         self._dragging = True
+        if event is not None:
+            self._apply_seek_fraction(self._seek_fraction(event.x))
+        return "break"
+
+    def _seek_motion(self, event=None) -> str:
+        if not self._dragging or event is None:
+            return "break"
+        self._apply_seek_fraction(self._seek_fraction(event.x))
+        return "break"
 
     def _seek_changed(self, value) -> None:
-        if self._updating_seek or self._length <= 0:
+        if self._updating_seek:
             return
         try:
-            preview = float(value) * self._length
+            fraction = float(value)
         except (TypeError, ValueError):
             return
-        self.elapsed_label.configure(text=formatting.duration(preview / 1000))
+        if self._length <= 0:
+            return
+        self.elapsed_label.configure(
+            text=formatting.duration(fraction * self._length / 1000)
+        )
+        # Keyboard changes on the focused slider arrive here without a release
+        # event, so apply them immediately. Pointer drags are handled on release.
+        if not self._dragging:
+            player = self._player()
+            if player is not None:
+                player.seek(fraction * self._length / 1000)
 
-    def _seek_release(self, _event=None) -> None:
+    def _seek_release(self, event=None) -> str:
+        if not self._dragging:
+            return "break"
         self._dragging = False
         player = self._player()
         if player is None or self._length <= 0:
-            return
+            return "break"
+        if event is not None:
+            self._apply_seek_fraction(self._seek_fraction(event.x))
         try:
             fraction = float(self.seek_var.get())
         except (TypeError, ValueError):
-            return
+            return "break"
         player.seek(fraction * self._length / 1000)
+        return "break"
 
     def _volume_changed(self, value) -> None:
         if self._updating_volume:
@@ -449,7 +501,8 @@ class PlayerScreen(ttk.Frame):
             self.app.player_bar.set_repeat(mode)
 
     # ------------------------------------------------------------------ queue
-    def refresh_queue(self, force: bool = False) -> None:
+    def refresh_queue(self, force: bool = False,
+                      preserve_scroll: bool = False) -> None:
         player = self._player()
         queue = list(player.queue) if player is not None else []
         index = player.index if player is not None else None
@@ -460,13 +513,21 @@ class PlayerScreen(ttk.Frame):
         )
         if not force and signature == self._queue_signature:
             return
+        previous = None
+        previous_selection = None
+        if preserve_scroll:
+            try:
+                previous = float(self.queue_tree.yview()[0])
+            except (tk.TclError, IndexError):
+                previous = None
+            previous_selection = self._selected_index()
         self._queue_signature = signature
         self.queue_tree.delete(*self.queue_tree.get_children())
         for position, track in enumerate(queue):
             is_playing = position == index
-            tags = ["even" if position % 2 else "odd"]
-            if is_playing:
-                tags.append("playing")
+            tags = ["playing"] if is_playing else [
+                "even" if position % 2 else "odd"
+            ]
             self.queue_tree.insert(
                 "", "end", iid=str(position),
                 values=(
@@ -476,7 +537,20 @@ class PlayerScreen(ttk.Frame):
                 ),
                 tags=tuple(tags),
             )
-        if index is not None and 0 <= index < len(queue):
+        if preserve_scroll:
+            if previous is not None:
+                try:
+                    self.queue_tree.update_idletasks()
+                    self.queue_tree.yview_moveto(previous)
+                except tk.TclError:
+                    pass
+            if previous_selection is not None and queue:
+                target = min(previous_selection, len(queue) - 1)
+                try:
+                    self.queue_tree.selection_set(str(target))
+                except tk.TclError:
+                    pass
+        elif index is not None and 0 <= index < len(queue):
             try:
                 self.queue_tree.see(str(index))
             except tk.TclError:
@@ -505,7 +579,7 @@ class PlayerScreen(ttk.Frame):
             return None
 
     def _update_queue_controls(self) -> None:
-        if not hasattr(self, "play_selected_button"):
+        if not hasattr(self, "remove_button"):
             return
         player = self._player()
         queue = player.queue if player is not None else []
@@ -513,18 +587,26 @@ class PlayerScreen(ttk.Frame):
         selected = self._selected_index()
         can_remove = selected is not None and selected != index
         can_clear = bool(index is not None and index < len(queue) - 1)
+        can_clear_previous = bool(index is not None and index > 0)
         for button, enabled in (
-            (self.play_selected_button, bool(queue)),
             (self.remove_button, can_remove),
             (self.clear_button, can_clear),
+            (self.clear_previous_button, can_clear_previous),
+            (self.save_playlist_button, bool(queue)),
         ):
             button.state(["!disabled"] if enabled else ["disabled"])
 
     def _play_selected(self) -> None:
-        index = self._selected_index()
         player = self._player()
-        if player is None or index is None:
+        if player is None:
             return
+        index = self._selected_index()
+        if index is None:
+            queue = player.queue or []
+            if not queue:
+                return
+            index = player.index if player.index is not None else 0
+            index = max(0, min(int(index), len(queue) - 1))
         if player.play_index(index):
             self.refresh_queue(force=True)
 
@@ -546,9 +628,24 @@ class PlayerScreen(ttk.Frame):
             return
         track = player.queue[index]
         if player.remove_from_queue(index):
-            self.refresh_queue(force=True)
+            self.refresh_queue(force=True, preserve_scroll=True)
             self.app.toast(f"Removed \u201c{track.get('title', 'song')}\u201d "
                            "from the queue.")
+
+    def _clear_previous(self) -> None:
+        player = self._player()
+        if player is None:
+            return
+        removed = player.clear_previous()
+        self.refresh_queue(force=True)
+        if removed:
+            self.app.toast(f"Removed {removed:,} earlier song"
+                           f"{'' if removed == 1 else 's'} from the queue.")
+        else:
+            self.app.toast("There are no earlier songs to clear.")
+
+    def _save_queue_playlist(self) -> None:
+        self.app.save_queue_as_playlist()
 
     def _clear_upcoming(self) -> None:
         player = self._player()

@@ -14,9 +14,25 @@ from typing import Any
 DEFAULT_START = (1, 1, 0, 0)
 DEFAULT_STOP = (1, 1, 0, 0)
 DEFAULT_POPUP = (1, 1, 9, 0)
+DEFAULT_PAUSE_START = (1, 1, 0, 0)
+DEFAULT_PAUSE_STOP = (1, 1, 0, 0)
 DEFAULT_START_TEXT = "01-01 00:00"
 DEFAULT_STOP_TEXT = "01-01 00:00"
 DEFAULT_POPUP_TEXT = "01-01 09:00"
+
+# Every block of the Wrapped window and poster can be switched off separately.
+COMPONENTS: tuple[tuple[str, str], ...] = (
+    ("summary", "Year and minutes summary"),
+    ("stats", "Statistics cards"),
+    ("artists", "Top artists"),
+    ("tracks", "Top tracks"),
+    ("albums", "Top albums"),
+    ("genres", "Top genres"),
+    ("months", "Listening by month chart"),
+    ("hours", "Most active hours chart"),
+    ("highlights", "Highlights and busiest day"),
+)
+DEFAULT_COMPONENTS = {key: True for key, _label in COMPONENTS}
 
 
 @dataclass(frozen=True)
@@ -28,6 +44,11 @@ class WrappedSettings:
     popup_enabled: bool
     popup: tuple[int, int, int, int]
     popup_last: int
+    ignore_missing: bool
+    pause_enabled: bool
+    pause_start: tuple[int, int, int, int]
+    pause_stop: tuple[int, int, int, int]
+    components: dict[str, bool]
 
 
 def _truthy(value: Any) -> bool:
@@ -68,6 +89,18 @@ def load(db: Any) -> WrappedSettings:
         popup_enabled=_truthy(db.get_setting("wrapped_popup_enabled", "0")),
         popup=parse_md(db.get_setting("wrapped_popup"), DEFAULT_POPUP),
         popup_last=_int(db.get_setting("wrapped_popup_last", "0")),
+        ignore_missing=_truthy(db.get_setting("wrapped_ignore_missing", "1")),
+        pause_enabled=_truthy(db.get_setting("wrapped_pause_enabled", "0")),
+        pause_start=parse_md(
+            db.get_setting("wrapped_pause_start"), DEFAULT_PAUSE_START
+        ),
+        pause_stop=parse_md(
+            db.get_setting("wrapped_pause_stop"), DEFAULT_PAUSE_STOP
+        ),
+        components={
+            key: _truthy(db.get_setting(f"wrapped_show_{key}", "1"))
+            for key, _label in COMPONENTS
+        },
     )
 
 
@@ -96,6 +129,58 @@ def bounds(year: int, settings: WrappedSettings) -> tuple[datetime, datetime]:
         # A full year starting on the configured date.
         stop = _dt(year + 1, stop_md)
     return start, stop
+
+
+def pause_bounds(year: int, settings: WrappedSettings) -> tuple[datetime, datetime]:
+    """The recurring no-tracking range that starts in *year*.
+
+    The stop date is inclusive, so a start and stop on the same date exclude
+    that one day.  A stop earlier than the start wraps into the next year.
+    """
+    start_md = settings.pause_start
+    stop_md = settings.pause_stop
+    start = _dt(year, start_md)
+    if start_md > stop_md:
+        stop = _dt(year + 1, stop_md) + timedelta(days=1)
+    else:
+        stop = _dt(year, stop_md) + timedelta(days=1)
+    return start, stop
+
+
+def exclusion_intervals(
+    year: int, settings: WrappedSettings
+) -> list[tuple[datetime, datetime]]:
+    """No-tracking intervals clipped to the Wrapped year's counting window."""
+    if not settings.pause_enabled:
+        return []
+    lower, upper = bounds(year, settings)
+    intervals: list[tuple[datetime, datetime]] = []
+    for pause_year in range(lower.year - 1, upper.year + 2):
+        start, stop = pause_bounds(pause_year, settings)
+        if stop <= lower or start >= upper:
+            continue
+        intervals.append((max(start, lower), min(stop, upper)))
+    return intervals
+
+
+def is_excluded(timestamp: float, settings: WrappedSettings) -> bool:
+    """Return whether *timestamp* falls inside the no-tracking period."""
+    if not settings.pause_enabled:
+        return False
+    moment = datetime.fromtimestamp(timestamp)
+    for year in (moment.year - 1, moment.year, moment.year + 1):
+        start, stop = pause_bounds(year, settings)
+        if start <= moment < stop:
+            return True
+    return False
+
+
+def describe_pause(settings: WrappedSettings) -> str:
+    start = format_md(settings.pause_start, False)
+    stop = format_md(settings.pause_stop, False)
+    if settings.pause_start == settings.pause_stop:
+        return start
+    return f"{start} to {stop}"
 
 
 def year_for(timestamp: float, settings: WrappedSettings) -> int | None:
