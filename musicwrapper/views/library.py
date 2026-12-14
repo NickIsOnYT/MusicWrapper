@@ -638,10 +638,14 @@ class LibraryView(ttk.Frame):
             disc = 0
         if disc <= 0:
             return (("no-disc",), "No disc number")
-        name = " - ".join(part for part in (artist, album) if part)
+        if not album or album.casefold() == "unknown album":
+            return (
+                (album.casefold(), artist.casefold(), disc),
+                f"{artist} - Unknown Album · Disc {disc}",
+            )
         return (
-            (artist.casefold(), album.casefold(), disc),
-            f"{name or 'Unknown album'} · Disc {disc}",
+            (album.casefold(), disc),
+            f"{album} · Disc {disc}",
         )
 
     def _grid_metrics(self) -> tuple[int, int, int, int, int]:
@@ -965,8 +969,12 @@ class LibraryView(ttk.Frame):
                 except (TypeError, ValueError):
                     disc_number = 0
                 missing_track = track_number <= 0
-                return (artist, album, disc_number <= 0, disc_number, missing_track,
-                        title if missing_track else track_number, title)
+                unknown_album_artist = (
+                    artist if not album or album == "unknown album" else ""
+                )
+                return (album, unknown_album_artist, disc_number <= 0,
+                        disc_number, missing_track,
+                        title if missing_track else track_number, artist, title)
             if self._sort_key == "genre":
                 return (str(track.get("genre", "")).casefold(), artist, title)
             if self._sort_key == "year":
