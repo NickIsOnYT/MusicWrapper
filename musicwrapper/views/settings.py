@@ -77,7 +77,6 @@ class SettingsView(ttk.Frame):
         self._suppress_save = False
         self._suppress_viz_save = False
         self._viz_save_after: str | None = None
-        self._font_scale_after: str | None = None
         self._picker: tk.Toplevel | None = None
         self._tab_scrolls: list[ScrollFrame] = []
         self._tab_buttons: list[tk.Button] = []
@@ -163,7 +162,7 @@ class SettingsView(ttk.Frame):
         left = ttk.Frame(header, style="TFrame")
         left.pack(side="left", fill="x", expand=True)
         ttk.Label(left, text="Settings", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(left, text="Changes are saved automatically.",
+        ttk.Label(left, text="Most settings save automatically.",
                   style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         self._tab_bar = ttk.Frame(header, style="TFrame")
         self._tab_bar.pack(side="right", anchor="n")
@@ -245,7 +244,7 @@ class SettingsView(ttk.Frame):
         ttk.Label(accent, text="Accent colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            accent, text="Highlights and the playing track. Right-click the swatch to reset.",
+            accent, text="Highlights and the playing track. Right-click to reset.",
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(2, 6))
         accent_row = ttk.Frame(accent, style="Card.TFrame")
@@ -269,11 +268,6 @@ class SettingsView(ttk.Frame):
         ).pack(side="left")
 
         font_card = self._card(tab, "Font")
-        ttk.Label(
-            font_card,
-            text="Choose a built-in font or a custom or installed font for the whole interface.",
-            style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w", pady=(0, 7))
         ttk.Label(font_card, text="Built-in fonts", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w", pady=(0, 4))
         self.font_box = ttk.Combobox(
@@ -286,8 +280,8 @@ class SettingsView(ttk.Frame):
                   font=theme.font(9, "bold")).pack(anchor="w", pady=(10, 4))
         ttk.Label(
             font_card,
-            text=("User fonts appear first, followed by installed system fonts. "
-                  "Copy .ttf, .otf, or .ttc files into this folder, then refresh: "
+            text=("User fonts appear first; installed fonts follow. Add .ttf, "
+                  ".otf, or .ttc files to this folder, then refresh: "
                   f"{config.CUSTOM_FONT_DIR}"),
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(0, 6))
@@ -320,24 +314,22 @@ class SettingsView(ttk.Frame):
         self.font_scale_box = ttk.Spinbox(
             size_row, from_=70, to=160, increment=5, width=6,
             textvariable=self.font_scale_var,
-            command=self._schedule_font_scale_apply,
         )
         self.font_scale_box.pack(side="left")
         ttk.Label(size_row, text="%", style="CardMuted.TLabel").pack(
             side="left", padx=(4, 0)
         )
-        self.font_scale_box.bind("<Return>", self._font_scale_changed)
-        self.font_scale_box.bind("<FocusOut>", self._font_scale_changed)
-        self.font_scale_box.bind(
-            "<KeyRelease>", self._schedule_font_scale_apply, add="+"
-        )
+        RoundButton(
+            size_row, text="Apply", command=self._font_scale_changed,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(8, 0))
 
         button = ttk.Frame(body, style="Card.TFrame")
         button.pack(anchor="w", fill="x", pady=(14, 0))
         ttk.Label(button, text="Button colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            button, text="Colour used for accent buttons. Right-click the swatch to reset.",
+            button, text="Used on accent buttons. Right-click the swatch to reset.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 6))
         button_row = ttk.Frame(button, style="Card.TFrame")
@@ -382,8 +374,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(
             visualizer,
-            text="A button in the top right of the fullscreen player shows or "
-                 "hides it. The choice is remembered.",
+            text="Use the fullscreen player's top-right button to show or hide it.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 10))
 
@@ -439,15 +430,8 @@ class SettingsView(ttk.Frame):
             self._viz_value_labels[key] = value_label
             self._viz_controls.append(scale)
 
-        ttk.Label(
-            viz_options,
-            text="Max height is capped at 100% of the available player space.",
-            style="CardMuted.TLabel", wraplength=520, justify="left",
-        ).grid(row=len(slider_specs), column=0, columnspan=3, sticky="w",
-               pady=(4, 10))
-
         elements_row = ttk.Frame(viz_options, style="Card.TFrame")
-        elements_row.grid(row=len(slider_specs) + 1, column=0, columnspan=3,
+        elements_row.grid(row=len(slider_specs), column=0, columnspan=3,
                           sticky="ew")
         elements_row.grid_columnconfigure(0, weight=1)
         elements_row.grid_columnconfigure(1, weight=1)
@@ -482,7 +466,7 @@ class SettingsView(ttk.Frame):
             command=self._reset_visualizer_defaults, kind="normal",
             surface=theme.PANEL, radius=8,
         )
-        reset_viz.grid(row=len(slider_specs) + 2, column=0, columnspan=3,
+        reset_viz.grid(row=len(slider_specs) + 1, column=0, columnspan=3,
                        sticky="w", pady=(10, 0))
         self._viz_controls.append(reset_viz)
 
@@ -492,12 +476,6 @@ class SettingsView(ttk.Frame):
             variable=self.open_maximized, style="Settings.TCheckbutton",
             command=self._toggle_open_maximized,
         ).pack(anchor="w")
-        ttk.Label(
-            window,
-            text="The normal size and position are remembered.",
-            style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w", pady=(2, 0))
-
         taskbar_check = ttk.Checkbutton(
             window,
             text="Show previous, play/pause and next in the taskbar preview",
@@ -509,8 +487,7 @@ class SettingsView(ttk.Frame):
             taskbar_check.state(["disabled"])
             ttk.Label(
                 window,
-                text="Taskbar preview controls require Windows and the "
-                     "comtypes package.",
+                text="Requires Windows and the comtypes package.",
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
@@ -524,7 +501,7 @@ class SettingsView(ttk.Frame):
         if self._single_instance_available:
             ttk.Label(
                 window,
-                text="A second launch brings the open window to the front.",
+                text="A second launch focuses the existing window.",
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
         else:
@@ -542,12 +519,6 @@ class SettingsView(ttk.Frame):
             command=self._toggle_tray_always,
         )
         always_check.pack(anchor="w")
-        if self._tray_available:
-            ttk.Label(
-                tray, text="The icon stays visible while the app is running.",
-                style="CardMuted.TLabel", wraplength=560, justify="left",
-            ).pack(anchor="w", pady=(2, 10))
-
         check = ttk.Checkbutton(
             tray, text="Close button hides MusicWrapper to the tray",
             variable=self.close_to_tray, style="Settings.TCheckbutton",
@@ -607,15 +578,12 @@ class SettingsView(ttk.Frame):
 
         reset = self._card(
             tab, "Factory reset",
-            "Remove every song, folder, playlist, listening history and saved "
-            "setting, and return MusicWrapper to its first-run state.",
+            "Deletes your library, playlists, listening history and settings. "
+            "Music files are untouched.",
         )
         ttk.Label(
-            reset,
-            text="This cannot be undone. Your music files themselves are not "
-                 "touched.",
+            reset, text="This cannot be undone.",
             style="CardMuted.TLabel", foreground=theme.RED,
-            wraplength=560, justify="left",
         ).pack(anchor="w", pady=(0, 10))
         RoundButton(
             reset, text="Reset all MusicWrapper data\u2026",
@@ -639,8 +607,7 @@ class SettingsView(ttk.Frame):
 
         wav_card = self._card(
             tab, "WAV metadata",
-            "MusicWrapper stores metadata edits for WAV files in a separate "
-            "database rather than writing to the audio file.",
+            "WAV edits are stored in MusicWrapper, not in the audio files.",
         )
         from ..wav_meta import _DB_PATH as _wav_db_path
         try:
@@ -678,13 +645,9 @@ class SettingsView(ttk.Frame):
         ttk.Label(body, text=status, style="CardMuted.TLabel",
                   wraplength=560, justify="left").pack(anchor="w")
 
-        keys = self._card(
-            tab, "Headset and keyboard media keys",
-            "Control playback from Bluetooth headset buttons or keyboard "
-            "media keys, even in the background.",
-        )
+        keys = self._card(tab, "Headset and keyboard media keys")
         check = ttk.Checkbutton(
-            keys, text="Control playback with headset and keyboard media keys",
+            keys, text="Control playback with media keys",
             variable=self.media_keys, style="Settings.TCheckbutton",
             command=self._toggle_media_keys,
         )
@@ -692,7 +655,7 @@ class SettingsView(ttk.Frame):
         if self._media_keys_available:
             ttk.Label(
                 keys,
-                text="Takes over the system media keys while enabled.",
+                text="Works in the background and takes over system media keys.",
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
         else:
@@ -731,8 +694,7 @@ class SettingsView(ttk.Frame):
 
         pause = self._card(
             body, "No tracking period",
-            "Plays in this range are left out of Wrapped. Dates repeat every "
-            "year.",
+            "Exclude plays in this date range from Wrapped.",
         )
         ttk.Checkbutton(
             pause, text="Ignore plays in a date range",
@@ -973,12 +935,6 @@ class SettingsView(ttk.Frame):
         self.extra_font_var.set(theme.extra_font_label())
 
     def _font_scale_changed(self, _event=None) -> None:
-        if self._font_scale_after is not None:
-            try:
-                self.after_cancel(self._font_scale_after)
-            except tk.TclError:
-                pass
-            self._font_scale_after = None
         try:
             value = int(round(float(self.font_scale_var.get().strip().rstrip("%"))))
         except (TypeError, ValueError):
@@ -989,17 +945,6 @@ class SettingsView(ttk.Frame):
         if value == theme.FONT_SCALE:
             return
         self.app.set_font_scale(value)
-
-    def _schedule_font_scale_apply(self, _event=None) -> None:
-        if self._font_scale_after is not None:
-            try:
-                self.after_cancel(self._font_scale_after)
-            except tk.TclError:
-                pass
-        try:
-            self._font_scale_after = self.after(350, self._font_scale_changed)
-        except tk.TclError:
-            self._font_scale_after = None
 
     def _reset_font_settings(self) -> None:
         self.font_var.set(theme.font_choice_label("original"))
@@ -1273,12 +1218,6 @@ class SettingsView(ttk.Frame):
         self._flush_visualizer_save()
 
     def _on_destroy(self, event: tk.Event) -> None:
-        if event.widget is self and self._font_scale_after is not None:
-            try:
-                self.after_cancel(self._font_scale_after)
-            except tk.TclError:
-                pass
-            self._font_scale_after = None
         if event.widget is self and self._viz_save_after is not None:
             try:
                 self.after_cancel(self._viz_save_after)

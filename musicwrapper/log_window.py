@@ -143,12 +143,6 @@ class LogWindow(tk.Toplevel):
         ttk.Label(header, text="Debug log", style="Heading.TLabel").pack(
             anchor="w"
         )
-        ttk.Label(
-            header,
-            text="Live Python logging output from MusicWrapper and its worker threads.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
-
         toolbar = ttk.Frame(self, style="TFrame")
         toolbar.pack(fill="x", padx=20, pady=(0, 10))
         ttk.Label(toolbar, text="Show", style="Muted.TLabel").pack(
