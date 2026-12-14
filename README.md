@@ -19,7 +19,7 @@ A lightweight desktop music player and personalized year-in-review for Windows.
 
 ### Installation
 1. Clone or download this repository.
-2.  Install the required Python packages:
+2. Install the required Python packages:
    ```powershell
    python -m pip install -r requirements.txt
    ```
