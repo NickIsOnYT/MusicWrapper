@@ -394,9 +394,11 @@ def _write_cover(path: str, data: bytes | None) -> None:
         audio.clear_pictures()
         if data is not None:
             cover, mime = _cover_for_embedding(data)
-            audio.add_picture(
-                FlacPicture(data=cover, mime=mime, type=3, desc="Cover")
-            )
+            picture = FlacPicture(data=cover)
+            picture.mime = mime
+            picture.type = 3
+            picture.desc = "Cover"
+            audio.add_picture(picture)
         audio.save()
         return
 
@@ -420,7 +422,10 @@ def _write_cover(path: str, data: bytes | None) -> None:
             if FlacPicture is None:
                 raise ValueError("Cover art is not supported for this file type.")
             cover, mime = _cover_for_embedding(data)
-            picture = FlacPicture(data=cover, mime=mime, type=3, desc="Cover")
+            picture = FlacPicture(data=cover)
+            picture.mime = mime
+            picture.type = 3
+            picture.desc = "Cover"
             audio["metadata_block_picture"] = [
                 base64.b64encode(picture.write()).decode("ascii")
             ]
