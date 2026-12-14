@@ -102,6 +102,7 @@ class LibraryView(ttk.Frame):
         self._grid_photos: list[ImageTk.PhotoImage] = []
         self._details_rows: list[tuple[str, Any, int, int]] = []
         self._details_layout_after: str | None = None
+        self._column_fit_after: str | None = None
         self._details_font: tkfont.Font | None = None
         self._details_separator_font: tkfont.Font | None = None
         self._details_photos: list[ImageTk.PhotoImage] = []
@@ -222,7 +223,7 @@ class LibraryView(ttk.Frame):
         self.details_canvas.bind(
             "<Down>", lambda _e: self._move_details_selection(1),
         )
-        self.tree.bind("<Configure>", self._schedule_details_layout, add="+")
+        self.tree.bind("<Configure>", self._on_tree_configure, add="+")
 
         self._configure_tree()
         self.tree.tag_configure("odd", background=theme.PANEL, foreground=theme.TEXT)
@@ -342,7 +343,7 @@ class LibraryView(ttk.Frame):
             self.tree.heading("#0", text=HEADINGS["title"], anchor="w",
                               command=lambda: self._sort_by("title"))
             self.tree.column("#0", width=WIDTHS["title"], minwidth=220,
-                             stretch=True, anchor="w")
+                             stretch=False, anchor="w")
         else:
             columns = self._display_columns()
             self.tree.configure(columns=columns, show="headings", style=style)
@@ -363,7 +364,7 @@ class LibraryView(ttk.Frame):
             self.tree.column(
                 column, width=width,
                 minwidth=SPACER_WIDTH if column == "num" else 44,
-                stretch=column in {"title", "artist", "album", "genre", "path"},
+                stretch=False,
                 anchor=anchor,
             )
         try:
@@ -376,7 +377,69 @@ class LibraryView(ttk.Frame):
         self._details_separator_font = tkfont.Font(
             root=self.tree, font=theme.font(8, "bold"),
         )
+        self._schedule_column_fit()
         self._apply_selection_style()
+
+    def _on_tree_configure(self, _event=None) -> None:
+        self._schedule_details_layout()
+        self._schedule_column_fit()
+
+    def _schedule_column_fit(self) -> None:
+        if self._column_fit_after is None:
+            self._column_fit_after = self.after_idle(self._fit_columns_to_width)
+
+    def _fit_columns_to_width(self) -> None:
+        self._column_fit_after = None
+        if not self.tree.winfo_exists():
+            return
+        available = max(1, self.tree.winfo_width() - 4)
+        displayed: list[str] = []
+        base: dict[str, int] = {}
+        minimum: dict[str, int] = {}
+        if self._view_mode == "details_plus":
+            displayed.append("#0")
+            base["#0"] = WIDTHS["title"]
+            minimum["#0"] = 150
+        for column in self._display_columns():
+            displayed.append(column)
+            if column == TIME_SPACER:
+                base[column], minimum[column] = SPACER_WIDTH, 10
+            else:
+                base[column] = WIDTHS[column]
+                minimum[column] = {
+                    "num": 24, "title": 72, "artist": 64, "album": 64,
+                    "genre": 48, "year": 36, "track": 34, "disc": 34,
+                    "added": 64, "path": 72, "time": 46,
+                }[column]
+        widths = dict(base)
+        overflow = sum(widths.values()) - available
+        flexible = [
+            col for col in ("#0", "title", "path", "album", "artist",
+                            "genre", "added")
+            if col in widths
+        ]
+        for candidates in (flexible, displayed):
+            while overflow > 0:
+                eligible = [c for c in candidates if widths[c] > minimum[c]]
+                if not eligible:
+                    break
+                share = max(1, (overflow + len(eligible) - 1) // len(eligible))
+                for column in eligible:
+                    reduction = min(share, widths[column] - minimum[column], overflow)
+                    widths[column] -= reduction
+                    overflow -= reduction
+                    if overflow <= 0:
+                        break
+        spare = max(0, available - sum(widths.values()))
+        if spare and flexible:
+            share, remainder = divmod(spare, len(flexible))
+            for index, column in enumerate(flexible):
+                widths[column] += share + (1 if index < remainder else 0)
+        for column, width in widths.items():
+            if column == "#0":
+                self.tree.column(column, width=width, minwidth=minimum[column])
+            else:
+                self.tree.column(column, width=width, minwidth=minimum[column])
 
     def _uses_details_canvas(self) -> bool:
         return self._view_mode == "details_plus" and self._sort_key == "track"
@@ -1838,6 +1901,12 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._details_layout_after = None
+        if self._column_fit_after is not None:
+            try:
+                self.after_cancel(self._column_fit_after)
+            except tk.TclError:
+                pass
+            self._column_fit_after = None
         if self._grid_redraw_after is not None:
             try:
                 self.after_cancel(self._grid_redraw_after)
