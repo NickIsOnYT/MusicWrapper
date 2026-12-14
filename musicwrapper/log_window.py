@@ -10,6 +10,7 @@ from typing import Any
 
 from . import config, theme, win_theme
 from .ui_controls import RoundButton
+from .windows import fit_geometry
 
 _RECORD_LIMIT = 5000
 _LEVELS = (
@@ -88,8 +89,12 @@ class LogWindow(tk.Toplevel):
         self.withdraw()
         self.title(f"{config.APP_NAME} Debug Log")
         self.configure(bg=theme.BG)
-        self.minsize(520, 320)
-        self.geometry(self._geometry)
+        screen_w = int(self.winfo_screenwidth())
+        screen_h = int(self.winfo_screenheight())
+        self.minsize(min(520, max(320, screen_w - 32)),
+                     min(320, max(240, screen_h - 80)))
+        self.maxsize(max(320, screen_w - 32), max(240, screen_h - 80))
+        self.geometry(fit_geometry(self, self._geometry))
         try:
             self.transient(app.root)
         except tk.TclError:

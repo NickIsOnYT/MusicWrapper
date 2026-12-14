@@ -28,7 +28,7 @@ from .views.player_bar import PlayerBar
 from .views.player_screen import PlayerScreen
 from .views.sidebar import Sidebar
 from .wav_meta import WavMetaStore
-from .windows import SettingsWindow, WrappedWindow
+from .windows import SettingsWindow, WrappedWindow, fit_geometry
 
 log = logging.getLogger("musicwrapper")
 
@@ -68,7 +68,11 @@ class MusicWrapperApp:
 
         self.root = tk.Tk()
         self.root.title(config.APP_NAME)
-        self.root.minsize(980, 620)
+        screen_w = int(self.root.winfo_screenwidth())
+        screen_h = int(self.root.winfo_screenheight())
+        self.root.minsize(min(980, max(600, screen_w - 32)),
+                          min(620, max(420, screen_h - 80)))
+        self.root.maxsize(max(320, screen_w - 32), max(240, screen_h - 80))
         saved_font_choice = self.db.get_setting("font_choice", "atkinson") or "atkinson"
         theme.init(
             self.root,
@@ -157,15 +161,19 @@ class MusicWrapperApp:
         saved = self.db.get_setting("geometry")
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
-        default_w = min(1260, max(980, screen_w - 140))
-        default_h = min(820, max(650, screen_h - 140))
+        available_w = max(320, screen_w - 32)
+        available_h = max(240, screen_h - 80)
+        default_w = min(1260, available_w, max(600, screen_w - 140))
+        default_h = min(820, available_h, max(420, screen_h - 140))
         x = max(0, (screen_w - default_w) // 2)
         y = max(0, (screen_h - default_h) // 2)
-        geometry = f"{default_w}x{default_h}+{x}+{y}"
+        geometry = fit_geometry(
+            self.root, f"{default_w}x{default_h}+{x}+{y}"
+        )
         if saved and "x" in saved:
             try:
-                self.root.geometry(saved)
-                geometry = saved
+                geometry = fit_geometry(self.root, saved)
+                self.root.geometry(geometry)
             except tk.TclError:
                 self.root.geometry(geometry)
         else:

@@ -2,11 +2,33 @@
 from __future__ import annotations
 
 import tkinter as tk
+import re
 from typing import Any, Callable
 
 from . import config, theme, win_theme
 from .views.settings import SettingsView
 from .views.wrapped import WrappedView
+
+
+def fit_geometry(window: tk.Misc, geometry: str) -> str:
+    """Clamp a Tk geometry string to the available primary-screen area."""
+    screen_w = max(320, int(window.winfo_screenwidth()))
+    screen_h = max(240, int(window.winfo_screenheight()))
+    max_w = max(320, screen_w - 32)
+    max_h = max(240, screen_h - 80)
+    match = re.fullmatch(r"\s*(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?\s*", geometry)
+    if not match:
+        return geometry
+    width = max(320, min(int(match.group(1)), max_w))
+    height = max(240, min(int(match.group(2)), max_h))
+    if match.group(3) is None:
+        x = (screen_w - width) // 2
+        y = (screen_h - height) // 2
+    else:
+        x, y = int(match.group(3)), int(match.group(4))
+    x = max(0, min(x, screen_w - width))
+    y = max(0, min(y, screen_h - height))
+    return f"{width}x{height}+{x}+{y}"
 
 
 class BaseWindow(tk.Toplevel):
@@ -23,8 +45,13 @@ class BaseWindow(tk.Toplevel):
         self.withdraw()
         self.title(title)
         self.configure(bg=theme.BG)
-        self.minsize(*minsize)
-        self.geometry(geometry or self._centered(size))
+        screen_w = int(self.winfo_screenwidth())
+        screen_h = int(self.winfo_screenheight())
+        max_w = max(320, screen_w - 32)
+        max_h = max(240, screen_h - 80)
+        self.minsize(min(minsize[0], max_w), min(minsize[1], max_h))
+        self.maxsize(max_w, max_h)
+        self.geometry(fit_geometry(self, geometry or size))
         try:
             self.transient(app.root)
         except tk.TclError:
@@ -61,15 +88,7 @@ class BaseWindow(tk.Toplevel):
                 pass
 
     def _centered(self, size: str) -> str:
-        try:
-            width, height = (int(part) for part in size.lower().split("x"))
-        except ValueError:
-            return size
-        screen_w = self.winfo_screenwidth()
-        screen_h = self.winfo_screenheight()
-        x = max(0, (screen_w - width) // 2)
-        y = max(0, (screen_h - height) // 2)
-        return f"{width}x{height}+{x}+{y}"
+        return fit_geometry(self, size)
 
     def _apply_icon(self) -> None:
         if config.LOGO_ICO.exists():

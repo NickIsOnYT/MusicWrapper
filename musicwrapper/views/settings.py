@@ -74,6 +74,7 @@ class SettingsView(ttk.Frame):
         self.app = app
         self._wrapped_entries: list[tuple[ttk.Entry, tk.BooleanVar]] = []
         self._viz_controls: list[Any] = []
+        self._viz_option_controls: list[Any] = []
         self._suppress_save = False
         self._suppress_viz_save = False
         self._viz_save_after: str | None = None
@@ -683,7 +684,7 @@ class SettingsView(ttk.Frame):
                 row=1 + idx // 2, column=idx % 2, sticky="w",
                 padx=(0, 16), pady=2,
             )
-            self._viz_controls.append(check)
+            self._viz_option_controls.append(check)
 
         reset_viz = RoundButton(
             viz_options, text="Reset visualizer defaults",
@@ -1098,6 +1099,13 @@ class SettingsView(ttk.Frame):
         for control in self._viz_controls:
             try:
                 control.state(state)
+            except tk.TclError:
+                pass
+        # Let users configure the visualizer before enabling it. These options
+        # persist independently from whether the visualizer is currently shown.
+        for control in self._viz_option_controls:
+            try:
+                control.state(["!disabled"])
             except tk.TclError:
                 pass
 
