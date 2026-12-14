@@ -468,7 +468,7 @@ class Sidebar(tk.Frame):
                         label = str(item.get("title") or Path(str(item.get("path") or "")).stem or "Unknown title")
                         artist = str(item.get("artist") or "")
                         if artist:
-                            label += f"  —  {artist}"
+                            label += f"  -  {artist}"
                         payload = int(item["track_id"])
                         art_key = item.get("song_art_key")
                     photo = (

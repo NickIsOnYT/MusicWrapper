@@ -152,7 +152,7 @@ class Database:
                 # stale snapshot instead of restoring the old tags.
                 if incoming_mtime is not None and stored_mtime is not None:
                     try:
-                        if float(incoming_mtime) < float(stored_mtime):
+                        if float(incoming_mtime) <= float(stored_mtime):
                             return int(row["id"])
                     except (TypeError, ValueError):
                         pass

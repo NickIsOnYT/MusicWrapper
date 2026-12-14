@@ -406,13 +406,17 @@ class LibraryView(ttk.Frame):
         if height <= 1 or width <= 1:
             return
         heading_height = 0
-        saw_heading = False
         for y in range(height):
-            if self.tree.identify_region(1, y) == "heading":
-                saw_heading = True
-            elif saw_heading:
+            if self.tree.identify_region(width // 2, y) != "heading":
                 heading_height = y
                 break
+        if heading_height <= 0:
+            # ttk themes can report "nothing" at the left edge of the heading.
+            # Keep the full native heading row visible in that case.
+            heading_height = max(
+                36, self._details_font.metrics("linespace") + 22
+                if self._details_font is not None else 36,
+            )
         self.details_canvas.place(
             x=0, y=heading_height, width=width,
             height=max(1, height - heading_height),
@@ -546,19 +550,12 @@ class LibraryView(ttk.Frame):
         previous_group = None
         for index, track in enumerate(self._visible):
             if self._sort_key == "track":
-                artist = str(track.get("artist") or "Unknown Artist").strip()
-                album = str(track.get("album") or "Unknown Album").strip()
-                try:
-                    disc = max(1, int(track.get("disc_number") or 1))
-                except (TypeError, ValueError):
-                    disc = 1
-                group = (artist.casefold(), album.casefold(), disc)
+                group, label = self._disc_group(track)
                 if group != previous_group:
                     if current:
                         rows.append(("tracks", current))
                         current = []
-                    name = " — ".join(part for part in (artist, album) if part)
-                    rows.append(("separator", f"{name or 'Unknown album'} · Disc {disc}"))
+                    rows.append(("separator", label))
                     previous_group = group
             current.append((index, track))
             if len(current) == columns:
@@ -567,6 +564,22 @@ class LibraryView(ttk.Frame):
         if current:
             rows.append(("tracks", current))
         return rows
+
+    @staticmethod
+    def _disc_group(track: dict[str, Any]) -> tuple[tuple[Any, ...], str]:
+        artist = str(track.get("artist") or "Unknown Artist").strip()
+        album = str(track.get("album") or "Unknown Album").strip()
+        try:
+            disc = int(track.get("disc_number") or 0)
+        except (TypeError, ValueError):
+            disc = 0
+        if disc <= 0:
+            return (("no-disc",), "No disc number")
+        name = " - ".join(part for part in (artist, album) if part)
+        return (
+            (artist.casefold(), album.casefold(), disc),
+            f"{name or 'Unknown album'} · Disc {disc}",
+        )
 
     def _grid_metrics(self) -> tuple[int, int, int, int, int]:
         width = max(self.grid_canvas.winfo_width(), GRID_TILE_W + GRID_PAD * 2)
@@ -881,14 +894,16 @@ class LibraryView(ttk.Frame):
                 return (album, disc, number, title)
             if self._sort_key == "track":
                 try:
-                    disc_number = max(1, int(disc or 1))
-                except (TypeError, ValueError):
-                    disc_number = 1
-                try:
                     track_number = int(number or 0)
                 except (TypeError, ValueError):
                     track_number = 0
-                return (artist, album, disc_number, track_number, title)
+                try:
+                    disc_number = int(disc) if disc else 0
+                except (TypeError, ValueError):
+                    disc_number = 0
+                missing_track = track_number <= 0
+                return (artist, album, disc_number <= 0, disc_number, missing_track,
+                        title if missing_track else track_number, title)
             if self._sort_key == "genre":
                 return (str(track.get("genre", "")).casefold(), artist, title)
             if self._sort_key == "year":
@@ -900,6 +915,19 @@ class LibraryView(ttk.Frame):
                 return (float(track.get("duration") or 0), artist, title)
             return (title,)
 
+        if self._sort_key == "track":
+            def has_disc(track: dict[str, Any]) -> bool:
+                try:
+                    return int(track.get("disc_number") or 0) > 0
+                except (TypeError, ValueError):
+                    return False
+
+            numbered = [t for t in tracks if has_disc(t)]
+            unnumbered_disc = [t for t in tracks if not has_disc(t)]
+            return (
+                sorted(numbered, key=key, reverse=not self._ascending)
+                + sorted(unnumbered_disc, key=key, reverse=not self._ascending)
+            )
         return sorted(tracks, key=key, reverse=not self._ascending)
 
     def _apply(self, preserve_scroll: bool = True, previous: float = 0.0) -> None:
@@ -1014,20 +1042,13 @@ class LibraryView(ttk.Frame):
         rows: list[tuple[str, Any, int, int]] = []
         previous_group = None
         for index, track in enumerate(self._visible):
-            artist = str(track.get("artist") or "Unknown Artist").strip()
-            album = str(track.get("album") or "Unknown Album").strip()
-            try:
-                disc = max(1, int(track.get("disc_number") or 1))
-            except (TypeError, ValueError):
-                disc = 1
-            group = (artist.casefold(), album.casefold(), disc)
+            group, label = self._disc_group(track)
             if group != previous_group:
-                name = " — ".join(part for part in (artist, album) if part)
                 rows.append((
-                    "separator", f"{name or 'Unknown album'} · Disc {disc}",
+                    "separator", label,
                     -1, self._details_disc_height(),
                 ))
-                previous_group = group
+            previous_group = group
             rows.append(("track", track, index, DETAILS_TRACK_ROW_H))
         return rows
 
@@ -1203,18 +1224,8 @@ class LibraryView(ttk.Frame):
         separator_index = 0
         for index, track in enumerate(self._visible):
             if self._sort_key == "track":
-                artist = str(track.get("artist") or "Unknown Artist").strip()
-                album = str(track.get("album") or "Unknown Album").strip()
-                try:
-                    disc = max(1, int(track.get("disc_number") or 1))
-                except (TypeError, ValueError):
-                    disc = 1
-                group = (artist.casefold(), album.casefold(), disc)
+                group, label = self._disc_group(track)
                 if group != previous_group:
-                    group_label = " — ".join(
-                        value for value in (artist, album) if value
-                    ) or "Unknown album"
-                    label = f"{group_label} · Disc {disc}"
                     separator_values = tuple(
                         label if column == "title" else ""
                         for column in self._display_columns()
@@ -1225,7 +1236,7 @@ class LibraryView(ttk.Frame):
                         values=separator_values, tags=("disc_separator",),
                     )
                     separator_index += 1
-                    previous_group = group
+                previous_group = group
             is_playing = track.get("id") == self._playing_id
             if is_playing:
                 tags = ["playing"]

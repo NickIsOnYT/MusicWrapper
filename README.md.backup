@@ -88,10 +88,10 @@ inside the app.
 
 Use the **view** dropdown in the library toolbar to switch between:
 
-- **Details** — the compact table with number, title, artist, album, genre and
+- **Details** - the compact table with number, title, artist, album, genre and
   time columns.
-- **Details+** — the same table with cover art beside each title and taller rows.
-- **Grid** — large cover art with the title and artist underneath, laid out in a
+- **Details+** - the same table with cover art beside each title and taller rows.
+- **Grid** - large cover art with the title and artist underneath, laid out in a
   responsive grid. Double-click a tile to play it, or right-click for the same
   song actions as the table.
 
@@ -195,7 +195,7 @@ a plain preview; the empty button strip is removed with them.
 
 **Only allow one copy of MusicWrapper at a time** is on by default. When it is
 enabled, launching MusicWrapper again (including from `run.bat`) brings the
-existing window to the front — restoring it from the tray if needed — instead
+existing window to the front - restoring it from the tray if needed - instead
 of starting a second player.
 
 ## Headset and media keys
