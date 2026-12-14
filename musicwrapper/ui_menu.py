@@ -12,6 +12,7 @@ from typing import Callable, Sequence
 from . import theme
 
 Entry = tuple[str, Callable[[], None], str] | None
+MenuSource = Sequence[Entry] | Callable[[], Sequence[Entry]]
 
 
 class _Popup(tk.Toplevel):
@@ -149,7 +150,7 @@ class MenuBar(tk.Frame):
     """A themed replacement for the native menu bar."""
 
     def __init__(self, master: tk.Misc,
-                 menus: Sequence[tuple[str, Sequence[Entry]]]):
+                 menus: Sequence[tuple[str, MenuSource]]):
         super().__init__(master, bg=theme.BG)
         self._popup: _Popup | None = None
         self._open_button: tk.Label | None = None
@@ -167,7 +168,7 @@ class MenuBar(tk.Frame):
             button.pack(side="left")
             button.bind(
                 "<Button-1>",
-                lambda _e, b=button, items=entries: self._toggle(b, items),
+                lambda _e, b=button, source=entries: self._toggle(b, source),
             )
             button.bind(
                 "<Enter>", lambda _e, b=button: self._hover(b, True)
@@ -198,13 +199,16 @@ class MenuBar(tk.Frame):
             else:
                 candidate.configure(bg=theme.BG, fg=theme.TEXT_SOFT)
 
-    def _toggle(self, button: tk.Label, entries: Sequence[Entry]) -> None:
+    def _toggle(self, button: tk.Label, source: MenuSource) -> None:
         was_open = self._open_button is button and self._popup is not None
         self._close()
         if not was_open:
-            self._open(button, entries)
+            self._open(button, source)
 
-    def _open(self, button: tk.Label, entries: Sequence[Entry]) -> None:
+    def _open(self, button: tk.Label, source: MenuSource) -> None:
+        entries = source() if callable(source) else source
+        if not entries:
+            return
         self._set_active(button)
         self._popup = _Popup(self, button, entries, self._close)
 
@@ -213,3 +217,7 @@ class MenuBar(tk.Frame):
         self._set_active(None)
         if popup is not None:
             popup.close()
+
+    def close_popup(self) -> None:
+        """Dismiss any open dropdown, e.g. before menu entries change."""
+        self._close()

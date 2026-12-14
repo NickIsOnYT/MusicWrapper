@@ -134,6 +134,9 @@ class SettingsView(ttk.Frame):
         self._single_instance_available = single_instance.available()
         self._media_keys_available = media_keys.available()
 
+        self.wrapped_tracking_enabled = tk.BooleanVar(
+            value=settings.tracking_enabled
+        )
         self.start_enabled = tk.BooleanVar(value=settings.start_enabled)
         self.start_date = tk.StringVar(value=wrapped_config.format_md(settings.start, False))
         self.start_time = tk.StringVar(value=wrapped_config.format_time(settings.start))
@@ -714,6 +717,19 @@ class SettingsView(ttk.Frame):
     def _wrapped_tab(self) -> None:
         body = self._tab("Wrapped")
 
+        enable_card = self._card(
+            body, "Wrapped",
+            "Track your listening history to generate a year-in-review summary.",
+        )
+        self._wrapped_tracking_check = ttk.Checkbutton(
+            enable_card,
+            text="Enable Wrapped and listening history",
+            variable=self.wrapped_tracking_enabled,
+            style="Settings.TCheckbutton",
+            command=self._toggle_wrapped_tracking,
+        )
+        self._wrapped_tracking_check.pack(anchor="w")
+
         counting = self._card(
             body, "Counting window",
             "Dates repeat every year in local time.",
@@ -863,8 +879,8 @@ class SettingsView(ttk.Frame):
         ).pack(side="left")
 
         self.wrapped_error = ttk.Label(
-            body, text="", style="Muted.TLabel", foreground=theme.RED,
-            wraplength=560, justify="left",
+            body, text="", style="Muted.TLabel",
+            foreground=theme.RED, wraplength=560, justify="left",
         )
         self.wrapped_error.pack(anchor="w", pady=(0, 10))
 
@@ -927,6 +943,7 @@ class SettingsView(ttk.Frame):
         settings = wrapped_config.load(self.app.db)
         self._suppress_save = True
         try:
+            self.wrapped_tracking_enabled.set(settings.tracking_enabled)
             self.start_enabled.set(settings.start_enabled)
             self.start_date.set(wrapped_config.format_md(settings.start, False))
             self.start_time.set(wrapped_config.format_time(settings.start))
@@ -945,6 +962,10 @@ class SettingsView(ttk.Frame):
             )
             self.ignore_missing.set(settings.ignore_missing)
             self.show_tracking_note.set(settings.show_tracking_note)
+            self.wrapped_loop_counts_as_play.set(
+                (self.app.db.get_setting("wrapped_loop_counts_as_play", "1") or "1")
+                == "1"
+            )
             for key, var in self._component_vars.items():
                 var.set(settings.components.get(key, True))
         finally:
@@ -1413,6 +1434,12 @@ class SettingsView(ttk.Frame):
             return
         self.app.factory_reset()
 
+    def _toggle_wrapped_tracking(self) -> None:
+        enabled = bool(self.wrapped_tracking_enabled.get())
+        self.app.set_wrapped_tracking_enabled(enabled)
+        self._sync_wrapped_state()
+        self._update_previews()
+
     def _wrapped_toggled(self) -> None:
         self._sync_wrapped_state()
         self._save_wrapped()
@@ -1615,6 +1642,8 @@ class SettingsView(ttk.Frame):
                 target, when = upcoming
                 text = (f"Next popup: {when.strftime('%b')} {when.day}, "
                         f"{when.year} at {when:%H:%M} for Wrapped {target}.")
+                if not settings.tracking_enabled:
+                    text += " (Paused while Wrapped is disabled.)"
             self.popup_preview.configure(text=text)
         if hasattr(self, "pause_preview"):
             if not settings.pause_enabled:

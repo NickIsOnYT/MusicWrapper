@@ -37,6 +37,7 @@ DEFAULT_COMPONENTS = {key: True for key, _label in COMPONENTS}
 
 @dataclass(frozen=True)
 class WrappedSettings:
+    tracking_enabled: bool
     start_enabled: bool
     start: tuple[int, int, int, int]
     stop_enabled: bool
@@ -83,6 +84,9 @@ def format_time(value: tuple[int, int, int, int]) -> str:
 
 def load(db: Any) -> WrappedSettings:
     return WrappedSettings(
+        tracking_enabled=_truthy(
+            db.get_setting("wrapped_tracking_enabled", "1")
+        ),
         start_enabled=_truthy(db.get_setting("wrapped_start_enabled", "0")),
         start=parse_md(db.get_setting("wrapped_start"), DEFAULT_START),
         stop_enabled=_truthy(db.get_setting("wrapped_stop_enabled", "0")),

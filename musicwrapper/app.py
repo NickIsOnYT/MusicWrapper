@@ -282,6 +282,28 @@ class MusicWrapperApp:
         except Exception:
             pass
 
+    def _wrapped_tracking_enabled(self) -> bool:
+        try:
+            value = self.db.get_setting("wrapped_tracking_enabled", "1")
+            return str(value or "1").strip().lower() in {"1", "true", "yes", "on"}
+        except Exception:
+            return True
+
+    def _view_menu_entries(self) -> list[tuple[str, Any, str] | None]:
+        entries: list[tuple[str, Any, str] | None] = [
+            ("Library", lambda: self.show_view("library"), "Ctrl+1"),
+        ]
+        if self._wrapped_tracking_enabled():
+            entries.append(
+                ("Wrapped\u2026", lambda: self.show_view("wrapped"), "Ctrl+2")
+            )
+        entries.extend([
+            ("Settings\u2026", lambda: self.show_view("settings"), "Ctrl+3"),
+            None,
+            ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
+        ])
+        return entries
+
     def _build_menu(self, master: tk.Misc) -> MenuBar:
         menus = [
             ("File", [
@@ -293,13 +315,7 @@ class MusicWrapperApp:
                 None,
                 ("Exit", self.close, ""),
             ]),
-            ("View", [
-                ("Library", lambda: self.show_view("library"), "Ctrl+1"),
-                ("Wrapped\u2026", lambda: self.show_view("wrapped"), "Ctrl+2"),
-                ("Settings\u2026", lambda: self.show_view("settings"), "Ctrl+3"),
-                None,
-                ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
-            ]),
+            ("View", self._view_menu_entries),
         ]
         return MenuBar(master, menus)
 
@@ -602,6 +618,8 @@ class MusicWrapperApp:
     def show_wrapped(self, year: int | str | None = None,
                      geometry: str | None = None,
                      focus: bool = True) -> None:
+        if not self._wrapped_tracking_enabled():
+            return
         window = self.wrapped_window
         if window is not None and window.winfo_exists():
             if year is not None:
@@ -634,6 +652,20 @@ class MusicWrapperApp:
                 self.db.set_setting("show_log", "0")
             except Exception:
                 pass
+
+    def set_wrapped_tracking_enabled(self, enabled: bool) -> None:
+        """Persist Wrapped tracking state and sync open UI and playback."""
+        self.db.set_setting("wrapped_tracking_enabled", "1" if enabled else "0")
+        if not enabled:
+            if self.player is not None:
+                self.player.sync_tracking()
+            window = self.wrapped_window
+            if window is not None and window.winfo_exists():
+                window.close()
+            self.wrapped_window = None
+        if getattr(self, "menu_bar", None) is not None:
+            self.menu_bar.close_popup()
+        self.wrapped_settings_changed()
 
     def wrapped_settings_changed(self) -> None:
         self.mark_wrapped_dirty()
@@ -1718,7 +1750,14 @@ class MusicWrapperApp:
             "visualizer_enabled", "visualizer_visible",
             "speed_controls_enabled", "playback_speed", "playback_pitch",
             "speed_pitch_controls_enabled",
+            "wrapped_tracking_enabled",
+            "wrapped_start_enabled", "wrapped_start",
+            "wrapped_stop_enabled", "wrapped_stop",
+            "wrapped_popup_enabled", "wrapped_popup", "wrapped_popup_last",
+            "wrapped_pause_enabled", "wrapped_pause_start", "wrapped_pause_stop",
+            "wrapped_ignore_missing", "wrapped_show_tracking_note",
             "wrapped_loop_counts_as_play",
+            *(f"wrapped_show_{key}" for key, _label in wrapped_config.COMPONENTS),
             "favorites_enabled", "sidebar_width",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
@@ -1804,6 +1843,12 @@ class MusicWrapperApp:
         except Exception:
             pass
         self.settings_window = None
+        try:
+            if self.wrapped_window is not None:
+                self.wrapped_window.close()
+        except Exception:
+            pass
+        self.wrapped_window = None
         try:
             self._refresh_queue_views()
         except Exception:
@@ -2042,7 +2087,7 @@ class MusicWrapperApp:
             return
         try:
             settings = wrapped_config.load(self.db)
-            if settings.popup_enabled:
+            if settings.tracking_enabled and settings.popup_enabled:
                 due = wrapped_config.popup_due(datetime.now(), settings)
                 if due is not None:
                     year, _when = due

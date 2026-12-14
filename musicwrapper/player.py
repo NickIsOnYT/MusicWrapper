@@ -370,6 +370,9 @@ class Player:
         now = time.monotonic()
         if self._rate_pending and self.current is not None:
             self._apply_speed_rate()
+        if self._play_id is not None and not self._tracking_enabled():
+            self._pending = 0.0
+            self._play_id = None
         try:
             if self._session_active and self.playing and self.media_player.is_playing():
                 delta = now - self._last_tick
@@ -443,7 +446,7 @@ class Player:
         self._pending = 0.0
         self._last_tick = time.monotonic()
         self._last_persist = time.monotonic()
-        if count_as_play:
+        if count_as_play and self._tracking_enabled():
             try:
                 self._play_id = self.db.add_play(int(track["id"]))
             except Exception:
@@ -459,6 +462,19 @@ class Player:
             ) == "1"
         except Exception:
             return True
+
+    def _tracking_enabled(self) -> bool:
+        try:
+            value = self.db.get_setting("wrapped_tracking_enabled", "1")
+            return str(value or "1").strip().lower() in {"1", "true", "yes", "on"}
+        except Exception:
+            return True
+
+    def sync_tracking(self) -> None:
+        """Drop any in-flight play record when tracking is turned off."""
+        if not self._tracking_enabled():
+            self._pending = 0.0
+            self._play_id = None
 
     def _apply_speed_rate(self) -> bool:
         try:
@@ -489,6 +505,11 @@ class Player:
         self.on_state_changed(False)
 
     def _persist(self) -> None:
+        if not self._tracking_enabled():
+            self._pending = 0.0
+            self._play_id = None
+            self._last_persist = time.monotonic()
+            return
         if self._play_id is not None and self._pending > 0.05:
             try:
                 self.db.add_listened(self._play_id, self._pending)
