@@ -528,7 +528,10 @@ class Database:
                 years.add(year)
         return sorted(years, reverse=True)
 
-    def wrapped_stats(self, year: int | str) -> dict[str, Any]:
+    def wrapped_stats(
+        self, year: int | str,
+        metadata_overrides: dict[int, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         settings = wrapped_config.load(self)
         all_time = year == "all"
         clauses: list[str] = []
@@ -549,6 +552,26 @@ class Database:
 
         with self._lock:
             c = self._conn
+            c.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _wrapped_meta "
+                "(track_id INTEGER PRIMARY KEY, title TEXT, artist TEXT, "
+                "album TEXT, genre TEXT)"
+            )
+            c.execute("DELETE FROM _wrapped_meta")
+            if metadata_overrides:
+                c.executemany(
+                    "INSERT INTO _wrapped_meta "
+                    "(track_id, title, artist, album, genre) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (int(track_id), meta.get("title"), meta.get("artist"),
+                         meta.get("album"), meta.get("genre"))
+                        for track_id, meta in metadata_overrides.items()
+                    ],
+                )
+            title_expr = "COALESCE(wm.title, t.title)"
+            artist_expr = "COALESCE(wm.artist, t.artist)"
+            album_expr = "COALESCE(wm.album, t.album)"
+            genre_expr = "COALESCE(wm.genre, t.genre)"
             if all_time and settings.pause_enabled:
                 span = c.execute(
                     "SELECT MIN(started_at) AS min_ts, MAX(started_at) AS max_ts FROM plays"
@@ -591,55 +614,61 @@ class Database:
                 f"""SELECT COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT p.track_id) AS tracks,
-                          COUNT(DISTINCT t.artist) AS artists,
+                          COUNT(DISTINCT {artist_expr}) AS artists,
                           COUNT(DISTINCT CASE
-                              WHEN t.album NOT IN ('', 'Unknown Album') THEN t.album
+                              WHEN {album_expr} NOT IN ('', 'Unknown Album') THEN {album_expr}
                           END) AS albums
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}""",
                 params,
             ).fetchone()
             top_artists = c.execute(
-                f"""SELECT t.artist AS name, COUNT(*) AS plays,
+                f"""SELECT {artist_expr} AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT t.id) AS tracks
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
-                   GROUP BY t.artist COLLATE NOCASE
+                   GROUP BY {artist_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC, name COLLATE NOCASE
                    LIMIT 10""",
                 params,
             ).fetchall()
             top_tracks = c.execute(
-                f"""SELECT t.id, t.title, t.artist, t.album, t.genre, t.duration,
+                f"""SELECT t.id, {title_expr} AS title, {artist_expr} AS artist,
+                          {album_expr} AS album, {genre_expr} AS genre, t.duration,
                           t.art_key, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
                    GROUP BY p.track_id
-                   ORDER BY plays DESC, seconds DESC, t.title COLLATE NOCASE
+                   ORDER BY plays DESC, seconds DESC, title COLLATE NOCASE
                    LIMIT 10""",
                 params,
             ).fetchall()
             top_albums = c.execute(
-                f"""SELECT t.album, t.artist, COUNT(*) AS plays,
+                f"""SELECT {album_expr} AS album, {artist_expr} AS artist, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           MIN(t.art_key) AS art_key
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
-                     AND t.album NOT IN ('', 'Unknown Album')
-                   GROUP BY t.album COLLATE NOCASE, t.artist COLLATE NOCASE
+                     AND {album_expr} NOT IN ('', 'Unknown Album')
+                   GROUP BY {album_expr} COLLATE NOCASE, {artist_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
                    LIMIT 10""",
                 params,
             ).fetchall()
             top_genres = c.execute(
-                f"""SELECT t.genre AS name, COUNT(*) AS plays,
+                f"""SELECT {genre_expr} AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
-                     AND t.genre NOT IN ('', 'Unknown Genre')
-                   GROUP BY t.genre COLLATE NOCASE
+                     AND {genre_expr} NOT IN ('', 'Unknown Genre')
+                   GROUP BY {genre_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
                    LIMIT 8""",
                 params,
@@ -673,8 +702,10 @@ class Database:
             ).fetchall()
             top_day_track = c.execute(
                 f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
-                          t.title, t.artist, COUNT(*) AS plays
+                          {title_expr} AS title, {artist_expr} AS artist,
+                          COUNT(*) AS plays
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
                    GROUP BY d, p.track_id
                    ORDER BY plays DESC, p.track_id
@@ -682,15 +713,19 @@ class Database:
                 params,
             ).fetchone()
             first_play = c.execute(
-                f"""SELECT p.started_at, t.title, t.artist
+                f"""SELECT p.started_at, {title_expr} AS title,
+                          {artist_expr} AS artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
                    ORDER BY p.started_at ASC LIMIT 1""",
                 params,
             ).fetchone()
             last_play = c.execute(
-                f"""SELECT p.started_at, t.title, t.artist
+                f"""SELECT p.started_at, {title_expr} AS title,
+                          {artist_expr} AS artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {where}
                    ORDER BY p.started_at DESC LIMIT 1""",
                 params,

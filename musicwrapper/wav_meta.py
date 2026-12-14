@@ -94,6 +94,17 @@ class WavMetaStore:
 
         art_key: str | None = values.get("art_key")
 
+        # A NULL sidecar value means "no override". Use empty/sentinel values
+        # for explicit clears so they can be distinguished from untouched tags.
+        if art_data is None and not remove_art:
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT art_key FROM wav_metadata WHERE track_id=?",
+                    (int(track_id),),
+                ).fetchone()
+            if row is not None:
+                art_key = row["art_key"]
+
         if remove_art:
             art_key = None
         elif art_data is not None:
@@ -123,14 +134,14 @@ class WavMetaStore:
                        art_key=excluded.art_key""",
                 (
                     int(track_id),
-                    values.get("title") or None,
-                    values.get("artist") or None,
-                    values.get("album") or None,
-                    values.get("genre") or None,
-                    values.get("year"),
-                    values.get("track_number"),
-                    values.get("disc_number"),
-                    art_key,
+                    str(values.get("title") or "").strip(),
+                    str(values.get("artist") or "").strip(),
+                    str(values.get("album") or "").strip(),
+                    str(values.get("genre") or "").strip(),
+                    -1 if values.get("year") is None else values["year"],
+                    -1 if values.get("track_number") is None else values["track_number"],
+                    -1 if values.get("disc_number") is None else values["disc_number"],
+                    "" if remove_art else art_key,
                 ),
             )
             self._conn.commit()
@@ -159,7 +170,12 @@ class WavMetaStore:
         for field in _FIELDS:
             value = row.get(field)
             if value is not None:
-                result[field] = value
+                if field in {"year", "track_number", "disc_number"} and value == -1:
+                    result[field] = None
+                elif field == "art_key" and value == "":
+                    result[field] = None
+                else:
+                    result[field] = value
         return result
 
     def apply_to_tracks(self, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -184,7 +200,12 @@ class WavMetaStore:
                 for field in _FIELDS:
                     value = row.get(field)
                     if value is not None:
-                        merged[field] = value
+                        if field in {"year", "track_number", "disc_number"} and value == -1:
+                            merged[field] = None
+                        elif field == "art_key" and value == "":
+                            merged[field] = None
+                        else:
+                            merged[field] = value
                 result.append(merged)
         return result
 
@@ -197,6 +218,14 @@ class WavMetaStore:
                 "SELECT track_id FROM wav_metadata"
             ).fetchall()
         return [int(r["track_id"]) for r in rows]
+
+    def wrapped_overrides(self) -> dict[int, dict[str, Any]]:
+        """Return text metadata overrides used by Wrapped's SQL aggregations."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_id, title, artist, album, genre FROM wav_metadata"
+            ).fetchall()
+        return {int(row["track_id"]): dict(row) for row in rows}
 
     def purge_all(self) -> int:
         """Delete every sidecar entry. Returns the number of rows removed."""

@@ -618,6 +618,10 @@ class MusicWrapperApp:
         if window is not None and window.winfo_exists():
             window.view.mark_dirty()
 
+    def wrapped_stats(self, year: int | str) -> dict[str, Any]:
+        """Build Wrapped stats using WAV sidecar metadata where present."""
+        return self.db.wrapped_stats(year, self.wav_meta.wrapped_overrides())
+
     # ------------------------------------------------------------------ debug log
     def show_log_window(self, geometry: str | None = None, focus: bool = True,
                         level: int | None = None) -> None:
@@ -709,7 +713,7 @@ class MusicWrapperApp:
                     art_data=art_data, remove_art=remove_art,
                 )
                 updated = dict(track)
-                updated.update({k: v for k, v in values.items() if v is not None})
+                updated.update(values)
                 if remove_art:
                     updated["art_key"] = None
                 elif art_key:

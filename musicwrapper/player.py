@@ -373,9 +373,8 @@ class Player:
         self._finish_session()
         path = str(track.get("path") or "")
         if not os.path.isfile(path):
+            self._failed_start()
             self.on_error(f"File not found: {Path(path).name}")
-            self.playing = False
-            self.on_state_changed(False)
             return False
         try:
             try:
@@ -387,9 +386,8 @@ class Player:
             self.media_player.play()
             self.media_player.audio_set_volume(self.volume)
         except Exception as exc:
+            self._failed_start()
             self.on_error(f"Could not play {Path(path).name}: {exc}")
-            self.playing = False
-            self.on_state_changed(False)
             return False
 
         self.current = track
@@ -406,6 +404,20 @@ class Player:
         self.on_track_changed(track)
         self.on_state_changed(True)
         return True
+
+    def _failed_start(self) -> None:
+        """Stop stale audio and clear the previous track after a failed start."""
+        try:
+            self.media_player.stop()
+        except Exception:
+            pass
+        self.current = None
+        self.playing = False
+        self._session_active = False
+        self._play_id = None
+        self._pending = 0.0
+        self.on_track_changed(None)
+        self.on_state_changed(False)
 
     def _persist(self) -> None:
         if self._play_id is not None and self._pending > 0.05:

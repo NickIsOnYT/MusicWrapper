@@ -1,2 +1,2 @@
 python -m pip install -r requirements.txt
-pyinstaller main.pyw
+pyinstaller --add-data "Assets;Assets" main.pyw

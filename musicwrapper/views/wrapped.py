@@ -85,7 +85,7 @@ class WrappedView(ttk.Frame):
         self.year_var.set(
             ALL_TIME_LABEL if self._year == ALL_TIME else str(self._year)
         )
-        self._stats = self.app.db.wrapped_stats(self._year)
+        self._stats = self.app.wrapped_stats(self._year)
         self._update_window_label()
         self._render()
         self._dirty = False
@@ -118,7 +118,7 @@ class WrappedView(ttk.Frame):
                 self._year = int(selected)
             except ValueError:
                 return
-        self._stats = self.app.db.wrapped_stats(self._year)
+        self._stats = self.app.wrapped_stats(self._year)
         self._update_window_label()
         self._render()
         self.scroll.scroll_to_top()

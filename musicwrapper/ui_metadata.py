@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import io
 import tkinter as tk
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable
 
 from PIL import Image, ImageOps, ImageTk
@@ -187,7 +187,11 @@ class MetadataDialog(tk.Toplevel):
                               pady=(8, 0))
 
         actions = ttk.Frame(card, style="Card.TFrame")
-        actions.grid(row=4, column=0, columnspan=2, sticky="e", pady=(14, 0))
+        actions.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        RoundButton(
+            actions, text="Clear metadata", command=self._clear_metadata,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left")
         RoundButton(
             actions, text="Cancel", command=self.close, kind="normal",
             surface=theme.PANEL, radius=8,
@@ -283,11 +287,39 @@ class MetadataDialog(tk.Toplevel):
             "track_number": int(track_text) if track_text else None,
             "disc_number": int(disc_text) if disc_text else None,
         }
+        self._commit(values, self._art_data, self._remove_art)
+
+    def _clear_metadata(self) -> None:
+        if self._saving:
+            return
+        confirmed = messagebox.askyesno(
+            "Clear metadata",
+            "Clear all tags and cover art for this song?",
+            parent=self,
+        )
+        if not confirmed:
+            return
+        self._commit(
+            {
+                "title": "",
+                "artist": "",
+                "album": "",
+                "genre": "",
+                "year": None,
+                "track_number": None,
+                "disc_number": None,
+            },
+            None,
+            True,
+        )
+
+    def _commit(self, values: dict[str, Any], art_data: bytes | None,
+                remove_art: bool) -> None:
         self.error_label.configure(text="")
         self._saving = True
         self.save_button.state(["disabled"])
         try:
-            error = self.on_save(values, self._art_data, self._remove_art)
+            error = self.on_save(values, art_data, remove_art)
         finally:
             self._saving = False
             try:

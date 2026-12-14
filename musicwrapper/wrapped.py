@@ -17,11 +17,12 @@ LOGICAL_WIDTH = 1080.0
 
 
 # --------------------------------------------------------------------------- fonts
-_FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+_FONT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Fonts"
+_SYSTEM_FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
 _FONT_FILES = {
-    "regular": ("segoeui.ttf", "arial.ttf"),
-    "semibold": ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"),
-    "bold": ("segoeuib.ttf", "arialbd.ttf"),
+    "regular": ("AtkinsonHyperlegibleNext-Regular.ttf", "segoeui.ttf", "arial.ttf"),
+    "semibold": ("AtkinsonHyperlegibleNext-SemiBold.ttf", "seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"),
+    "bold": ("AtkinsonHyperlegibleNext-Bold.ttf", "segoeuib.ttf", "arialbd.ttf"),
 }
 _FONT_CACHE: dict[tuple[int, str], ImageFont.FreeTypeFont] = {}
 
@@ -31,9 +32,11 @@ def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     cached = _FONT_CACHE.get(key)
     if cached is not None:
         return cached
-    for name in _FONT_FILES.get(weight, _FONT_FILES["regular"]):
-        path = _FONT_DIR / name
-        if path.exists():
+    for directory in (_FONT_DIR, _SYSTEM_FONT_DIR):
+        for name in _FONT_FILES.get(weight, _FONT_FILES["regular"]):
+            path = directory / name
+            if not path.exists():
+                continue
             try:
                 font = ImageFont.truetype(str(path), size)
                 _FONT_CACHE[key] = font

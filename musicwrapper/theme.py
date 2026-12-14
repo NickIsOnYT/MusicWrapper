@@ -1,6 +1,9 @@
 """Neutral grey theme, light/dark palettes and native-looking ttk styling."""
 from __future__ import annotations
 
+import ctypes
+import os
+from pathlib import Path
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
@@ -72,8 +75,8 @@ DARK = {
     "BORDER_SOFT": "#333333",
     "TEXT": "#F1F1F1",
     "TEXT_SOFT": "#D4D4D4",
-    "MUTED": "#A6A6A6",
-    "FAINT": "#808080",
+    "MUTED": "#BDBDBD",
+    "FAINT": "#A0A0A0",
     "ACCENT": "#F07B2A",
     "ACCENT_HOVER": "#FF9A57",
     "ACCENT_SOFT": "#3A2A1E",
@@ -138,16 +141,48 @@ for _key, _value in LIGHT.items():
 FAMILY = "Segoe UI"
 DISPLAY = "Segoe UI"
 MONO = "Consolas"
+_BUNDLED_FONT_FAMILY = "Atkinson Hyperlegible Next"
+_BUNDLED_FONT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Fonts"
+_PRIVATE_FONTS_REGISTERED = False
+
+
+def _register_bundled_fonts() -> bool:
+    """Register bundled TTFs privately on Windows without installing them."""
+    global _PRIVATE_FONTS_REGISTERED
+    if _PRIVATE_FONTS_REGISTERED:
+        return True
+    if os.name != "nt":
+        return False
+    files = (
+        "AtkinsonHyperlegibleNext-Regular.ttf",
+        "AtkinsonHyperlegibleNext-SemiBold.ttf",
+        "AtkinsonHyperlegibleNext-Bold.ttf",
+    )
+    try:
+        gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        add_font = gdi32.AddFontResourceExW
+        add_font.argtypes = (ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p)
+        add_font.restype = ctypes.c_int
+        registered = 0
+        for filename in files:
+            font_path = _BUNDLED_FONT_DIR / filename
+            if font_path.is_file():
+                registered += bool(add_font(str(font_path), 0x10, None))
+        _PRIVATE_FONTS_REGISTERED = registered == len(files)
+    except (AttributeError, OSError):
+        _PRIVATE_FONTS_REGISTERED = False
+    return _PRIVATE_FONTS_REGISTERED
 
 
 def init(root: tk.Misc) -> None:
     global FAMILY, DISPLAY, MONO
+    _register_bundled_fonts()
     families = set(tkfont.families(root))
-    for name in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+    for name in (_BUNDLED_FONT_FAMILY, "Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
         if name in families:
             FAMILY = name
             break
-    for name in ("Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+    for name in (_BUNDLED_FONT_FAMILY, "Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
         if name in families:
             DISPLAY = name
             break
@@ -172,7 +207,10 @@ def font(size: int, weight: str = "normal", display: bool = False) -> tuple[str,
 
 
 def mono(size: int, weight: str = "normal") -> tuple[str, int, str]:
-    return (MONO, size, weight)
+    # At tiny sizes the bundled hyperlegible face is easier to scan than a
+    # conventional mono face; retain monospaced styling for larger text.
+    family = FAMILY if size <= 9 else MONO
+    return (family, size, weight)
 
 
 def mix(c1: str, c2: str, t: float) -> str:
