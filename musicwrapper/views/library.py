@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk
 from typing import Any
 
@@ -11,12 +12,30 @@ from PIL import ImageTk
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
 
-COLUMNS = ("num", "title", "artist", "album", "genre", "time")
-HEADINGS = {
-    "num": "#", "title": "Title", "artist": "Artist", "album": "Album",
-    "genre": "Genre", "time": "Time",
+# Every column the table can show. The order here is the order used on screen.
+COLUMN_SPECS: dict[str, tuple[str, int, str]] = {
+    "num": ("#", 46, "center"),
+    "title": ("Title", 300, "w"),
+    "artist": ("Artist", 190, "w"),
+    "album": ("Album", 210, "w"),
+    "genre": ("Genre", 130, "w"),
+    "year": ("Year", 72, "center"),
+    "track": ("Track", 64, "e"),
+    "disc": ("Disc", 64, "e"),
+    "added": ("Date added", 118, "w"),
+    "path": ("Path", 280, "w"),
+    "time": ("Time", 64, "e"),
 }
-WIDTHS = {"num": 46, "title": 300, "artist": 190, "album": 210, "genre": 130, "time": 64}
+COLUMN_ORDER = tuple(COLUMN_SPECS)
+HEADINGS = {key: spec[0] for key, spec in COLUMN_SPECS.items()}
+WIDTHS = {key: spec[1] for key, spec in COLUMN_SPECS.items()}
+DEFAULT_COLUMNS = ("num", "title", "artist", "album", "genre", "time")
+COLUMNS = DEFAULT_COLUMNS
+DETAIL_PLUS_DEFAULT = ("artist", "album", "genre", "time")
+DETAIL_PLUS_COLUMNS = DETAIL_PLUS_DEFAULT
+TIME_SPACER = "space"
+SPACER_WIDTH = 18
+SORTABLE_COLUMNS = {"title", "artist", "album", "genre", "year", "added", "time"}
 SORT_OPTIONS = (
     ("artist", "Artist"),
     ("title", "Title"),
@@ -35,12 +54,12 @@ VIEW_OPTIONS = (
 )
 VIEW_LABELS = dict(VIEW_OPTIONS)
 VIEW_KEYS = tuple(key for key, _label in VIEW_OPTIONS)
-DETAIL_PLUS_COLUMNS = ("artist", "album", "genre", "time")
 GRID_COVER = 128
 GRID_TILE_W = 158
 GRID_TILE_H = 200
 GRID_GAP = 14
 GRID_PAD = 14
+ROW_BADGE_GUTTER = 18
 
 
 class LibraryView(ttk.Frame):
@@ -65,6 +84,8 @@ class LibraryView(ttk.Frame):
         except Exception:
             saved_view = "details"
         self._view_mode = saved_view if saved_view in VIEW_LABELS else "details"
+        self._columns = self._load_columns()
+        self._column_menu_vars: list[tk.BooleanVar] = []
         self._search = ""
         self._search_after: str | None = None
         self._playing_id: int | None = None
@@ -184,6 +205,7 @@ class LibraryView(ttk.Frame):
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
         self.tree.bind("<Button-3>", self._context_menu)
+        self.tree.bind("<Button-1>", self._tree_click, add="+")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
         self.grid_frame = ttk.Frame(self.body, style="Card.TFrame")
@@ -226,46 +248,152 @@ class LibraryView(ttk.Frame):
         self.tree_frame.pack(fill="both", expand=True)
         self._sync_sort_controls()
 
-    # ------------------------------------------------------------------ view modes
+    # ------------------------------------------------------------------ columns
+    def _load_columns(self) -> tuple[str, ...]:
+        try:
+            raw = self.app.db.get_setting(
+                "library_columns", ",".join(DEFAULT_COLUMNS)
+            ) or ",".join(DEFAULT_COLUMNS)
+        except Exception:
+            raw = ",".join(DEFAULT_COLUMNS)
+        chosen = {
+            part.strip() for part in str(raw).split(",")
+            if part.strip() in COLUMN_SPECS
+        }
+        chosen.add("title")
+        if not chosen & set(DEFAULT_COLUMNS):
+            chosen.update(DEFAULT_COLUMNS)
+        return tuple(column for column in COLUMN_ORDER if column in chosen)
+
+    def _persist_columns(self) -> None:
+        try:
+            self.app.db.set_setting("library_columns", ",".join(self._columns))
+        except Exception:
+            pass
+
+    def _detail_columns(self) -> tuple[str, ...]:
+        return tuple(
+            column for column in self._columns
+            if column not in {"num", "title"}
+        )
+
+    def _display_columns(self) -> tuple[str, ...]:
+        columns = (
+            self._detail_columns()
+            if self._view_mode == "details_plus" else self._columns
+        )
+        if "time" not in columns:
+            return columns
+        result: list[str] = []
+        for column in columns:
+            result.append(column)
+            if column == "time":
+                result.append(TIME_SPACER)
+        return tuple(result)
+
     def _configure_tree(self) -> None:
+        style = "LibraryLarge.Treeview" if self._view_mode == "details_plus" else "Library.Treeview"
         if self._view_mode == "details_plus":
-            columns = DETAIL_PLUS_COLUMNS
+            columns = self._display_columns()
             self.tree.configure(columns=columns, show=("tree", "headings"),
-                                style="LibraryLarge.Treeview")
+                                style=style)
             self.tree.heading("#0", text=HEADINGS["title"], anchor="w",
                               command=lambda: self._sort_by("title"))
             self.tree.column("#0", width=WIDTHS["title"], minwidth=220,
                              stretch=True, anchor="w")
         else:
-            columns = COLUMNS
-            self.tree.configure(columns=columns, show="headings",
-                                style="Treeview")
-            for column in columns:
-                anchor = "e" if column == "time" else (
-                    "center" if column == "num" else "w"
-                )
-                self.tree.heading(
-                    column, text=HEADINGS[column], anchor=anchor,
-                    command=((lambda c=column: self._sort_by(c))
-                             if column != "num" else ""),
-                )
-                self.tree.column(
-                    column, width=WIDTHS[column], minwidth=44,
-                    stretch=column in {"title", "artist", "album", "genre"},
-                    anchor=anchor,
-                )
-            return
-
+            columns = self._display_columns()
+            self.tree.configure(columns=columns, show="headings", style=style)
         for column in columns:
-            anchor = "e" if column == "time" else "w"
+            if column == TIME_SPACER:
+                self.tree.heading(column, text="", anchor="w")
+                self.tree.column(
+                    column, width=SPACER_WIDTH, minwidth=SPACER_WIDTH,
+                    stretch=False, anchor="w",
+                )
+                continue
+            _label, width, anchor = COLUMN_SPECS[column]
             self.tree.heading(
                 column, text=HEADINGS[column], anchor=anchor,
-                command=lambda c=column: self._sort_by(c),
+                command=((lambda c=column: self._sort_by(c))
+                         if column in SORTABLE_COLUMNS else ""),
             )
             self.tree.column(
-                column, width=WIDTHS[column], minwidth=44,
-                stretch=column in {"artist", "album", "genre"}, anchor=anchor,
+                column, width=width,
+                minwidth=SPACER_WIDTH if column == "num" else 44,
+                stretch=column in {"title", "artist", "album", "genre", "path"},
+                anchor=anchor,
             )
+        self._apply_selection_style()
+
+    def _apply_selection_style(self) -> None:
+        """Show the playing track in accent colours even when it is selected."""
+        style_name = (
+            "LibraryLarge.Treeview"
+            if self._view_mode == "details_plus" else "Library.Treeview"
+        )
+        playing_selected = (
+            self._selected_id is not None
+            and self._selected_id == self._playing_id
+        )
+        background = theme.ACCENT_SOFT if playing_selected else theme.SELECT
+        foreground = theme.ACCENT_HOVER if playing_selected else theme.TEXT
+        try:
+            style = ttk.Style(self.tree)
+            style.map(
+                style_name,
+                background=[("selected", background)],
+                foreground=[("selected", foreground)],
+            )
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ column menu
+    def _column_menu(self, event) -> str:
+        menu = tk.Menu(
+            self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+            activebackground=theme.SELECT, activeforeground=theme.TEXT,
+            bd=1, relief="solid", font=theme.font(9),
+        )
+        menu.add_command(label="Choose columns", state="disabled")
+        menu.add_separator()
+        self._column_menu_vars = []
+        for column in COLUMN_ORDER:
+            variable = tk.BooleanVar(value=column in self._columns)
+            self._column_menu_vars.append(variable)
+            menu.add_checkbutton(
+                label=HEADINGS[column], variable=variable,
+                command=lambda c=column: self._toggle_column(c),
+                state="disabled" if column == "title" else "normal",
+            )
+        menu.add_separator()
+        menu.add_command(label="Reset columns", command=self._reset_columns)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _toggle_column(self, column: str) -> None:
+        if column not in COLUMN_SPECS or column == "title":
+            return
+        chosen = set(self._columns)
+        if column in chosen:
+            chosen.discard(column)
+        else:
+            chosen.add(column)
+        if not chosen:
+            return
+        self._columns = tuple(c for c in COLUMN_ORDER if c in chosen)
+        self._persist_columns()
+        self._configure_tree()
+        self._apply(preserve_scroll=False)
+
+    def _reset_columns(self) -> None:
+        self._columns = tuple(DEFAULT_COLUMNS)
+        self._persist_columns()
+        self._configure_tree()
+        self._apply(preserve_scroll=False)
 
     def _view_choice_changed(self, _event=None) -> None:
         label = self.view_var.get()
@@ -371,11 +499,11 @@ class LibraryView(ttk.Frame):
                 y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
                 selected = track.get("id") == self._selected_id
                 playing = track.get("id") == self._playing_id
-                if selected:
-                    fill = theme.SELECT
-                    outline = theme.ACCENT
-                elif playing:
+                if playing:
                     fill = theme.ACCENT_SOFT
+                    outline = theme.ACCENT
+                elif selected:
+                    fill = theme.SELECT
                     outline = theme.ACCENT
                 else:
                     fill = theme.PANEL
@@ -454,6 +582,7 @@ class LibraryView(ttk.Frame):
         self.grid_canvas.focus_set()
         index = self._grid_index_at(event.x, event.y)
         if index is None:
+            self._clear_selection()
             return
         self._selected_id = int(self._visible[index]["id"])
         self._schedule_grid_redraw()
@@ -528,11 +657,27 @@ class LibraryView(ttk.Frame):
     def _album_filter(self) -> str | None:
         return getattr(self.app, "album_filter", None)
 
+    def _artist_filter(self) -> str | None:
+        return getattr(self.app, "artist_filter", None)
+
+    def _genre_filter(self) -> str | None:
+        return getattr(self.app, "genre_filter", None)
+
+    def _year_filter(self) -> int | None:
+        value = getattr(self.app, "year_filter", None)
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     def _filtered(self) -> list[dict[str, Any]]:
         tracks = self._all_tracks
         folder = self._folder_filter()
         playlist_id = self._playlist_filter()
         album = self._album_filter()
+        artist = self._artist_filter()
+        genre = self._genre_filter()
+        year = self._year_filter()
         if playlist_id is not None:
             try:
                 ids = {
@@ -547,6 +692,22 @@ class LibraryView(ttk.Frame):
             tracks = [
                 t for t in tracks
                 if str(t.get("album", "")).casefold() == key
+            ]
+        if artist:
+            key = str(artist).casefold()
+            tracks = [
+                t for t in tracks
+                if str(t.get("artist", "")).casefold() == key
+            ]
+        if genre:
+            key = str(genre).casefold()
+            tracks = [
+                t for t in tracks
+                if str(t.get("genre", "")).casefold() == key
+            ]
+        if year is not None:
+            tracks = [
+                t for t in tracks if int(t.get("year") or 0) == year
             ]
         if folder:
             prefix = os.path.normcase(os.path.normpath(folder)) + os.sep
@@ -617,20 +778,77 @@ class LibraryView(ttk.Frame):
     # ------------------------------------------------------------------ render
     def _row_photo(self, art_key: str | None, playing: bool,
                    background: str) -> ImageTk.PhotoImage:
-        key = ("row", art_key, 40, background, bool(playing))
+        key = ("row", art_key, 40, background, bool(playing),
+               ROW_BADGE_GUTTER)
         photo = self._art_cache.get(key)
         if photo is None:
             photo = artwork.row_cover_photo(
-                art_key, 40, self.tree, background, playing
+                art_key, 40, self.tree, background, playing,
+                gutter=ROW_BADGE_GUTTER,
             )
             self._art_cache[key] = photo
         return photo
 
     @staticmethod
     def _detail_plus_title(track: dict[str, Any], playing: bool = False) -> str:
-        # The play badge is drawn over the cover, so the title only needs a
-        # small, constant gap from the artwork.
-        return "    " + str(track.get("title", ""))
+        # The play badge sits in a reserved gutter to the left of the cover.
+        return str(track.get("title", ""))
+
+    @staticmethod
+    def _added_label(value: Any) -> str:
+        try:
+            stamp = float(value or 0)
+        except (TypeError, ValueError):
+            return ""
+        if stamp <= 0:
+            return ""
+        try:
+            return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return ""
+
+    def _cell(self, track: dict[str, Any], column: str, index: int) -> str:
+        if column == "num":
+            return (
+                "\u25b6" if track.get("id") == self._playing_id
+                else str(index + 1)
+            )
+        if column == "title":
+            return str(track.get("title", ""))
+        if column == "artist":
+            return str(track.get("artist", ""))
+        if column == "album":
+            album = str(track.get("album", ""))
+            return "" if album == "Unknown Album" else album
+        if column == "genre":
+            genre = str(track.get("genre", ""))
+            return "" if genre == "Unknown Genre" else genre
+        if column == "year":
+            try:
+                year = int(track.get("year") or 0)
+            except (TypeError, ValueError):
+                year = 0
+            return str(year) if year > 0 else ""
+        if column == "track":
+            value = track.get("track_number")
+            return str(value) if value else ""
+        if column == "disc":
+            value = track.get("disc_number")
+            return str(value) if value else ""
+        if column == "added":
+            return self._added_label(track.get("added_at"))
+        if column == "path":
+            return str(track.get("path", ""))
+        if column == "time":
+            return formatting.duration(track.get("duration", 0))
+        return ""
+
+    def _row_values(self, track: dict[str, Any], index: int,
+                    detail_plus: bool) -> tuple[str, ...]:
+        return tuple(
+            "" if column == TIME_SPACER else self._cell(track, column, index)
+            for column in self._display_columns()
+        )
 
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -644,6 +862,7 @@ class LibraryView(ttk.Frame):
                 odd = index % 2 == 0
                 tags = ["odd" if odd else "even"]
                 background = theme.PANEL if odd else theme.ROW_ALT
+            values = self._row_values(track, index, detail_plus)
             if detail_plus:
                 title = self._detail_plus_title(track, is_playing)
                 photo = self._row_photo(
@@ -651,24 +870,18 @@ class LibraryView(ttk.Frame):
                 )
                 self.tree.insert(
                     "", "end", iid=str(track["id"]), text=title, image=photo,
-                    values=(track.get("artist", ""), track.get("album", ""),
-                            track.get("genre", ""),
-                            formatting.duration(track.get("duration", 0))),
-                    tags=tuple(tags),
+                    values=values, tags=tuple(tags),
                 )
             else:
-                number = "\u25b6" if is_playing else str(index + 1)
                 self.tree.insert(
-                    "", "end", iid=str(track["id"]),
-                    values=(number, track.get("title", ""), track.get("artist", ""),
-                            track.get("album", ""), track.get("genre", ""),
-                            formatting.duration(track.get("duration", 0))),
+                    "", "end", iid=str(track["id"]), values=values,
                     tags=tuple(tags),
                 )
         if self._selected_id is not None:
             iid = str(self._selected_id)
             if self.tree.exists(iid):
                 self.tree.selection_set(iid)
+        self._apply_selection_style()
 
     def _update_labels(self) -> None:
         stats = self.app.db.library_stats()
@@ -677,8 +890,14 @@ class LibraryView(ttk.Frame):
         folder = self._folder_filter()
         playlist_id = self._playlist_filter()
         album = self._album_filter()
+        artist = self._artist_filter()
+        genre = self._genre_filter()
+        year = self._year_filter()
         chip = ""
-        filtered = bool(folder or playlist_id is not None or album)
+        filtered = bool(
+            folder or playlist_id is not None or album or artist or genre
+            or year is not None
+        )
         if folder:
             name = os.path.basename(os.path.normpath(folder)) or folder
             self.subtitle_label.configure(text=f"Showing music from {name}")
@@ -691,6 +910,15 @@ class LibraryView(ttk.Frame):
         elif album:
             self.subtitle_label.configure(text=f"Showing album {album}")
             chip = f"Album: {album}  \u00d7"
+        elif artist:
+            self.subtitle_label.configure(text=f"Showing songs by {artist}")
+            chip = f"Artist: {artist}  \u00d7"
+        elif genre:
+            self.subtitle_label.configure(text=f"Showing {genre} songs")
+            chip = f"Genre: {genre}  \u00d7"
+        elif year is not None:
+            self.subtitle_label.configure(text=f"Showing songs from {year}")
+            chip = f"Year: {year}  \u00d7"
         else:
             if total:
                 self.subtitle_label.configure(
@@ -727,16 +955,15 @@ class LibraryView(ttk.Frame):
 
     def _update_headings(self) -> None:
         if self._view_mode == "details_plus":
-            columns = DETAIL_PLUS_COLUMNS
             arrow = ""
             if self._sort_key == "title":
                 arrow = "  \u2191" if self._ascending else "  \u2193"
             self.tree.heading("#0", text=HEADINGS["title"] + arrow)
-        else:
-            columns = COLUMNS
-        for column in columns:
-            if column == "num":
-                self.tree.heading(column, text=HEADINGS[column])
+        for column in self._display_columns():
+            if column in {TIME_SPACER, "num"}:
+                self.tree.heading(
+                    column, text="" if column == TIME_SPACER else HEADINGS[column]
+                )
                 continue
             arrow = ""
             if column == self._sort_key:
@@ -873,6 +1100,25 @@ class LibraryView(ttk.Frame):
             self._selected_id = int(selection[0])
         except (TypeError, ValueError):
             pass
+        self._apply_selection_style()
+
+    def _clear_selection(self) -> None:
+        if self._selected_id is None:
+            return
+        self._selected_id = None
+        if self._view_mode == "grid":
+            self._schedule_grid_redraw()
+            return
+        self.tree.selection_remove(*self.tree.selection())
+        self._apply_selection_style()
+
+    def _tree_click(self, event) -> None:
+        # Clicking the blank area below the last row clears the selection.
+        if self.tree.identify_row(event.y):
+            return
+        if self.tree.identify_region(event.x, event.y) in {"heading", "separator"}:
+            return
+        self._clear_selection()
 
     def selected_track(self) -> dict[str, Any] | None:
         if self._view_mode == "grid":
@@ -963,18 +1209,21 @@ class LibraryView(ttk.Frame):
         self.search_entry.focus_set()
         self.search_entry.select_range(0, "end")
 
-    def _context_menu(self, event) -> None:
+    def _context_menu(self, event) -> str | None:
+        if self.tree.identify_region(event.x, event.y) == "heading":
+            return self._column_menu(event)
         iid = self.tree.identify_row(event.y)
         if not iid:
-            return
+            return None
         self.tree.selection_set(iid)
         try:
             track_id = int(iid)
         except (TypeError, ValueError):
-            return
+            return None
         track = next((t for t in self._visible if t["id"] == track_id), None)
         if track:
             self._open_track_menu(track, event.x_root, event.y_root)
+        return None
 
     def _open_track_menu(self, track: dict[str, Any], x_root: int,
                          y_root: int) -> None:
@@ -1081,8 +1330,14 @@ class LibraryView(ttk.Frame):
             values = list(self.tree.item(iid, "values"))
             if not values:
                 continue
-            values[0] = "\u25b6" if is_playing else str(index + 1)
+            try:
+                number_index = list(self._columns).index("num")
+            except ValueError:
+                number_index = None
+            if number_index is not None and number_index < len(values):
+                values[number_index] = "\u25b6" if is_playing else str(index + 1)
             self.tree.item(iid, values=values, tags=tuple(tags))
+        self._apply_selection_style()
 
     def destroy(self) -> None:
         if self._search_after is not None:

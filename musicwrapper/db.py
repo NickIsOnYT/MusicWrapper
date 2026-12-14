@@ -236,6 +236,41 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def artists(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT artist AS name, COUNT(*) AS track_count,
+                          COUNT(DISTINCT album) AS albums,
+                          MAX(art_key) AS art_key
+                   FROM tracks
+                   WHERE artist NOT IN ('', 'Unknown Artist')
+                   GROUP BY artist COLLATE NOCASE
+                   ORDER BY artist COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def genres(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT genre AS name, COUNT(*) AS track_count
+                   FROM tracks
+                   WHERE genre NOT IN ('', 'Unknown Genre')
+                   GROUP BY genre COLLATE NOCASE
+                   ORDER BY genre COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def years(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT year, COUNT(*) AS track_count
+                   FROM tracks
+                   WHERE year IS NOT NULL AND year > 0
+                   GROUP BY year
+                   ORDER BY year DESC"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
@@ -695,6 +730,43 @@ class Database:
                 (album, artist),
             ).fetchone()
         return row["art_key"] if row else None
+
+    # ------------------------------------------------------------------ data management
+    def clear_wrapped_year(self, year: int) -> int:
+        """Delete every play inside one Wrapped year's counting window."""
+        settings = wrapped_config.load(self)
+        start, stop = wrapped_config.bounds(int(year), settings)
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM plays WHERE started_at >= ? AND started_at < ?",
+                (start.timestamp(), stop.timestamp()),
+            )
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def clear_all_wrapped(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM plays")
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def reset_all(self) -> None:
+        """Factory reset: remove library, history, playlists, folders and settings."""
+        with self._lock:
+            for table in (
+                "playlist_tracks", "playlists", "plays", "tracks", "folders",
+                "settings",
+            ):
+                self._conn.execute(f"DELETE FROM {table}")
+            try:
+                self._conn.execute("DELETE FROM sqlite_sequence")
+            except sqlite3.Error:
+                pass
+            try:
+                self._conn.execute("DROP TABLE IF EXISTS _wrapped_keep")
+            except sqlite3.Error:
+                pass
+            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:

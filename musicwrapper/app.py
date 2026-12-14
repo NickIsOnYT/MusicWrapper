@@ -44,6 +44,12 @@ class MusicWrapperApp:
             self.db.get_setting("accent_color", theme.DEFAULT_ACCENT)
         )
         theme.set_button_color(self.db.get_setting("button_color", ""))
+        theme.set_square_artwork(
+            (self.db.get_setting("square_artwork", "0") or "0") == "1"
+        )
+        theme.set_square_buttons(
+            (self.db.get_setting("square_buttons", "0") or "0") == "1"
+        )
         win_theme.prepare_app_mode(theme.MODE)
 
         self._instance_events: queue.Queue[str] = queue.Queue()
@@ -68,6 +74,9 @@ class MusicWrapperApp:
         self.folder_filter: str | None = None
         self.playlist_filter: int | None = None
         self.album_filter: str | None = None
+        self.artist_filter: str | None = None
+        self.genre_filter: str | None = None
+        self.year_filter: int | None = None
         self.sidebar_mode = "folders"
         self.scanning = False
         self._scan_thread: threading.Thread | None = None
@@ -129,6 +138,7 @@ class MusicWrapperApp:
         self.root.after(120, self._apply_native_window_theme)
         self.root.after(250, self._restore_log_window)
         self.root.after(200, self._init_thumbar)
+        self.root.after(200, self._start_tray_if_enabled)
 
     # ------------------------------------------------------------------ window
     def _setup_window(self) -> None:
@@ -155,6 +165,7 @@ class MusicWrapperApp:
         # These fire for descendants too, so the handler debounces the work.
         for sequence in ("<Map>", "<Unmap>", "<FocusIn>", "<Visibility>"):
             self.root.bind(sequence, self._on_native_theme_event, add="+")
+        self.root.bind("<Unmap>", self._on_root_unmap, add="+")
         self._apply_window_icon()
         try:
             self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
@@ -177,6 +188,26 @@ class MusicWrapperApp:
             return
         if geometry and not geometry.startswith("1x1"):
             self._normal_geometry = geometry
+
+    def _on_root_unmap(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        if self._closing or self._hidden_to_tray:
+            return
+        if not self._minimize_to_tray_enabled():
+            return
+        # The window state settles a moment after the Unmap event.
+        self.root.after(60, self._maybe_hide_minimized)
+
+    def _maybe_hide_minimized(self) -> None:
+        if self._closing or self._hidden_to_tray:
+            return
+        try:
+            minimized = self.root.state() == "iconic"
+        except tk.TclError:
+            return
+        if minimized and self._minimize_to_tray_enabled():
+            self._hide_to_tray()
 
     def _open_maximized_enabled(self) -> bool:
         try:
@@ -491,6 +522,7 @@ class MusicWrapperApp:
         screen.place(relx=0, rely=0, relwidth=1, relheight=1)
         screen.tkraise()
         screen.refresh_queue(force=True)
+        screen.resume_visualizer()
         self.player_bar.set_expanded(True)
         self._player_expanded = True
         self._apply_player_state()
@@ -505,6 +537,7 @@ class MusicWrapperApp:
         screen = self._screen()
         if screen is not None:
             try:
+                screen.pause_visualizer()
                 screen.place_forget()
             except tk.TclError:
                 pass
@@ -739,11 +772,45 @@ class MusicWrapperApp:
         else:
             self._pending_toast = ("Button colour follows the accent.", 3200)
 
+    def set_square_artwork(self, enabled: bool) -> None:
+        """Persist and apply square vs rounded cover art."""
+        self.db.set_setting("square_artwork", "1" if enabled else "0")
+        theme.set_square_artwork(enabled)
+        artwork.clear_caches()
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def set_square_buttons(self, enabled: bool) -> None:
+        """Persist and apply square vs rounded custom buttons."""
+        self.db.set_setting("square_buttons", "1" if enabled else "0")
+        theme.set_square_buttons(enabled)
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def set_visualizer_enabled(self, enabled: bool) -> None:
+        self.db.set_setting("visualizer_enabled", "1" if enabled else "0")
+        screen = self._screen()
+        if screen is not None:
+            screen.refresh_visualizer_controls()
+
+    def set_visualizer_visible(self, visible: bool) -> None:
+        self.db.set_setting("visualizer_visible", "1" if visible else "0")
+        screen = self._screen()
+        if screen is not None:
+            screen.set_visualizer_visible(visible)
+
     def _rebuild_ui(self) -> None:
         self._theme_after = None
         if self._closing:
             return
-
         search = self.library_view.search_var.get()
         sort_key = self.library_view._sort_key
         ascending = self.library_view._ascending
@@ -885,6 +952,9 @@ class MusicWrapperApp:
         folders = self.db.folders()
         playlists = self.db.playlists()
         albums = self.db.albums()
+        artists = self.db.artists()
+        genres = self.db.genres()
+        years = self.db.years()
 
         playlist_ids = {int(item["id"]) for item in playlists}
         if self.playlist_filter is not None and int(self.playlist_filter) not in playlist_ids:
@@ -892,60 +962,101 @@ class MusicWrapperApp:
         album_names = {str(item.get("album") or "").casefold() for item in albums}
         if self.album_filter is not None and str(self.album_filter).casefold() not in album_names:
             self.album_filter = None
+        artist_names = {str(item.get("name") or "").casefold() for item in artists}
+        if self.artist_filter is not None and str(self.artist_filter).casefold() not in artist_names:
+            self.artist_filter = None
+        genre_names = {str(item.get("name") or "").casefold() for item in genres}
+        if self.genre_filter is not None and str(self.genre_filter).casefold() not in genre_names:
+            self.genre_filter = None
+        year_values = {int(item["year"]) for item in years}
+        if self.year_filter is not None and int(self.year_filter) not in year_values:
+            self.year_filter = None
 
         self.sidebar.refresh_folders(folders)
         self.sidebar.refresh_playlists(playlists)
         self.sidebar.refresh_albums(albums)
+        self.sidebar.refresh_artists(artists)
+        self.sidebar.refresh_genres(genres)
+        self.sidebar.refresh_years(years)
         self.sidebar.refresh_stats(self.db.library_stats())
 
-    def clear_filters(self) -> None:
+    def _clear_library_filters(self) -> None:
         self.folder_filter = None
         self.playlist_filter = None
         self.album_filter = None
+        self.artist_filter = None
+        self.genre_filter = None
+        self.year_filter = None
+
+    def clear_filters(self) -> None:
+        self._clear_library_filters()
         self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
     def set_sidebar_mode(self, mode: str) -> None:
-        if mode not in {"folders", "playlists", "albums"}:
+        if mode not in {"folders", "artists", "genres", "years",
+                        "playlists", "albums"}:
             mode = "folders"
         self.sidebar_mode = mode
-        self.folder_filter = None
-        self.playlist_filter = None
-        self.album_filter = None
+        self._clear_library_filters()
         self.sidebar.set_mode(mode)
         self.library_view.refresh(preserve_scroll=False)
 
     def set_folder_filter(self, path: str | None) -> None:
         if path is not None and self.folder_filter == path:
             path = None
+        self._clear_library_filters()
         self.folder_filter = path
-        self.playlist_filter = None
-        self.album_filter = None
         self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
     def set_playlist_filter(self, playlist_id: int | None) -> None:
         if playlist_id is not None and self.playlist_filter == playlist_id:
             playlist_id = None
+        self._clear_library_filters()
         self.playlist_filter = playlist_id
-        self.folder_filter = None
-        self.album_filter = None
         self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
     def set_album_filter(self, album: str | None) -> None:
         if album is not None and self.album_filter == album:
             album = None
+        self._clear_library_filters()
         self.album_filter = album
-        self.folder_filter = None
-        self.playlist_filter = None
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_artist_filter(self, artist: str | None) -> None:
+        if artist is not None and self.artist_filter == artist:
+            artist = None
+        self._clear_library_filters()
+        self.artist_filter = artist
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_genre_filter(self, genre: str | None) -> None:
+        if genre is not None and self.genre_filter == genre:
+            genre = None
+        self._clear_library_filters()
+        self.genre_filter = genre
+        self.sidebar.sync_selection()
+        self.library_view.refresh(preserve_scroll=False)
+
+    def set_year_filter(self, year: int | None) -> None:
+        if year is not None:
+            try:
+                year = int(year)
+            except (TypeError, ValueError):
+                year = None
+            if year is not None and self.year_filter == year:
+                year = None
+        self._clear_library_filters()
+        self.year_filter = year
         self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
     def filter_library_by(self, text: str) -> None:
-        self.folder_filter = None
-        self.playlist_filter = None
-        self.album_filter = None
+        self._clear_library_filters()
         self.sidebar.sync_selection()
         self.show_view("library")
         self.library_view.set_search_text(text)
@@ -1296,9 +1407,7 @@ class MusicWrapperApp:
     def reveal_in_library(self, track_id: int) -> None:
         self.hide_player_screen()
         self.show_view("library")
-        self.folder_filter = None
-        self.playlist_filter = None
-        self.album_filter = None
+        self._clear_library_filters()
         try:
             self.sidebar.sync_selection()
         except Exception:
@@ -1346,6 +1455,69 @@ class MusicWrapperApp:
                 subprocess.Popen(["xdg-open", os.path.dirname(norm) if os.path.isfile(norm) else norm])
         except Exception as exc:
             self.toast(f"Could not open location: {exc}")
+
+    def open_data_folder(self) -> None:
+        try:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        self.reveal_path(str(config.DATA_DIR))
+
+    def factory_reset(self) -> None:
+        """Erase library, playlists, history and settings, then start fresh."""
+        self.hide_player_screen()
+        player = self.player
+        if player is not None:
+            try:
+                player.stop()
+            except Exception:
+                pass
+            player.queue = []
+            player.index = None
+            player.current = None
+            player.volume = 80
+            player.shuffle = False
+            player.repeat = "off"
+            try:
+                player.media_player.audio_set_volume(80)
+            except Exception:
+                pass
+        try:
+            self.db.reset_all()
+        except Exception as exc:
+            log.exception("Factory reset failed")
+            self.toast(f"Could not reset MusicWrapper: {exc}")
+            return
+        try:
+            if config.ART_CACHE_DIR.exists():
+                for child in config.ART_CACHE_DIR.iterdir():
+                    try:
+                        if child.is_file():
+                            child.unlink()
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        artwork.clear_caches()
+        theme.set_mode(LIGHT_THEME)
+        theme.set_accent(theme.DEFAULT_ACCENT)
+        theme.set_button_color("")
+        theme.set_square_artwork(False)
+        theme.set_square_buttons(False)
+        win_theme.prepare_app_mode(theme.MODE)
+        self._clear_library_filters()
+        self.sidebar_mode = "folders"
+        try:
+            self.settings_window.destroy()
+        except Exception:
+            pass
+        self.settings_window = None
+        try:
+            self._refresh_queue_views()
+        except Exception:
+            pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+        self._pending_toast = ("MusicWrapper has been reset to its first-run state.", 4000)
 
     # ------------------------------------------------------------------ folders
     def add_folder_dialog(self) -> None:
@@ -1600,6 +1772,20 @@ class MusicWrapperApp:
                 )
 
     # ------------------------------------------------------------------ tray
+    def set_minimize_to_tray(self, enabled: bool) -> None:
+        try:
+            self.db.set_setting("minimize_to_tray", "1" if enabled else "0")
+        except Exception:
+            pass
+        if not enabled and self._hidden_to_tray:
+            self._restore_from_tray()
+
+    def _minimize_to_tray_enabled(self) -> bool:
+        try:
+            return (self.db.get_setting("minimize_to_tray", "0") or "0") == "1"
+        except Exception:
+            return False
+
     def set_close_to_tray(self, enabled: bool) -> None:
         try:
             self.db.set_setting("close_to_tray", "1" if enabled else "0")
@@ -1614,6 +1800,44 @@ class MusicWrapperApp:
         except Exception:
             return False
 
+    def set_tray_always(self, enabled: bool) -> None:
+        """Keep the tray icon visible even while the main window is open."""
+        try:
+            self.db.set_setting("tray_always", "1" if enabled else "0")
+        except Exception:
+            pass
+        if enabled:
+            if not self._hidden_to_tray:
+                self._start_tray()
+        elif not self._hidden_to_tray:
+            self._stop_tray()
+
+    def _tray_always_enabled(self) -> bool:
+        try:
+            return (self.db.get_setting("tray_always", "1") or "1") == "1"
+        except Exception:
+            return True
+
+    def _start_tray(self) -> bool:
+        """Create the tray icon if needed; return whether it is visible."""
+        if self._tray is not None:
+            return True
+        if not TrayIcon.available():
+            return False
+        tray = TrayIcon(
+            lambda: self._tray_events.put("show"),
+            lambda: self._tray_events.put("quit"),
+            on_action=lambda action: self._tray_events.put(action),
+        )
+        if not tray.show():
+            return False
+        self._tray = tray
+        return True
+
+    def _start_tray_if_enabled(self) -> None:
+        if not self._closing and self._tray_always_enabled():
+            self._start_tray()
+
     def _on_close_requested(self) -> None:
         if self._closing:
             return
@@ -1624,22 +1848,15 @@ class MusicWrapperApp:
     def _hide_to_tray(self) -> bool:
         if self._hidden_to_tray:
             return True
-        if self._tray is None:
-            self._tray = TrayIcon(
-                lambda: self._tray_events.put("show"),
-                lambda: self._tray_events.put("quit"),
-                on_action=lambda action: self._tray_events.put(action),
-            )
-        if not self._tray.show():
-            self._tray = None
+        if not self._start_tray():
             return False
         try:
-            self._hidden_window_state = self.root.state()
-            self._hidden_window_geometry = (
-                self._normal_geometry
-                if self._hidden_window_state == "zoomed"
-                else self.root.geometry()
-            )
+            state = self.root.state()
+            self._hidden_window_state = "normal" if state == "iconic" else state
+            if self._hidden_window_state == "zoomed" or state == "iconic":
+                self._hidden_window_geometry = self._normal_geometry
+            else:
+                self._hidden_window_geometry = self.root.geometry()
         except tk.TclError:
             self._hidden_window_state = "normal"
             self._hidden_window_geometry = self._normal_geometry
@@ -1679,7 +1896,8 @@ class MusicWrapperApp:
             pass
         self._hidden_window_state = "normal"
         self._hidden_window_geometry = None
-        self._stop_tray()
+        if not self._tray_always_enabled():
+            self._stop_tray()
         if self._thumbar is not None:
             self._thumbar.ensure()
         try:
@@ -1700,7 +1918,7 @@ class MusicWrapperApp:
             except queue.Empty:
                 return
             if event == "show":
-                self._restore_from_tray()
+                self._activate_window()
             elif event == "quit":
                 self.close()
                 return

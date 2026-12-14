@@ -10,7 +10,10 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import artwork, config, formatting, theme
 
-POSTER_SIZE = (1080, 1920)
+# 4K portrait (2160 x 3840). The layout is designed in 1080 x 1920 units and
+# scaled up, so every stroke and glyph is rendered at the full 4K resolution.
+POSTER_SIZE = (2160, 3840)
+LOGICAL_WIDTH = 1080.0
 
 
 # --------------------------------------------------------------------------- fonts
@@ -78,12 +81,61 @@ def _logo(size: int, background: str) -> Image.Image | None:
         return None
 
 
+def _tracking_note(stats: dict[str, Any]) -> str:
+    first = stats.get("first_play")
+    if not first:
+        return ""
+    try:
+        when = datetime.fromtimestamp(float(first["started_at"]))
+    except (KeyError, TypeError, ValueError, OSError, OverflowError):
+        return ""
+    return f"Tracking began {when.strftime('%B')} {when.day}"
+
+
+def _poster_facts(stats: dict[str, Any]) -> list[str]:
+    facts: list[str] = []
+    streak = int(stats.get("longest_streak") or 0)
+    if streak > 1:
+        facts.append(f"Longest streak: {streak} days.")
+    repeat = stats.get("top_day_track")
+    if repeat and repeat.get("plays", 0) > 1:
+        facts.append(
+            f"Most in one day: \u201c{repeat['title']}\u201d "
+            f"({repeat['plays']} plays)."
+        )
+    first = stats.get("first_play")
+    if first:
+        when = datetime.fromtimestamp(first["started_at"])
+        facts.append(
+            f"First play: \u201c{first['title']}\u201d \u2014 {first['artist']}, "
+            f"{when.strftime('%B')} {when.day}."
+        )
+    if stats.get("peak_hour") is not None:
+        facts.append(
+            f"Most active hour: {formatting.hour_label(stats['peak_hour'])}."
+        )
+    last = stats.get("last_play")
+    if last:
+        facts.append(f"Last play: \u201c{last['title']}\u201d \u2014 {last['artist']}.")
+    return facts
+
+
 def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
                     components: dict[str, bool] | None = None) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     width, height = POSTER_SIZE
-    margin = 72
+    scale = width / LOGICAL_WIDTH
+
+    def u(value: float) -> int:
+        return int(round(value * scale))
+
+    def fnt(size: int, weight: str = "regular") -> ImageFont.ImageFont:
+        return _font(max(8, u(size)), weight)
+
+    def line_width(value: float = 1) -> int:
+        return max(1, u(value))
+
     year = stats.get("year", datetime.now().year)
 
     def enabled(key: str) -> bool:
@@ -101,150 +153,389 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
     border = palette["BORDER"]
     bar_bg = palette["BORDER_SOFT"]
 
-    # Header: user's logo, app name and the year.
-    logo = _logo(58, palette["BG"])
+    margin = 72
+    content_w = LOGICAL_WIDTH - margin * 2
+
+    # ---------------------------------------------------------------- helpers
+    def panel_box(x: float, y: float, w: float, h: float) -> None:
+        draw.rectangle(
+            (u(x), u(y), u(x + w), u(y + h)),
+            fill=panel, outline=border, width=line_width(2),
+        )
+
+    def section_title(x: float, y: float, text: str) -> None:
+        draw.text((u(x), u(y)), text, font=fnt(20, "bold"), fill=ink)
+        draw.rectangle(
+            (u(x), u(y + 28), u(x + 64), u(y + 32)), fill=accent,
+        )
+
+    def empty_row(x: float, y: float, w: float, text: str) -> None:
+        draw.text((u(x + 18), u(y + 16)), text, font=fnt(16), fill=muted)
+
+    # ---------------------------------------------------------------- header
+    logo = _logo(u(58), palette["BG"])
     if logo is not None:
-        base.paste(logo.convert("RGB"), (margin, 58), logo)
-    draw.text((margin + 74, 66), config.APP_NAME, font=_font(30, "bold"), fill=ink)
-    draw.text((margin, 156), f"{year} WRAPPED", font=_font(76, "bold"), fill=ink)
-    draw.line((margin, 248, width - margin, 248), fill=border, width=2)
+        base.paste(logo.convert("RGB"), (u(margin), u(58)), logo)
+    draw.text(
+        (u(margin + 74), u(66)), config.APP_NAME, font=fnt(30, "bold"), fill=ink
+    )
+    draw.text(
+        (u(margin), u(156)), f"{year} WRAPPED", font=fnt(76, "bold"), fill=ink
+    )
+    note = _tracking_note(stats)
+    if note:
+        draw.text(
+            (u(LOGICAL_WIDTH - margin), u(198)), note, font=fnt(15),
+            fill=faint, anchor="ra",
+        )
+    draw.line(
+        (u(margin), u(248), u(LOGICAL_WIDTH - margin), u(248)),
+        fill=border, width=line_width(2),
+    )
 
     y = 286
     if enabled("summary"):
-        # Big listening figure.
-        draw.text((margin, y), "YOU LISTENED FOR", font=_font(17, "bold"),
-                  fill=faint)
+        draw.text(
+            (u(margin), u(y)), "YOU LISTENED FOR", font=fnt(17, "bold"),
+            fill=faint,
+        )
         minutes = int(round(stats.get("seconds", 0) / 60))
         minute_text = f"{minutes:,}"
-        draw.text((margin - 3, y + 30), minute_text, font=_font(104, "bold"),
-                  fill=ink)
-        minute_width = draw.textlength(minute_text, font=_font(104, "bold"))
-        draw.text((margin + minute_width + 16, y + 102), "MINUTES",
-                  font=_font(26, "bold"), fill=accent_ink)
         draw.text(
-            (margin, y + 170),
+            (u(margin - 3), u(y + 30)), minute_text, font=fnt(104, "bold"),
+            fill=ink,
+        )
+        minute_width = draw.textlength(minute_text, font=fnt(104, "bold"))
+        draw.text(
+            (u(margin) + minute_width + u(16), u(y + 102)), "MINUTES",
+            font=fnt(26, "bold"), fill=accent_ink,
+        )
+        draw.text(
+            (u(margin), u(y + 170)),
             f"across {formatting.number(stats.get('plays'))} plays  \u00b7  "
             f"{formatting.number(stats.get('tracks'))} tracks",
-            font=_font(21), fill=muted,
+            font=fnt(21), fill=muted,
         )
         y += 224
 
     if enabled("stats"):
-        # Stat panel.
         panel_y = y
-        draw.rectangle((margin, panel_y, width - margin, panel_y + 112),
-                       fill=panel, outline=border, width=2)
+        panel_box(margin, panel_y, content_w, 112)
         metrics = [
             ("ARTISTS", formatting.number(stats.get("artists"))),
             ("ALBUMS", formatting.number(stats.get("albums"))),
             ("LISTENING DAYS", formatting.number(stats.get("listening_days"))),
             ("LONGEST STREAK", f"{stats.get('longest_streak', 0)} days"),
         ]
-        column = (width - margin * 2) / 4
+        column = content_w / 4
         for index, (label, value) in enumerate(metrics):
             cx = margin + column * index + column / 2
-            draw.text((cx, panel_y + 24), value, font=_font(36, "bold"),
-                      fill=ink, anchor="ma")
-            draw.text((cx, panel_y + 76), label, font=_font(13, "bold"),
-                      fill=faint, anchor="ma")
+            draw.text(
+                (u(cx), u(panel_y + 24)), value, font=fnt(36, "bold"),
+                fill=ink, anchor="ma",
+            )
+            draw.text(
+                (u(cx), u(panel_y + 76)), label, font=fnt(13, "bold"),
+                fill=faint, anchor="ma",
+            )
             if index:
                 x = margin + column * index
-                draw.line((x, panel_y + 22, x, panel_y + 90), fill=border,
-                          width=1)
+                draw.line(
+                    (u(x), u(panel_y + 22), u(x), u(panel_y + 90)),
+                    fill=border, width=line_width(1),
+                )
         y += 160
 
-    if enabled("artists"):
-        # Top artists panel.
-        section_y = y
-        draw.text((margin, section_y), "TOP ARTISTS", font=_font(20, "bold"),
-                  fill=ink)
-        draw.rectangle((margin, section_y + 28, margin + 64, section_y + 32),
-                       fill=accent)
-        artists = stats.get("top_artists", [])[:5]
-        panel_y = section_y + 52
-        panel_h = 20 + len(artists) * 62
-        draw.rectangle((margin, panel_y, width - margin, panel_y + panel_h),
-                       fill=panel, outline=border, width=2)
-        top_artist_plays = max([a.get("plays", 0) for a in artists] or [1])
-        for index, artist in enumerate(artists):
-            row_y = panel_y + 10 + index * 62
-            draw.text((margin + 18, row_y + 12), f"{index + 1:02d}",
-                      font=_font(15, "bold"), fill=faint)
-            name = _fit(draw, str(artist.get("name", "")), _font(23, "semibold"),
-                        620)
-            draw.text((margin + 58, row_y + 5), name, font=_font(23, "semibold"),
-                      fill=ink)
-            draw.text((width - margin - 18, row_y + 12),
-                      formatting.plays_label(int(artist.get("plays", 0))),
-                      font=_font(15), fill=muted, anchor="ra")
-            fraction = (
-                artist.get("plays", 0) / top_artist_plays
-                if top_artist_plays else 0
+    # ---------------------------------------------------------------- sections
+    def draw_tracks(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "TOP TRACKS")
+        tracks = stats.get("top_tracks", [])[:5]
+        panel_y = y_top + 52
+        row_h = 66
+        panel_h = 20 + max(1, len(tracks)) * row_h
+        panel_box(x, panel_y, w, panel_h)
+        if not tracks:
+            empty_row(x, panel_y, w, "No track history.")
+            return panel_y + panel_h
+        peak = max([t.get("plays", 0) for t in tracks] or [1])
+        for index, track in enumerate(tracks):
+            row_y = panel_y + 10 + index * row_h
+            art = artwork.load_art(track.get("art_key"), u(40))
+            if art is None:
+                art = artwork.placeholder(u(40), bar_bg)
+            base.paste(
+                artwork.rounded(art, u(6), bar_bg),
+                (u(x + 16), u(row_y)),
             )
-            bar_x, bar_y = margin + 58, row_y + 44
-            bar_w = width - margin * 2 - 76
-            draw.rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + 5),
-                           fill=bar_bg)
+            draw.text(
+                (u(x + 70), u(row_y + 2)),
+                _fit(draw, str(track.get("title", "")),
+                     fnt(19, "semibold"), u(w - 170)),
+                font=fnt(19, "semibold"), fill=ink,
+            )
+            draw.text(
+                (u(x + 70), u(row_y + 28)),
+                _fit(draw, str(track.get("artist", "")), fnt(14), u(w - 170)),
+                font=fnt(14), fill=muted,
+            )
+            draw.text(
+                (u(x + w - 16), u(row_y + 8)),
+                formatting.plays_label(int(track.get("plays", 0))),
+                font=fnt(14), fill=muted, anchor="ra",
+            )
+            fraction = track.get("plays", 0) / peak if peak else 0
+            bar_x, bar_y = x + 70, row_y + 52
+            bar_w = w - 86
+            draw.rectangle(
+                (u(bar_x), u(bar_y), u(bar_x + bar_w), u(bar_y + 5)),
+                fill=bar_bg,
+            )
             if fraction > 0:
                 draw.rectangle(
-                    (bar_x, bar_y, bar_x + max(4, bar_w * fraction), bar_y + 5),
+                    (u(bar_x), u(bar_y),
+                     u(bar_x + max(6, bar_w * fraction)), u(bar_y + 5)),
                     fill=accent,
                 )
-        y = panel_y + panel_h + 48
+        return panel_y + panel_h
 
-    if enabled("tracks"):
-        # Top tracks panel.
-        section_y = y
-        draw.text((margin, section_y), "TOP TRACKS", font=_font(20, "bold"),
-                  fill=ink)
-        draw.rectangle((margin, section_y + 28, margin + 60, section_y + 32),
-                       fill=accent)
-        tracks = stats.get("top_tracks", [])[:5]
-        panel_y = section_y + 52
-        panel_h = 20 + len(tracks) * 72
-        draw.rectangle((margin, panel_y, width - margin, panel_y + panel_h),
-                       fill=panel, outline=border, width=2)
-        for index, track in enumerate(tracks):
-            row_y = panel_y + 10 + index * 72
-            art = artwork.load_art(track.get("art_key"), 48)
+    def draw_artists(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "TOP ARTISTS")
+        artists = stats.get("top_artists", [])[:5]
+        panel_y = y_top + 52
+        row_h = 48
+        panel_h = 18 + max(1, len(artists)) * row_h
+        panel_box(x, panel_y, w, panel_h)
+        if not artists:
+            empty_row(x, panel_y, w, "No artist history.")
+            return panel_y + panel_h
+        peak = max([a.get("plays", 0) for a in artists] or [1])
+        for index, artist in enumerate(artists):
+            row_y = panel_y + 10 + index * row_h
+            draw.text(
+                (u(x + 16), u(row_y + 10)), f"{index + 1:02d}",
+                font=fnt(14, "bold"), fill=faint,
+            )
+            draw.text(
+                (u(x + 52), u(row_y + 2)),
+                _fit(draw, str(artist.get("name", "")),
+                     fnt(18, "semibold"), u(w - 150)),
+                font=fnt(18, "semibold"), fill=ink,
+            )
+            draw.text(
+                (u(x + w - 16), u(row_y + 8)),
+                formatting.plays_label(int(artist.get("plays", 0))),
+                font=fnt(13), fill=muted, anchor="ra",
+            )
+            fraction = artist.get("plays", 0) / peak if peak else 0
+            bar_x, bar_y = x + 52, row_y + 34
+            bar_w = w - 68
+            draw.rectangle(
+                (u(bar_x), u(bar_y), u(bar_x + bar_w), u(bar_y + 4)),
+                fill=bar_bg,
+            )
+            if fraction > 0:
+                draw.rectangle(
+                    (u(bar_x), u(bar_y),
+                     u(bar_x + max(6, bar_w * fraction)), u(bar_y + 4)),
+                    fill=accent,
+                )
+        return panel_y + panel_h
+
+    def draw_albums(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "TOP ALBUMS")
+        albums = stats.get("top_albums", [])[:5]
+        panel_y = y_top + 48
+        row_h = 46
+        panel_h = 16 + max(1, len(albums)) * row_h
+        panel_box(x, panel_y, w, panel_h)
+        if not albums:
+            empty_row(x, panel_y, w, "No album history.")
+            return panel_y + panel_h
+        for index, album in enumerate(albums):
+            row_y = panel_y + 8 + index * row_h
+            art = artwork.load_art(album.get("art_key"), u(30))
             if art is None:
-                art = artwork.placeholder(48, bar_bg)
-            base.paste(artwork.rounded(art, 6, bar_bg), (margin + 16, row_y))
-            draw.text(
-                (margin + 78, row_y + 1),
-                _fit(draw, str(track.get("title", "")), _font(21, "semibold"),
-                     590),
-                font=_font(21, "semibold"), fill=ink,
+                art = artwork.placeholder(u(30), bar_bg)
+            base.paste(
+                artwork.rounded(art, u(4), bar_bg),
+                (u(x + 14), u(row_y + 8)),
             )
             draw.text(
-                (margin + 78, row_y + 30),
-                _fit(draw, str(track.get("artist", "")), _font(15), 590),
-                font=_font(15), fill=muted,
+                (u(x + 54), u(row_y + 3)),
+                _fit(draw, str(album.get("album", "")),
+                     fnt(16, "semibold"), u(w - 150)),
+                font=fnt(16, "semibold"), fill=ink,
             )
-            draw.text((width - margin - 16, row_y + 12),
-                      formatting.plays_label(int(track.get("plays", 0))),
-                      font=_font(15), fill=muted, anchor="ra")
-        y = panel_y + panel_h + 48
+            draw.text(
+                (u(x + 54), u(row_y + 23)),
+                _fit(draw, str(album.get("artist", "")), fnt(12), u(w - 150)),
+                font=fnt(12), fill=muted,
+            )
+            draw.text(
+                (u(x + w - 14), u(row_y + 13)),
+                formatting.plays_label(int(album.get("plays", 0))),
+                font=fnt(12), fill=muted, anchor="ra",
+            )
+        return panel_y + panel_h
+
+    def draw_genres(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "TOP GENRES")
+        genres = stats.get("top_genres", [])[:5]
+        panel_y = y_top + 48
+        row_h = 44
+        panel_h = 16 + max(1, len(genres)) * row_h
+        panel_box(x, panel_y, w, panel_h)
+        if not genres:
+            empty_row(x, panel_y, w, "No genre tags.")
+            return panel_y + panel_h
+        peak = max([g.get("plays", 0) for g in genres] or [1])
+        for index, genre in enumerate(genres):
+            row_y = panel_y + 8 + index * row_h
+            draw.text(
+                (u(x + 16), u(row_y + 2)),
+                _fit(draw, str(genre.get("name", "")),
+                     fnt(16, "semibold"), u(w - 150)),
+                font=fnt(16, "semibold"), fill=ink,
+            )
+            draw.text(
+                (u(x + w - 16), u(row_y + 4)),
+                formatting.plays_label(int(genre.get("plays", 0))),
+                font=fnt(12), fill=muted, anchor="ra",
+            )
+            fraction = genre.get("plays", 0) / peak if peak else 0
+            bar_x, bar_y = x + 16, row_y + 28
+            bar_w = w - 32
+            draw.rectangle(
+                (u(bar_x), u(bar_y), u(bar_x + bar_w), u(bar_y + 4)),
+                fill=bar_bg,
+            )
+            if fraction > 0:
+                draw.rectangle(
+                    (u(bar_x), u(bar_y),
+                     u(bar_x + max(6, bar_w * fraction)), u(bar_y + 4)),
+                    fill=accent,
+                )
+        return panel_y + panel_h
+
+    def draw_months(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "LISTENING BY MONTH")
+        panel_y = y_top + 48
+        panel_h = 150
+        panel_box(x, panel_y, w, panel_h)
+        values = list(stats.get("month_plays", [0] * 12))[:12]
+        values += [0] * (12 - len(values))
+        peak = max(values or [1]) or 1
+        labels = ("J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D")
+        inner_x = x + 16
+        inner_w = w - 32
+        slot = inner_w / 12
+        baseline = panel_y + panel_h - 26
+        max_h = panel_h - 52
+        for index, value in enumerate(values):
+            bar_w = slot * 0.56
+            bar_x = inner_x + index * slot + (slot - bar_w) / 2
+            bar_h = max(3, max_h * (value / peak if peak else 0))
+            draw.rectangle(
+                (u(bar_x), u(baseline - bar_h), u(bar_x + bar_w), u(baseline)),
+                fill=accent if value else bar_bg,
+            )
+        draw.line(
+            (u(inner_x), u(baseline), u(inner_x + inner_w), u(baseline)),
+            fill=border, width=line_width(1),
+        )
+        for index, label in enumerate(labels):
+            cx = inner_x + index * slot + slot / 2
+            draw.text(
+                (u(cx), u(baseline + 6)), label, font=fnt(11, "bold"),
+                fill=faint, anchor="ma",
+            )
+        return panel_y + panel_h
+
+    def draw_hours(x: float, y_top: float, w: float) -> float:
+        section_title(x, y_top, "MOST ACTIVE HOURS")
+        panel_y = y_top + 48
+        panel_h = 150
+        panel_box(x, panel_y, w, panel_h)
+        values = list(stats.get("hour_plays", [0] * 24))[:24]
+        values += [0] * (24 - len(values))
+        peak = max(values or [1]) or 1
+        inner_x = x + 14
+        inner_w = w - 28
+        slot = inner_w / 24
+        baseline = panel_y + panel_h - 26
+        max_h = panel_h - 52
+        for index, value in enumerate(values):
+            bar_w = max(2.0, slot * 0.62)
+            bar_x = inner_x + index * slot + (slot - bar_w) / 2
+            bar_h = max(2, max_h * (value / peak if peak else 0))
+            draw.rectangle(
+                (u(bar_x), u(baseline - bar_h), u(bar_x + bar_w), u(baseline)),
+                fill=accent if value else bar_bg,
+            )
+        draw.line(
+            (u(inner_x), u(baseline), u(inner_x + inner_w), u(baseline)),
+            fill=border, width=line_width(1),
+        )
+        for index, label in ((0, "12a"), (6, "6a"), (12, "12p"), (18, "6p")):
+            cx = inner_x + index * slot + slot / 2
+            draw.text(
+                (u(cx), u(baseline + 6)), label, font=fnt(11, "bold"),
+                fill=faint, anchor="ma",
+            )
+        return panel_y + panel_h
+
+    def draw_highlights(x: float, y_top: float, w: float) -> float:
+        facts = _poster_facts(stats)[:4]
+        section_title(x, y_top, "HIGHLIGHTS")
+        panel_y = y_top + 48
+        panel_h = 34 + max(1, len(facts)) * 26
+        panel_box(x, panel_y, w, panel_h)
+        if not facts:
+            empty_row(x, panel_y, w, "No listening history.")
+            return panel_y + panel_h
+        for index, fact in enumerate(facts):
+            draw.text(
+                (u(x + 18), u(panel_y + 14 + index * 26)),
+                _fit(draw, fact, fnt(15), u(w - 36)),
+                font=fnt(15), fill=ink,
+            )
+        return panel_y + panel_h
+
+    left_drawers = [
+        ("tracks", draw_tracks),
+        ("albums", draw_albums),
+        ("months", draw_months),
+    ]
+    right_drawers = [
+        ("artists", draw_artists),
+        ("genres", draw_genres),
+        ("hours", draw_hours),
+    ]
+    left_sections = [(name, fn) for name, fn in left_drawers if enabled(name)]
+    right_sections = [(name, fn) for name, fn in right_drawers if enabled(name)]
+
+    columns_y = y + 30
+    if left_sections and right_sections:
+        gap = 36
+        column_w = (content_w - gap) / 2
+        left_x = margin
+        right_x = margin + column_w + gap
+        left_y = columns_y
+        for _name, fn in left_sections:
+            left_y = fn(left_x, left_y, column_w) + 26
+        right_y = columns_y
+        for _name, fn in right_sections:
+            right_y = fn(right_x, right_y, column_w) + 26
+        columns_y = max(left_y, right_y) - 26 + 16
+    elif left_sections or right_sections:
+        drawer_x = margin
+        drawer_w = content_w
+        for _name, fn in (left_sections or right_sections):
+            columns_y = fn(drawer_x, columns_y, drawer_w) + 26
+        columns_y = columns_y - 26 + 16
 
     if enabled("highlights"):
-        # Bottom details.
-        panel_y = y
-        draw.rectangle((margin, panel_y, width - margin, panel_y + 124),
-                       fill=panel, outline=border, width=2)
-        draw.line((width / 2, panel_y + 16, width / 2, panel_y + 108),
-                  fill=border, width=1)
-        genre = str(stats.get("top_genre") or "No genre tags")
-        draw.text((margin + 20, panel_y + 16), "TOP GENRE",
-                  font=_font(13, "bold"), fill=faint)
-        draw.text((margin + 20, panel_y + 42),
-                  _fit(draw, genre, _font(28, "bold"), 420),
-                  font=_font(28, "bold"), fill=ink)
-        busiest = stats.get("busiest_day") or {}
-        day_value = formatting.date_label(busiest.get("d")) or "\u2014"
-        draw.text((width - margin - 20, panel_y + 16), "BUSIEST DAY",
-                  font=_font(13, "bold"), fill=faint, anchor="ra")
-        draw.text((width - margin - 20, panel_y + 42), day_value,
-                  font=_font(28, "bold"), fill=ink, anchor="ra")
+        draw_highlights(margin, columns_y, content_w)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     base.save(target, "PNG", optimize=True)

@@ -124,6 +124,10 @@ ACCENT_BUTTON_PRESSED = DEFAULT_ACCENT
 ACCENT_BUTTON_TEXT = "#FFFFFF"
 BUTTON_COLOR_OVERRIDE: str | None = None
 
+# Appearance preferences controlled from Settings.
+SQUARE_ARTWORK = False
+SQUARE_BUTTONS = False
+
 # Current palette values (kept as module globals for the rest of the app).
 MODE = "light"
 for _key, _value in LIGHT.items():
@@ -271,6 +275,18 @@ def set_button_color(color: str | None) -> str:
     BUTTON_COLOR_OVERRIDE = normalise_hex(color) if color else None
     _apply_accent_globals()
     return BUTTON_COLOR_OVERRIDE or ""
+
+
+def set_square_artwork(enabled: bool) -> bool:
+    global SQUARE_ARTWORK
+    SQUARE_ARTWORK = bool(enabled)
+    return SQUARE_ARTWORK
+
+
+def set_square_buttons(enabled: bool) -> bool:
+    global SQUARE_BUTTONS
+    SQUARE_BUTTONS = bool(enabled)
+    return SQUARE_BUTTONS
 
 
 _apply_accent_globals()
@@ -523,6 +539,26 @@ def apply_ttk(root: tk.Misc) -> None:
     )
     style.map(
         "Treeview",
+        background=[("selected", SELECT)],
+        foreground=[("selected", TEXT)],
+    )
+    # The library uses its own style so its selected-row colours can be
+    # remapped when the playing track is selected, without affecting the queue.
+    style.configure(
+        "Library.Treeview",
+        background=PANEL,
+        fieldbackground=PANEL,
+        foreground=TEXT,
+        bordercolor=PANEL,
+        lightcolor=PANEL,
+        darkcolor=PANEL,
+        borderwidth=0,
+        relief="flat",
+        rowheight=26,
+        font=font(9),
+    )
+    style.map(
+        "Library.Treeview",
         background=[("selected", SELECT)],
         foreground=[("selected", TEXT)],
     )

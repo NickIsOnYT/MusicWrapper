@@ -1,4 +1,4 @@
-"""Optional system-tray icon used when the window is closed to the tray.
+"""Optional system-tray icon, shown at launch or when the window is closed.
 
 The tray runs on its own thread (pystray owns that loop).  Callers get their
 callbacks invoked from that thread, so the application should only enqueue

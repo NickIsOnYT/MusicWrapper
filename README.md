@@ -13,22 +13,32 @@ Tkinter and VLC.
 - Sort the library by artist, title, album, genre, year, date added or length.
 - Switch the library between **Details**, **Details+** and **Grid** views. Views
   and sorting are remembered between launches.
+- Choose which detail columns appear by right-clicking the library's column
+  headers; the choice is remembered. A small gap after **Time** keeps the
+  duration clear of the scrollbar.
 - Play through VLC with previous/next, seek, shuffle, repeat and volume controls.
 - Expand the player bar into a full player screen with large artwork, transport
   controls and the live play queue.
-- Switch the sidebar between folders, saved playlists and albums. Playlists
-  show cover-art grids or custom images, and can be created, renamed, deleted
-  and played from the library or the sidebar. Playlists are saved in the local
-  database.
+- Show an optional animated visualizer in the full player screen, with a small
+  button to show or hide it.
+- Switch the sidebar between folders, artists, genres, years, saved playlists and
+  albums. Playlists show cover-art grids or custom images, and can be created,
+  renamed, deleted and played from the library or the sidebar. Playlists are
+  saved in the local database.
 - Import M3U/M3U8 playlists, export a playlist or the current queue to M3U, and
   save the current queue as a library playlist.
 - Add a song to the current play queue from the library right-click menu.
-- Track listening history automatically and build a year-in-review window.
-- Export the year-in-review as a flat PNG poster.
+- Track listening history automatically and build a year-in-review window. Each
+  section notes when that year's tracking began, based on its first recorded
+  play.
+- Export the year-in-review as a flat 4K PNG poster with track and artist bars,
+  top albums and genres, monthly and hourly charts, and highlights.
 - Open Settings and Wrapped in their own windows.
 - Set a recurring counting window for each Wrapped year.
 - Show a popup when a Wrapped is ready.
-- Close the window to the system tray and reopen it from the tray icon.
+- Clear one Wrapped year or all Wrapped history from Settings, with confirmation.
+- Show the tray icon from launch (on by default), close the window to the system
+  tray, and optionally hide it there when minimized.
 - Control previous, play/pause and next from the tray menu or the taskbar
   thumbnail preview.
 - Control playback from Bluetooth headset buttons and keyboard media keys,
@@ -40,6 +50,8 @@ Tkinter and VLC.
 - Pick an accent colour with an HSV colour picker, plus a separate fill colour
   for highlighted buttons. Button text automatically switches between white and
   black for contrast.
+- Remove rounded corners from cover art and buttons separately in Settings.
+- Open the data folder or reset every piece of MusicWrapper data from Settings.
 - Inspect live Python logs in an in-app debug window (`Ctrl+Shift+L`).
 - Run without a console window using `run.bat` or `pythonw main.pyw`.
 
@@ -85,13 +97,18 @@ Use the **view** dropdown in the library toolbar to switch between:
 
 The chosen view is saved in the local database and restored next time.
 
+Right-click any column header to choose extra columns such as **Year**,
+**Track**, **Disc**, **Date added** or **Path**. The same menu can reset the
+columns to their defaults, and the selection is remembered for both table views.
+A narrow space after **Time** keeps the duration clear of the edge.
+
 ## Playlists, the queue and the player screen
 
-The dropdown above the sidebar list switches between **Folders**, **Playlists**
-and **Albums**. Pick an entry to filter the library; choose **All songs** (or
-**All albums**) to clear the filter. Right-click a folder for folder actions,
-or right-click a playlist to play it, add the current song, rename it or delete
-it.
+The dropdown above the sidebar list switches between **Folders**, **Artists**,
+**Genres**, **Years**, **Playlists** and **Albums**. Pick an entry to filter the
+library; choose **All songs**, **All artists**, **All genres**, **All years** or
+**All albums** to clear the filter. Right-click a folder for folder actions, or
+right-click a playlist to play it, add the current song, rename it or delete it.
 
 Folders show a folder icon, while **All songs** uses the library icon. Playlists
 show the first four track covers as a 2×2 grid by default. Right-click a
@@ -113,9 +130,15 @@ remove a song, save the queue as a playlist, or use **Clear previous** /
 **Clear upcoming** to trim the queue around the current track. Use **Back to
 library** or `Esc` to collapse it.
 
-The library and queue highlight the playing track with the accent colour. In
-Details+ the play badge is drawn over the cover art, so switching songs never
-shifts the row text and quiet rows have no empty gutter beside the cover.
+Enable the visualizer in **Settings > Appearance**, then use the small
+**Visualizer** button below the player screen controls to show or hide it. The
+setting and its visibility are both remembered.
+
+The library and queue highlight the playing track with the accent colour. A
+selected playing row keeps that accent instead of turning into a normal
+selection, and clicking the blank space below the list clears the selection. In
+Details+ the play badge sits in a narrow gutter to the left of the cover art, so
+switching songs never shifts the row text.
 
 Right-click a song in the library and choose **Add to queue** to append it to
 the current queue. **Play next** inserts it directly after the current track.
@@ -131,15 +154,35 @@ The separate **Button colour** box sets an explicit fill for those buttons. Pick
 any colour, or choose **Use accent** to let the fill follow the accent again.
 Button labels switch between white and black automatically for the chosen fill.
 
+The **Shapes** card has separate switches to remove rounded corners from cover
+art and from buttons. Both are off by default. The **Visualizer** card enables
+the full-player visualizer described above.
+
 Each Settings tab scrolls, so shorter windows can still reach every option.
 
-## Close to tray
+## Library settings and reset
 
-Enable **Close button hides MusicWrapper to the tray** in
-**Settings > Appearance** (requires the `pystray` package). The window then
-hides instead of exiting; click the tray icon or its **Open MusicWrapper** item
-to bring it back at its previous size and position, or choose **Quit** from the
-tray menu to exit completely.
+**Settings > Library** shows the data folder and has **Open data folder** to
+reveal it in File Explorer. It also offers **Reset all MusicWrapper data…**,
+which removes the library, folders, playlists, listening history and saved
+settings after a confirmation, returning the app to its first-run state. Music
+files on disk are never touched.
+
+## System tray
+
+**Show the tray icon as soon as MusicWrapper starts** is on by default in
+**Settings > Appearance** (requires the `pystray` package), so the tray icon is
+available without closing the window first. Turn it off to keep the tray icon
+hidden until the window is actually closed to the tray; **Quit** in the tray
+menu always exits completely.
+
+Enable **Close button hides MusicWrapper to the tray** in the same tab. The
+window then hides instead of exiting; click the tray icon or its **Open
+MusicWrapper** item to bring it back at its previous size and position, or
+choose **Quit** from the tray menu to exit completely.
+
+**Minimize button hides MusicWrapper to the tray** does the same for the
+minimize button. Both options are off by default.
 
 The tray menu also has **Previous**, **Play/Pause** and **Next** entries, so
 playback can be controlled while the main window is hidden.
@@ -147,8 +190,8 @@ playback can be controlled while the main window is hidden.
 The same tab has **Always open the main window maximized**, which fills the
 screen whenever MusicWrapper starts, and **Show previous, play/pause and next
 in the taskbar preview**, which adds those buttons to the thumbnail shown when
-you hover over MusicWrapper's taskbar button. The taskbar controls can be
-turned off there if you prefer a plain preview.
+you hover over MusicWrapper's taskbar button. Turn the taskbar controls off for
+a plain preview; the empty button strip is removed with them.
 
 **Only allow one copy of MusicWrapper at a time** is on by default. When it is
 enabled, launching MusicWrapper again (including from `run.bat`) brings the
@@ -188,9 +231,16 @@ Settings are saved automatically. Open the year-in-review itself from
   slider. The fields can still be typed directly.
 - **Ready notification** shows a popup during the week after a Wrapped is
   ready. The popup can open that year in a new Wrapped window.
+- **Wrapped data** can clear the selected year's listening history or every
+  year's history. Both actions ask for confirmation and do not change your music
+  files or library.
+- Each section notes the date tracking began for that year, taken from its first
+  recorded play.
 - Dates use `MM-DD` and times use 24-hour `HH:MM` in local time. A window such
   as `12-01` to `11-30` counts December with the following Wrapped year.
-- The poster matches the current light or dark theme and has no watermark.
+- The poster matches the current light or dark theme, has no watermark, and is
+  exported at 4K (2160 × 3840) with track and artist bars, top albums and
+  genres, monthly and hourly charts, and highlights.
 
 ## Project layout
 
@@ -208,7 +258,7 @@ Settings are saved automatically. Open the year-in-review itself from
 | `musicwrapper/player.py` | VLC playback and listening tracking |
 | `musicwrapper/single_instance.py` | Windows single-instance guard and activation |
 | `musicwrapper/media_keys.py` | Global Bluetooth-headset and keyboard media keys |
-| `musicwrapper/tray.py` | Optional system-tray icon for close-to-tray |
+| `musicwrapper/tray.py` | Optional system-tray icon at launch or on close |
 | `musicwrapper/thumbar.py` | Windows taskbar thumbnail playback buttons |
 | `musicwrapper/theme.py` | Light/dark palettes and ttk styles |
 | `musicwrapper/icons.py` | Line-art interface icons drawn with Pillow |

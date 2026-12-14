@@ -1,6 +1,7 @@
 """Full-size now-playing screen with transport controls and the play queue."""
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
@@ -34,12 +35,25 @@ class PlayerScreen(ttk.Frame):
         self._queue_signature: Any = None
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
         self._art_photo: ImageTk.PhotoImage | None = None
+        self._position = 0
+        self._playing = False
+        self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
+        self._viz_visible = self._setting_flag("visualizer_visible", "0")
+        self._viz_after: str | None = None
+        self._viz_phase = 0.0
         self._build()
         self.refresh_queue(force=True)
         self.set_track(None)
         self.set_volume(80)
         self.set_shuffle(False)
         self.set_repeat("off")
+        self.refresh_visualizer_controls()
+
+    def _setting_flag(self, key: str, default: str) -> bool:
+        try:
+            return (self.app.db.get_setting(key, default) or default) == "1"
+        except Exception:
+            return default == "1"
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
@@ -167,6 +181,24 @@ class PlayerScreen(ttk.Frame):
         for widget in (self.volume, self.volume_label, self.mute_button):
             widget.bind("<Button-3>", self._reset_volume)
             widget.bind("<Button-2>", self._reset_volume)
+
+        card.grid_rowconfigure(7, weight=1)
+        self.viz_frame = ttk.Frame(card, style="Card.TFrame")
+        self.viz_frame.grid(row=7, column=0, sticky="sew", pady=(14, 0))
+        self.viz_frame.grid_columnconfigure(0, weight=1)
+        self.viz_frame.grid_rowconfigure(0, weight=1)
+        self.viz_canvas = tk.Canvas(
+            self.viz_frame, height=84, bg=theme.PANEL_ALT, bd=0,
+            highlightthickness=1, highlightbackground=theme.BORDER_SOFT,
+        )
+        self.viz_canvas.grid(row=0, column=0, sticky="nsew")
+        self.viz_canvas.bind("<Configure>", lambda _e: self._draw_visualizer())
+        self.viz_toggle_button = RoundButton(
+            self.viz_frame, text="Visualizer",
+            icon=self._icon("music", 14), command=self._toggle_visualizer,
+            kind="normal", surface=theme.PANEL, radius=8,
+        )
+        self.viz_toggle_button.grid(row=1, column=0, pady=(8, 0))
 
     def _build_queue(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=18)
@@ -303,9 +335,12 @@ class PlayerScreen(ttk.Frame):
         self.refresh_queue(force=True)
 
     def set_playing(self, playing: bool) -> None:
+        self._playing = bool(playing)
         self.play_button.set_icon(
             self._icon("pause" if playing else "play", 32)
         )
+        if self._viz_visible:
+            self._schedule_visualizer()
 
     def set_volume(self, volume: int, update_player: bool = True) -> None:
         self._updating_volume = True
@@ -341,6 +376,7 @@ class PlayerScreen(ttk.Frame):
 
     def update_progress(self, position: int, length: int) -> None:
         self._length = length
+        self._position = max(0, int(position))
         if self._dragging:
             return
         self._updating_seek = True
@@ -350,6 +386,105 @@ class PlayerScreen(ttk.Frame):
             self._updating_seek = False
         self.elapsed_label.configure(text=formatting.duration(position / 1000))
         self.total_label.configure(text=formatting.duration(length / 1000))
+
+    # ------------------------------------------------------------------ visualizer
+    def refresh_visualizer_controls(self) -> None:
+        self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
+        self._viz_visible = self._setting_flag("visualizer_visible", "0")
+        if not hasattr(self, "viz_frame"):
+            return
+        if not self._viz_enabled:
+            self._viz_visible = False
+            self.viz_frame.grid_remove()
+            self._stop_visualizer()
+            return
+        self.viz_frame.grid()
+        self._sync_visualizer_widgets()
+
+    def set_visualizer_visible(self, visible: bool) -> None:
+        self._viz_visible = bool(visible) and self._viz_enabled
+        if hasattr(self, "viz_frame"):
+            self._sync_visualizer_widgets()
+
+    def _sync_visualizer_widgets(self) -> None:
+        if not hasattr(self, "viz_toggle_button"):
+            return
+        self.viz_toggle_button.configure(
+            text="Hide visualizer" if self._viz_visible else "Show visualizer"
+        )
+        if self._viz_visible:
+            self.viz_canvas.grid()
+            self._schedule_visualizer()
+        else:
+            self.viz_canvas.grid_remove()
+            self._stop_visualizer()
+
+    def _toggle_visualizer(self) -> None:
+        self.app.set_visualizer_visible(not self._viz_visible)
+
+    def pause_visualizer(self) -> None:
+        self._stop_visualizer()
+
+    def resume_visualizer(self) -> None:
+        if self._viz_visible:
+            self._schedule_visualizer()
+
+    def _stop_visualizer(self) -> None:
+        if self._viz_after is not None:
+            try:
+                self.after_cancel(self._viz_after)
+            except tk.TclError:
+                pass
+            self._viz_after = None
+
+    def _schedule_visualizer(self) -> None:
+        if not self._viz_visible or self._viz_after is not None:
+            return
+        try:
+            self._viz_after = self.after(60, self._animate_visualizer)
+        except tk.TclError:
+            self._viz_after = None
+
+    def _animate_visualizer(self) -> None:
+        self._viz_after = None
+        if not self._viz_visible:
+            return
+        if self._playing:
+            self._viz_phase += 0.24
+        self._draw_visualizer()
+        self._schedule_visualizer()
+
+    def _draw_visualizer(self) -> None:
+        if not hasattr(self, "viz_canvas"):
+            return
+        canvas = self.viz_canvas
+        width = max(1, canvas.winfo_width())
+        height = max(1, canvas.winfo_height())
+        canvas.delete("all")
+        if width <= 2 or height <= 2:
+            return
+        count = max(12, min(64, width // 13))
+        gap = 3
+        bar_width = max(2, (width - gap * (count + 1)) / count)
+        centre = height / 2
+        base = theme.mix(theme.ACCENT, theme.PANEL_ALT, 0.15)
+        accent = theme.ACCENT
+        energy = 1.0 if self._playing else 0.22
+        for index in range(count):
+            phase = self._viz_phase + index * 0.55
+            wave = (
+                math.sin(phase) * 0.45
+                + math.sin(phase * 1.7 + 0.9) * 0.30
+                + math.sin(phase * 0.43 + 2.1) * 0.25
+            )
+            level = 0.12 + abs(wave) * 0.82 * energy
+            span = max(4.0, (height - 12) * min(1.0, level))
+            left = gap + index * (bar_width + gap)
+            right = left + bar_width
+            canvas.create_rectangle(
+                left, centre - span / 2, right, centre + span / 2,
+                fill=accent if index % 5 == 0 else base, outline="",
+            )
 
     def set_error(self, message: str) -> None:
         self.title_label.configure(text="Playback unavailable")

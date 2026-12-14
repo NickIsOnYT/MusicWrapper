@@ -194,9 +194,10 @@ class WrappedView(ttk.Frame):
         settings = wrapped_config.load(self.app.db)
         components = self._components = settings.components
         self.save_button.state(["!disabled"])
+        note = self._tracking_note(stats)
 
         if components.get("summary", True):
-            self._render_hero(stats)
+            self._render_hero(stats, note)
 
         if components.get("stats", True):
             strip = ttk.Frame(self.body, style="TFrame")
@@ -215,22 +216,29 @@ class WrappedView(ttk.Frame):
                             padx=(0 if index == 0 else 5,
                                   0 if index == 3 else 5))
                 self._stat_card(holder, caption, value)
+            if note:
+                ttk.Label(
+                    self.body, text=note, style="Muted.TLabel",
+                    font=theme.font(8),
+                ).pack(anchor="w", pady=(0, 12))
 
         self._render_pair([
             render for key, render in (
-                ("artists", self._render_artists),
-                ("tracks", self._render_tracks),
+                ("artists", lambda p: self._render_artists(p, note)),
+                ("tracks", lambda p: self._render_tracks(p, note)),
             ) if components.get(key, True)
         ])
         self._render_pair([
             render for key, render in (
-                ("albums", self._render_albums),
-                ("genres", self._render_genres),
+                ("albums", lambda p: self._render_albums(p, note)),
+                ("genres", lambda p: self._render_genres(p, note)),
             ) if components.get(key, True)
         ])
 
         if components.get("months", True):
-            month_card, month_body = self._card(self.body, "Listening by month")
+            month_card, month_body = self._card(
+                self.body, "Listening by month", note
+            )
             month_card.pack(fill="x", pady=(0, 12))
             month_chart = MonthChart(month_body, height=180)
             month_chart.pack(fill="x")
@@ -238,8 +246,8 @@ class WrappedView(ttk.Frame):
 
         self._render_pair([
             render for key, render in (
-                ("hours", self._render_hours),
-                ("highlights", self._render_facts),
+                ("hours", lambda p: self._render_hours(p, note)),
+                ("highlights", lambda p: self._render_facts(p, note)),
             ) if components.get(key, True)
         ], pady=(0, 0))
 
@@ -265,17 +273,17 @@ class WrappedView(ttk.Frame):
                       0 if index == count - 1 else 6),
             )
 
-    def _render_hours(self, parent: tk.Misc) -> ttk.Frame:
+    def _render_hours(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
-        card, body = self._card(parent, "Most active hours")
+        card, body = self._card(parent, "Most active hours", note)
         chart = HourChart(body, height=128)
         chart.pack(fill="x")
         chart.set_data(stats.get("hour_plays", [0] * 24))
         return card
 
-    def _render_facts(self, parent: tk.Misc) -> ttk.Frame:
+    def _render_facts(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
-        card, body = self._card(parent, "Highlights")
+        card, body = self._card(parent, "Highlights", note)
         for fact in self._facts(stats)[:5]:
             row = ttk.Frame(body, style="Card.TFrame")
             row.pack(fill="x", pady=3)
@@ -300,7 +308,7 @@ class WrappedView(ttk.Frame):
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
-    def _render_hero(self, stats: dict[str, Any]) -> None:
+    def _render_hero(self, stats: dict[str, Any], note: str = "") -> None:
         card = ttk.Frame(self.body, style="Outlined.TFrame", padding=(18, 16))
         card.pack(fill="x", pady=(0, 12))
         card.columnconfigure(0, weight=1)
@@ -325,6 +333,9 @@ class WrappedView(ttk.Frame):
         if stats.get("top_genre"):
             ttk.Label(left, text=f"Top genre: {stats['top_genre']}",
                       style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
+        if note:
+            ttk.Label(left, text=note, style="CardMuted.TLabel",
+                      font=theme.font(8)).pack(anchor="w", pady=(4, 0))
 
         logo = artwork.logo_photo(64, theme.PANEL)
         if logo is not None:
@@ -333,7 +344,7 @@ class WrappedView(ttk.Frame):
                 row=0, column=1, sticky="ne", padx=(16, 0)
             )
 
-    def _render_artists(self, parent: tk.Misc) -> None:
+    def _render_artists(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
         artists = stats.get("top_artists", [])[:5]
         peak = max([a.get("plays", 0) for a in artists] or [1])
@@ -349,12 +360,12 @@ class WrappedView(ttk.Frame):
             for artist in artists
         ]
         return self._ranked_card(
-            parent, "Top artists", "", items,
+            parent, "Top artists", note, items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
             empty_text="No artist data.",
         )
 
-    def _render_tracks(self, parent: tk.Misc) -> None:
+    def _render_tracks(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
         tracks = stats.get("top_tracks", [])[:5]
         peak = max([t.get("plays", 0) for t in tracks] or [1])
@@ -371,12 +382,12 @@ class WrappedView(ttk.Frame):
             for track in tracks
         ]
         return self._ranked_card(
-            parent, "Top tracks", "", items, art=True,
+            parent, "Top tracks", note, items, art=True,
             on_select=lambda item: self.app.play_track_id(int(item["id"])),
             empty_text="No track history.",
         )
 
-    def _render_albums(self, parent: tk.Misc) -> None:
+    def _render_albums(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
         albums = stats.get("top_albums", [])[:5]
         peak = max([a.get("plays", 0) for a in albums] or [1])
@@ -392,12 +403,12 @@ class WrappedView(ttk.Frame):
             for album in albums
         ]
         return self._ranked_card(
-            parent, "Top albums", "", items, art=True,
+            parent, "Top albums", note, items, art=True,
             on_select=lambda item: self.app.filter_library_by(item.get("album", "")),
             empty_text="No album data.",
         )
 
-    def _render_genres(self, parent: tk.Misc) -> None:
+    def _render_genres(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
         stats = self._stats or {}
         genres = stats.get("top_genres", [])[:5]
         peak = max([g.get("plays", 0) for g in genres] or [1])
@@ -412,10 +423,25 @@ class WrappedView(ttk.Frame):
             for genre in genres
         ]
         return self._ranked_card(
-            parent, "Top genres", "", items,
+            parent, "Top genres", note, items,
             on_select=lambda item: self.app.filter_library_by(item.get("name", "")),
             empty_text="No genre data.",
         )
+
+    def _tracking_note(self, stats: dict[str, Any]) -> str:
+        """Describe when this year's listening data starts.
+
+        The date comes from the earliest play inside the selected year's
+        counting window, so an old Wrapped never claims tracking began today.
+        """
+        first = stats.get("first_play")
+        if not first:
+            return ""
+        try:
+            when = datetime.fromtimestamp(float(first["started_at"]))
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            return ""
+        return f"Tracking began {when.strftime('%B')} {when.day}"
 
     def _facts(self, stats: dict[str, Any]) -> list[str]:
         facts: list[str] = []

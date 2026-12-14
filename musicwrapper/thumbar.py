@@ -23,7 +23,6 @@ THB_ICON = 0x00000002
 THB_TOOLTIP = 0x00000004
 THB_FLAGS = 0x00000008
 THBF_ENABLED = 0x00000000
-THBF_HIDDEN = 0x00000008
 
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x00000010
@@ -238,6 +237,8 @@ class ThumbarButtons:
         """Add the buttons (or re-add them after Explorer restarts)."""
         if self._taskbar is None or not self._hwnd or not self._icons:
             return
+        if not self._visible:
+            return
         if self._added:
             self._update_play_button()
             return
@@ -257,15 +258,30 @@ class ThumbarButtons:
 
     def set_visible(self, visible: bool) -> None:
         """Show or hide the buttons without destroying the window subclass."""
-        self._visible = bool(visible)
-        if not self._added or self._taskbar is None:
+        visible = bool(visible)
+        if visible == self._visible:
+            if visible:
+                self.ensure()
             return
+        self._visible = visible
+        if self._taskbar is None or not self._hwnd:
+            return
+        if visible:
+            self.ensure()
+            return
+        # THBF_HIDDEN alone leaves an empty slot in the thumbnail, so the gap
+        # would remain. Recreating the taskbar tab drops the whole thumbnail
+        # toolbar, and the buttons are added again when re-enabled.
+        self._recreate_taskbar_tab()
+
+    def _recreate_taskbar_tab(self) -> None:
+        """Drop and restore the taskbar button so the empty toolbar disappears."""
         try:
-            buttons = self._visibility_buttons()
-            array = (THUMBBUTTON * len(buttons))(*buttons)
-            self._taskbar.ThumbBarUpdateButtons(self._hwnd, len(buttons), array)
+            self._taskbar.DeleteTab(self._hwnd)
+            self._taskbar.AddTab(self._hwnd)
         except Exception:
-            log.debug("Could not change taskbar button visibility", exc_info=True)
+            log.debug("Could not recreate the taskbar tab", exc_info=True)
+        self._added = False
 
     def stop(self) -> None:
         self._release()
@@ -278,19 +294,8 @@ class ThumbarButtons:
         button.iBitmap = 0
         button.hIcon = self._icons[icon]
         button.szTip = tip
-        button.dwFlags = THBF_ENABLED if self._visible else THBF_HIDDEN
+        button.dwFlags = THBF_ENABLED
         return button
-
-    def _visibility_buttons(self) -> list[THUMBBUTTON]:
-        flags = THBF_ENABLED if self._visible else THBF_HIDDEN
-        buttons: list[THUMBBUTTON] = []
-        for button_id in (1, 2, 3):
-            button = THUMBBUTTON()
-            button.dwMask = THB_FLAGS
-            button.iId = button_id
-            button.dwFlags = flags
-            buttons.append(button)
-        return buttons
 
     def _buttons(self) -> list[THUMBBUTTON]:
         return [
@@ -303,7 +308,7 @@ class ThumbarButtons:
         ]
 
     def _update_play_button(self) -> None:
-        if not self._added or self._taskbar is None:
+        if not self._added or not self._visible or self._taskbar is None:
             return
         try:
             button = self._button(

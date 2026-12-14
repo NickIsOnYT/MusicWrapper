@@ -10,8 +10,15 @@ from typing import Any
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
 
-MODE_LABELS = ("Folders", "Playlists", "Albums")
-MODE_KEYS = {"Folders": "folders", "Playlists": "playlists", "Albums": "albums"}
+MODE_LABELS = ("Folders", "Artists", "Genres", "Years", "Playlists", "Albums")
+MODE_KEYS = {
+    "Folders": "folders",
+    "Artists": "artists",
+    "Genres": "genres",
+    "Years": "years",
+    "Playlists": "playlists",
+    "Albums": "albums",
+}
 MODE_NAMES = {value: label for label, value in MODE_KEYS.items()}
 
 
@@ -25,6 +32,9 @@ class Sidebar(tk.Frame):
         self._folders: list[dict[str, Any]] = []
         self._playlists: list[dict[str, Any]] = []
         self._albums: list[dict[str, Any]] = []
+        self._artists: list[dict[str, Any]] = []
+        self._genres: list[dict[str, Any]] = []
+        self._years: list[dict[str, Any]] = []
         self._values: list[Any] = []
         self._row_images: list[Any] = []
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
@@ -135,6 +145,21 @@ class Sidebar(tk.Frame):
         if self._mode == "albums":
             self._render_list()
 
+    def refresh_artists(self, artists: list[dict[str, Any]]) -> None:
+        self._artists = list(artists)
+        if self._mode == "artists":
+            self._render_list()
+
+    def refresh_genres(self, genres: list[dict[str, Any]]) -> None:
+        self._genres = list(genres)
+        if self._mode == "genres":
+            self._render_list()
+
+    def refresh_years(self, years: list[dict[str, Any]]) -> None:
+        self._years = list(years)
+        if self._mode == "years":
+            self._render_list()
+
     def refresh_stats(self, stats: dict[str, Any]) -> None:
         tracks = int(stats.get("tracks", 0))
         if tracks <= 0:
@@ -165,6 +190,32 @@ class Sidebar(tk.Frame):
                 if current is not None and value == current:
                     target = index
                     break
+        elif self._mode == "artists":
+            current = getattr(self.app, "artist_filter", None)
+            if current:
+                key = str(current).casefold()
+                for index, value in enumerate(self._values):
+                    if value is not None and str(value).casefold() == key:
+                        target = index
+                        break
+        elif self._mode == "genres":
+            current = getattr(self.app, "genre_filter", None)
+            if current:
+                key = str(current).casefold()
+                for index, value in enumerate(self._values):
+                    if value is not None and str(value).casefold() == key:
+                        target = index
+                        break
+        elif self._mode == "years":
+            current = getattr(self.app, "year_filter", None)
+            for index, value in enumerate(self._values):
+                if current is not None and value is not None:
+                    try:
+                        if int(value) == int(current):
+                            target = index
+                            break
+                    except (TypeError, ValueError):
+                        continue
         else:
             current = getattr(self.app, "album_filter", None)
             if current:
@@ -239,6 +290,46 @@ class Sidebar(tk.Frame):
             items.append((name, name, album.get("art_key")))
         return items
 
+    def _artist_items(self) -> list[tuple[Any, str, Any]]:
+        items: list[tuple[Any, str, Any]] = [(None, "All artists", "artist")]
+        seen: set[str] = set()
+        for artist in self._artists:
+            name = str(artist.get("name") or "").strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((name, name, "artist"))
+        return items
+
+    def _genre_items(self) -> list[tuple[Any, str, Any]]:
+        items: list[tuple[Any, str, Any]] = [(None, "All genres", "genre")]
+        seen: set[str] = set()
+        for genre in self._genres:
+            name = str(genre.get("name") or "").strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append((name, name, "genre"))
+        return items
+
+    def _year_items(self) -> list[tuple[Any, str, Any]]:
+        items: list[tuple[Any, str, Any]] = [(None, "All years", "calendar")]
+        for entry in self._years:
+            try:
+                value = int(entry.get("year"))
+            except (TypeError, ValueError):
+                continue
+            if value <= 0:
+                continue
+            items.append((value, str(value), "calendar"))
+        return items
+
     def _playlist_cover_bytes(self, playlist: dict[str, Any]) -> bytes | None:
         playlist_id = int(playlist["id"])
         updated = float(playlist.get("updated_at") or 0)
@@ -258,6 +349,8 @@ class Sidebar(tk.Frame):
         size = 34
         if self._mode == "folders":
             return icons.photo(self.item_list, payload or "folder", size, theme.ICON)
+        if self._mode in {"artists", "genres", "years"}:
+            return icons.photo(self.item_list, payload or "music", size, theme.ICON)
         if self._mode == "albums":
             if value is None:
                 return icons.photo(self.item_list, "library", size, theme.ICON)
@@ -276,6 +369,12 @@ class Sidebar(tk.Frame):
             items = self._playlist_items()
         elif self._mode == "albums":
             items = self._album_items()
+        elif self._mode == "artists":
+            items = self._artist_items()
+        elif self._mode == "genres":
+            items = self._genre_items()
+        elif self._mode == "years":
+            items = self._year_items()
         else:
             items = self._folder_items()
         self._values = [value for value, _label, _payload in items]
@@ -322,6 +421,22 @@ class Sidebar(tk.Frame):
             if value == getattr(self.app, "album_filter", None):
                 return
             self.app.set_album_filter(value)
+        elif self._mode == "artists":
+            if value == getattr(self.app, "artist_filter", None):
+                return
+            self.app.set_artist_filter(value)
+        elif self._mode == "genres":
+            if value == getattr(self.app, "genre_filter", None):
+                return
+            self.app.set_genre_filter(value)
+        elif self._mode == "years":
+            try:
+                current = int(self.app.year_filter) if self.app.year_filter else None
+            except (TypeError, ValueError):
+                current = None
+            if value == current:
+                return
+            self.app.set_year_filter(value)
         else:
             if value == getattr(self.app, "folder_filter", None):
                 return

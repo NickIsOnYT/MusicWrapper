@@ -13,7 +13,7 @@ from ..ui_controls import RoundButton
 
 class PlayerBar(ttk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
-        super().__init__(master, style="Panel.TFrame", height=96)
+        super().__init__(master, style="Panel.TFrame", height=124)
         self.app = app
         self.grid_propagate(False)
         self.columnconfigure(0, minsize=280, weight=0)
@@ -52,15 +52,18 @@ class PlayerBar(ttk.Frame):
         meta.grid(row=0, column=1, rowspan=3, sticky="ew", padx=(12, 0))
         self.title_label = ttk.Label(
             meta, text="Nothing playing", style="Panel.TLabel",
-            font=theme.font(10, "bold"), width=30, anchor="w",
+            font=theme.font(10, "bold"), wraplength=180, justify="left",
+            anchor="w",
         )
         self.title_label.pack(anchor="w", fill="x")
         self.artist_label = ttk.Label(
-            meta, text="", style="PanelMuted.TLabel", width=34, anchor="w",
+            meta, text="", style="PanelMuted.TLabel", wraplength=180,
+            justify="left", anchor="w",
         )
         self.artist_label.pack(anchor="w", fill="x", pady=(2, 0))
         self.album_label = ttk.Label(
-            meta, text="", style="PanelMuted.TLabel", width=34, anchor="w",
+            meta, text="", style="PanelMuted.TLabel", wraplength=180,
+            justify="left", anchor="w",
         )
         self.album_label.pack(anchor="w", fill="x")
 

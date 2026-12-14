@@ -95,35 +95,68 @@ def rounded(image: Image.Image, radius: int, background: str) -> Image.Image:
     return base
 
 
+def rounded_transparent(image: Image.Image, radius: int) -> Image.Image:
+    """Round the corners of an RGBA image, leaving the outside transparent.
+
+    Transparent corners let the current row/tile background show through, so a
+    selected row never reveals triangular patches of an older background.
+    """
+    image = image.convert("RGBA")
+    width, height = image.size
+    radius = max(0, min(int(radius), width // 2, height // 2))
+    if radius <= 0:
+        return image
+    mask = Image.new("L", (width, height), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=255)
+    image.putalpha(mask)
+    return image
+
+
+def radius_for(size: int, factor: float = 0.12) -> int:
+    """Corner radius for cover art, honouring the square-artwork setting."""
+    if theme.SQUARE_ARTWORK:
+        return 0
+    return max(3, round(int(size) * factor))
+
+
+def clear_caches() -> None:
+    _ART_CACHE.clear()
+    _UNKNOWN_CACHE.clear()
+
+
 def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoImage:
     size = max(1, int(size))
     background = _widget_bg(parent) or theme.SURFACE_3
     image = load_art(art_key, size)
     if image is None:
         image = placeholder(size, background)
-    image = rounded(image, max(3, round(size * 0.12)), background)
+    image = rounded_transparent(image, radius_for(size, 0.12))
     return ImageTk.PhotoImage(image)
 
 
 def row_cover_photo(art_key: str | None, size: int, parent: Any,
-                    background: str, playing: bool = False) -> ImageTk.PhotoImage:
-    """Cover art with an optional play badge drawn over its left edge.
+                    background: str, playing: bool = False,
+                    gutter: int = 0) -> ImageTk.PhotoImage:
+    """Cover art with an optional play badge beside its left edge.
 
-    The image is always exactly ``size`` wide, so the row text does not move
-    when playback changes, and rows that are not playing have no empty gutter
-    reserved for the arrow.
+    ``gutter`` reserves a transparent strip to the left of the artwork. The
+    badge is drawn inside that strip, so it never covers the cover itself, and
+    rows that are not playing keep the same alignment with no visible badge.
     """
     size = max(1, int(size))
+    gutter = max(0, int(gutter))
     image = load_art(art_key, size)
     if image is None:
         image = placeholder(size, background)
-    image = rounded(image, max(3, round(size * 0.12)), background)
+    cover = rounded_transparent(image, radius_for(size, 0.12))
+    canvas = Image.new("RGBA", (size + gutter, size), (0, 0, 0, 0))
+    canvas.alpha_composite(cover, (gutter, 0))
     if playing:
-        image = image.convert("RGBA")
-        diameter = max(12, round(size * 0.42))
-        left = 1
+        diameter = max(12, min(max(12, gutter), round(size * 0.48)))
+        left = max(0, (gutter - diameter) // 2)
         top = (size - diameter) // 2
-        overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+        overlay = Image.new("RGBA", (size + gutter, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         draw.ellipse(
             (left, top, left + diameter - 1, top + diameter - 1),
@@ -138,8 +171,8 @@ def row_cover_photo(art_key: str | None, size: int, parent: Any,
             (left + (diameter - arrow.width) // 2,
              top + (diameter - arrow.height) // 2),
         )
-        image = Image.alpha_composite(image, overlay).convert("RGB")
-    return ImageTk.PhotoImage(image, master=parent)
+        canvas = Image.alpha_composite(canvas, overlay)
+    return ImageTk.PhotoImage(canvas, master=parent)
 
 
 def cover_from_bytes(data: bytes | None, size: int,
@@ -154,7 +187,7 @@ def cover_from_bytes(data: bytes | None, size: int,
             image = ImageOps.fit(image.convert("RGB"), (size, size), Image.LANCZOS)
     except Exception:
         return None
-    return rounded(image, max(3, round(size * 0.11)), background)
+    return rounded(image, radius_for(size, 0.11), background)
 
 
 def read_cover_file(path: str | Path, size: int = 384) -> bytes | None:
@@ -183,7 +216,7 @@ def playlist_cover(art_keys: list[str | None] | None, custom: bytes | None,
         canvas = Image.new("RGB", (size, size), theme.SURFACE_3)
         icon = icons.render("playlist", max(10, size // 2), theme.MUTED)
         canvas.paste(icon, ((size - icon.width) // 2, (size - icon.height) // 2), icon)
-        return rounded(canvas, max(3, size // 10), background)
+        return rounded(canvas, radius_for(size, 0.10), background)
 
     gap = max(1, size // 16)
     cell = max(1, (size - gap) // 2)
@@ -194,9 +227,9 @@ def playlist_cover(art_keys: list[str | None] | None, custom: bytes | None,
         if art is None:
             art = Image.new("RGB", (cell, cell), theme.SURFACE_3)
         else:
-            art = rounded(art, max(2, cell // 10), background)
+            art = rounded(art, radius_for(cell, 0.10), background)
         canvas.paste(art, position)
-    return rounded(canvas, max(3, size // 10), background)
+    return rounded(canvas, radius_for(size, 0.10), background)
 
 
 def playlist_cover_photo(art_keys: list[str | None] | None, custom: bytes | None,

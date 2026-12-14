@@ -106,9 +106,15 @@ class RoundButton(tk.Canvas):
         if width <= 2 or height <= 2:
             return
         fill, border, foreground = self._colors()
-        radius = min(self._radius, (width - 2) / 2, (height - 2) / 2)
-        points = self._round_points(1, 1, width - 1, height - 1, radius)
-        self.create_polygon(points, fill=fill, outline=border, width=1)
+        radius = 0 if theme.SQUARE_BUTTONS else min(
+            self._radius, (width - 2) / 2, (height - 2) / 2
+        )
+        if radius <= 0:
+            self.create_rectangle(1, 1, width - 1, height - 1, fill=fill,
+                                  outline=border, width=1)
+        else:
+            points = self._round_points(1, 1, width - 1, height - 1, radius)
+            self.create_polygon(points, fill=fill, outline=border, width=1)
 
         text_w = self._font.measure(self._text) if self._text else 0
         icon_w = self._icon.width() if self._icon is not None else 0

@@ -10,6 +10,7 @@ from .. import config, icons, media_keys, single_instance, theme, wrapped_config
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
+from ..ui_dialogs import ask_confirm
 from ..ui_pickers import ColorPickerPopup, DatePickerPopup, TimePickerPopup
 
 
@@ -83,6 +84,15 @@ class SettingsView(ttk.Frame):
             value=self._taskbar_controls_enabled()
         )
         self.close_to_tray = tk.BooleanVar(value=self._close_to_tray_enabled())
+        self.minimize_to_tray = tk.BooleanVar(
+            value=self._minimize_to_tray_enabled()
+        )
+        self.tray_always = tk.BooleanVar(value=self._tray_always_enabled())
+        self.square_artwork = tk.BooleanVar(value=theme.SQUARE_ARTWORK)
+        self.square_buttons = tk.BooleanVar(value=theme.SQUARE_BUTTONS)
+        self.visualizer_enabled = tk.BooleanVar(
+            value=self._visualizer_enabled()
+        )
         self.single_instance = tk.BooleanVar(
             value=self._single_instance_enabled()
         )
@@ -263,6 +273,32 @@ class SettingsView(ttk.Frame):
                 kind="normal", surface=theme.PANEL, radius=8,
             ).pack(side="left", padx=(6, 0))
 
+        shapes = self._card(tab, "Shapes")
+        ttk.Checkbutton(
+            shapes, text="Square cover art (remove rounded corners)",
+            variable=self.square_artwork, style="Settings.TCheckbutton",
+            command=self._toggle_square_artwork,
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            shapes, text="Square buttons (remove rounded corners)",
+            variable=self.square_buttons, style="Settings.TCheckbutton",
+            command=self._toggle_square_buttons,
+        ).pack(anchor="w", pady=(8, 0))
+
+        visualizer = self._card(tab, "Visualizer")
+        ttk.Checkbutton(
+            visualizer,
+            text="Enable the visualizer in the fullscreen player",
+            variable=self.visualizer_enabled, style="Settings.TCheckbutton",
+            command=self._toggle_visualizer,
+        ).pack(anchor="w")
+        ttk.Label(
+            visualizer,
+            text="A small button in the fullscreen player shows or hides it. "
+                 "The choice is remembered.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
         window = self._card(tab, "Window")
         ttk.Checkbutton(
             window, text="Always open the main window maximized",
@@ -313,19 +349,39 @@ class SettingsView(ttk.Frame):
             ).pack(anchor="w", pady=(2, 0))
 
         tray = self._card(tab, "System tray")
+        always_check = ttk.Checkbutton(
+            tray, text="Show the tray icon as soon as MusicWrapper starts",
+            variable=self.tray_always, style="Settings.TCheckbutton",
+            command=self._toggle_tray_always,
+        )
+        always_check.pack(anchor="w")
+        if self._tray_available:
+            ttk.Label(
+                tray, text="The icon stays visible while the app is running.",
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(2, 10))
+
         check = ttk.Checkbutton(
             tray, text="Close button hides MusicWrapper to the tray",
             variable=self.close_to_tray, style="Settings.TCheckbutton",
             command=self._toggle_close_to_tray,
         )
-        check.pack(anchor="w")
+        check.pack(anchor="w", pady=(10, 0))
+        minimize_check = ttk.Checkbutton(
+            tray, text="Minimize button hides MusicWrapper to the tray",
+            variable=self.minimize_to_tray, style="Settings.TCheckbutton",
+            command=self._toggle_minimize_to_tray,
+        )
+        minimize_check.pack(anchor="w", pady=(8, 0))
         if self._tray_available:
             ttk.Label(
                 tray, text="Click the tray icon to reopen it.",
                 style="CardMuted.TLabel",
             ).pack(anchor="w", pady=(2, 0))
         else:
+            always_check.state(["disabled"])
             check.state(["disabled"])
+            minimize_check.state(["disabled"])
             ttk.Label(
                 tray, text="The system tray needs the pystray package. "
                            "Install it with: pip install pystray",
@@ -355,6 +411,31 @@ class SettingsView(ttk.Frame):
             surface=theme.PANEL, radius=8,
         )
         rescan.pack(side="left")
+        RoundButton(
+            buttons, text="Open data folder",
+            icon=icons.photo(buttons, "folder", 14, theme.ICON),
+            command=self.app.open_data_folder, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(6, 0))
+
+        reset = self._card(
+            tab, "Factory reset",
+            "Remove every song, folder, playlist, listening history and saved "
+            "setting, and return MusicWrapper to its first-run state.",
+        )
+        ttk.Label(
+            reset,
+            text="This cannot be undone. Your music files themselves are not "
+                 "touched.",
+            style="CardMuted.TLabel", foreground=theme.RED,
+            wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+        RoundButton(
+            reset, text="Reset all MusicWrapper data\u2026",
+            icon=icons.photo(reset, "trash", 14, theme.RED),
+            command=self._factory_reset, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(anchor="w")
 
     def _playback_tab(self) -> None:
         tab = self._tab("Playback")
@@ -497,6 +578,40 @@ class SettingsView(ttk.Frame):
         )
         self.popup_preview.pack(anchor="w", pady=(10, 0))
 
+        manage = self._card(
+            body, "Wrapped data",
+            "Delete listening history used by Wrapped. The library itself is "
+            "not changed.",
+        )
+        years = self._wrapped_data_years()
+        self.wrapped_data_year = tk.StringVar(
+            value=str(years[0])
+        )
+        year_row = ttk.Frame(manage, style="Card.TFrame")
+        year_row.pack(anchor="w", pady=(0, 10))
+        ttk.Label(year_row, text="Year", style="CardMuted.TLabel").pack(
+            side="left", padx=(0, 8)
+        )
+        self.wrapped_year_box = ttk.Combobox(
+            year_row, textvariable=self.wrapped_data_year, state="readonly",
+            width=8, values=[str(year) for year in years],
+        )
+        self.wrapped_year_box.pack(side="left")
+        data_buttons = ttk.Frame(manage, style="Card.TFrame")
+        data_buttons.pack(anchor="w")
+        RoundButton(
+            data_buttons, text="Clear this year\u2026",
+            icon=icons.photo(data_buttons, "trash", 14, theme.RED),
+            command=self._clear_wrapped_year, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(0, 6))
+        RoundButton(
+            data_buttons, text="Clear all Wrapped data\u2026",
+            icon=icons.photo(data_buttons, "trash", 14, theme.RED),
+            command=self._clear_all_wrapped_data, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+
         self.wrapped_error = ttk.Label(
             body, text="", style="Muted.TLabel", foreground=theme.RED,
             wraplength=560, justify="left",
@@ -585,6 +700,16 @@ class SettingsView(ttk.Frame):
             self._suppress_save = False
         self._sync_wrapped_state()
         self._update_previews()
+        self._refresh_wrapped_years()
+
+    def _refresh_wrapped_years(self) -> None:
+        years = self._wrapped_data_years()
+        try:
+            self.wrapped_year_box.configure(values=[str(year) for year in years])
+        except (AttributeError, tk.TclError):
+            return
+        if self.wrapped_data_year.get() not in {str(year) for year in years}:
+            self.wrapped_data_year.set(str(years[0]))
 
     # ------------------------------------------------------------------ actions
     def _on_tab_changed(self, _event=None) -> None:
@@ -643,6 +768,110 @@ class SettingsView(ttk.Frame):
 
     def _toggle_close_to_tray(self) -> None:
         self.app.set_close_to_tray(bool(self.close_to_tray.get()))
+
+    def _tray_always_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("tray_always", "1") or "1") == "1"
+        except Exception:
+            return True
+
+    def _toggle_tray_always(self) -> None:
+        self.app.set_tray_always(bool(self.tray_always.get()))
+
+    def _minimize_to_tray_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("minimize_to_tray", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_minimize_to_tray(self) -> None:
+        self.app.set_minimize_to_tray(bool(self.minimize_to_tray.get()))
+
+    def _toggle_square_artwork(self) -> None:
+        self.app.set_square_artwork(bool(self.square_artwork.get()))
+
+    def _toggle_square_buttons(self) -> None:
+        self.app.set_square_buttons(bool(self.square_buttons.get()))
+
+    def _visualizer_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("visualizer_enabled", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_visualizer(self) -> None:
+        self.app.set_visualizer_enabled(bool(self.visualizer_enabled.get()))
+
+    # ------------------------------------------------------------------ data management
+    def _wrapped_data_years(self) -> list[int]:
+        try:
+            years = [int(year) for year in self.app.db.play_years()]
+        except Exception:
+            years = []
+        if not years:
+            try:
+                current = int(self.app.now_year())
+            except Exception:
+                current = datetime.now().year
+            years = [current]
+        return years
+
+    def _clear_wrapped_year(self) -> None:
+        try:
+            year = int(self.wrapped_data_year.get())
+        except (TypeError, ValueError):
+            return
+        if not ask_confirm(
+            self, "Clear Wrapped data",
+            f"Delete all listening history counted in Wrapped {year}?\n\n"
+            "This cannot be undone. Your music files and library are not "
+            "affected.",
+            confirm_text="Clear year",
+        ):
+            return
+        try:
+            removed = self.app.db.clear_wrapped_year(year)
+        except Exception as exc:
+            self.app.toast(f"Could not clear Wrapped {year}: {exc}")
+            return
+        self.app.wrapped_settings_changed()
+        self._refresh_wrapped_years()
+        self.app.toast(
+            f"Cleared {removed:,} play{'' if removed == 1 else 's'} "
+            f"from Wrapped {year}."
+        )
+
+    def _clear_all_wrapped_data(self) -> None:
+        if not ask_confirm(
+            self, "Clear all Wrapped data",
+            "Delete every play recorded for Wrapped, across all years?\n\n"
+            "This cannot be undone. Your music files and library are not "
+            "affected.",
+            confirm_text="Clear everything",
+        ):
+            return
+        try:
+            removed = self.app.db.clear_all_wrapped()
+        except Exception as exc:
+            self.app.toast(f"Could not clear Wrapped data: {exc}")
+            return
+        self.app.wrapped_settings_changed()
+        self._refresh_wrapped_years()
+        self.app.toast(
+            f"Cleared all Wrapped data ({removed:,} play"
+            f"{'' if removed == 1 else 's'})."
+        )
+
+    def _factory_reset(self) -> None:
+        if not ask_confirm(
+            self, "Reset all MusicWrapper data",
+            "Remove every song, folder, playlist, listening history and saved "
+            "setting?\n\nMusicWrapper will return to its first-run state. This "
+            "cannot be undone, but your music files themselves are not touched.",
+            confirm_text="Reset everything",
+        ):
+            return
+        self.app.factory_reset()
 
     def _wrapped_toggled(self) -> None:
         self._sync_wrapped_state()

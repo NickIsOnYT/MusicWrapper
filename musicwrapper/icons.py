@@ -168,6 +168,22 @@ def _render(name: str, size: int, color: str) -> Image.Image:
         draw.ellipse(box([13, 13, 17.5, 18]), fill=color)
         _line(draw, [(p(8.8), p(16.5)), (p(8.8), p(5)), (p(17.2), p(3)),
                      (p(17.2), p(14.5))], color, thin)
+    elif name == "artist":
+        draw.ellipse(box([9, 4.5, 15, 10.5]), outline=color, width=thin)
+        draw.arc(box([4.5, 12.5, 19.5, 24]), start=180, end=360,
+                 fill=color, width=thin)
+    elif name == "genre":
+        draw.rounded_rectangle(box([4, 7, 20, 17.5]), radius=p(2),
+                               outline=color, width=thin)
+        draw.ellipse(box([7.2, 10.6, 10.4, 13.8]), fill=color)
+    elif name == "calendar":
+        draw.rounded_rectangle(box([4, 6, 20, 20]), radius=p(1.5),
+                               outline=color, width=thin)
+        _line(draw, [(p(4), p(10.5)), (p(20), p(10.5))], color, thin)
+        _line(draw, [(p(8), p(3.8)), (p(8), p(7.2))], color, thin)
+        _line(draw, [(p(16), p(3.8)), (p(16), p(7.2))], color, thin)
+        draw.rectangle(box([7.5, 13, 10.5, 16]), fill=color)
+        draw.rectangle(box([13.5, 13, 16.5, 16]), fill=color)
     else:
         draw.ellipse(box([5, 5, 19, 19]), outline=color, width=stroke)
 
