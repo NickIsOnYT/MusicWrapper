@@ -109,7 +109,7 @@ def _poster_facts(stats: dict[str, Any]) -> list[str]:
     if first:
         when = datetime.fromtimestamp(first["started_at"])
         facts.append(
-            f"First play: \u201c{first['title']}\u201d \u2014 {first['artist']}, "
+            f"First play: \u201c{first['title']}\u201d - {first['artist']}, "
             f"{when.strftime('%B')} {when.day}."
         )
     if stats.get("peak_hour") is not None:
@@ -118,7 +118,7 @@ def _poster_facts(stats: dict[str, Any]) -> list[str]:
         )
     last = stats.get("last_play")
     if last:
-        facts.append(f"Last play: \u201c{last['title']}\u201d \u2014 {last['artist']}.")
+        facts.append(f"Last play: \u201c{last['title']}\u201d - {last['artist']}.")
     return facts
 
 

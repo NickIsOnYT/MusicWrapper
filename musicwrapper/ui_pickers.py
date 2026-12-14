@@ -380,11 +380,15 @@ class ColorPickerPopup(_PickerPopup):
             highlightbackground=theme.BORDER,
         )
         self.swatch.pack(side="left")
-        self.hex_label = tk.Label(
-            preview, text="", bg=theme.PANEL, fg=theme.TEXT,
-            font=theme.mono(9), bd=0, highlightthickness=0,
+        self._hex_var = tk.StringVar()
+        self.hex_entry = ttk.Entry(
+            preview, textvariable=self._hex_var, width=9,
+            font=theme.mono(9),
         )
-        self.hex_label.pack(side="left", padx=(8, 0))
+        self.hex_entry.pack(side="left", padx=(8, 0))
+        self.hex_entry.bind("<Return>", self._commit_hex)
+        self.hex_entry.bind("<FocusOut>", self._commit_hex)
+        self.hex_entry.bind("<KeyRelease>", self._preview_hex)
 
         actions = tk.Frame(self.body, bg=theme.PANEL)
         actions.pack(fill="x", pady=(12, 0))
@@ -514,9 +518,33 @@ class ColorPickerPopup(_PickerPopup):
     def _update_preview(self) -> None:
         color = self._hex()
         self.swatch.configure(bg=color)
-        self.hex_label.configure(text=color.upper())
+        self._hex_var.set(color.upper())
+
+    def _preview_hex(self, _event=None) -> None:
+        """Update swatch and canvases live while typing, if the value is valid."""
+        normalised = theme.normalise_hex(self._hex_var.get().strip())
+        if normalised is None:
+            return
+        self._hue, self._saturation, self._value = self._from_hex(normalised)
+        self._render_sv()
+        self._move_hue_marker()
+        self.swatch.configure(bg=normalised)
+
+    def _commit_hex(self, _event=None) -> None:
+        """Parse the entry text and sync the picker; revert if invalid."""
+        normalised = theme.normalise_hex(self._hex_var.get().strip())
+        if normalised is None:
+            # Revert to the current picker colour.
+            self._hex_var.set(self._hex().upper())
+            return
+        self._hue, self._saturation, self._value = self._from_hex(normalised)
+        self._render_sv()
+        self._move_hue_marker()
+        self.swatch.configure(bg=normalised)
+        self._hex_var.set(normalised.upper())
 
     def _confirm(self) -> None:
+        self._commit_hex()
         try:
             self._on_pick(self._hex())
         finally:

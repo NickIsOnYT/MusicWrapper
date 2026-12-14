@@ -98,7 +98,7 @@ class WrappedView(ttk.Frame):
             if len(self._played_years) >= 2:
                 text = (
                     f"All-time listening "
-                    f"({self._played_years[0]}\u2013{self._played_years[-1]})"
+                    f"({self._played_years[0]}-{self._played_years[-1]})"
                 )
             else:
                 text = "All-time listening across all years"
@@ -482,7 +482,7 @@ class WrappedView(ttk.Frame):
         if first:
             when = datetime.fromtimestamp(first["started_at"])
             facts.append(
-                f"First play: \u201c{first['title']}\u201d \u2014 {first['artist']}, "
+                f"First play: \u201c{first['title']}\u201d - {first['artist']}, "
                 f"{when.strftime('%B')} {when.day}."
             )
         if stats.get("peak_hour") is not None:
@@ -491,7 +491,7 @@ class WrappedView(ttk.Frame):
             )
         last = stats.get("last_play")
         if last:
-            facts.append(f"Last play: \u201c{last['title']}\u201d \u2014 {last['artist']}.")
+            facts.append(f"Last play: \u201c{last['title']}\u201d - {last['artist']}.")
         if not facts:
             facts.append("No listening history.")
         return facts

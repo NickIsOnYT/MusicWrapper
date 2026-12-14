@@ -46,10 +46,11 @@ class PlayerBar(ttk.Frame):
         left = ttk.Frame(self, style="Panel.TFrame")
         left.grid(row=1, column=0, sticky="nsew", padx=(18, 8), pady=6)
         left.columnconfigure(1, weight=1)
+        left.rowconfigure(0, weight=1)
         self.art_label = tk.Label(left, bg=theme.PANEL, bd=0)
-        self.art_label.grid(row=0, column=0, rowspan=3, sticky="w")
+        self.art_label.grid(row=0, column=0, sticky="ns")
         meta = ttk.Frame(left, style="Panel.TFrame")
-        meta.grid(row=0, column=1, rowspan=3, sticky="ew", padx=(12, 0))
+        meta.grid(row=0, column=1, sticky="ew", padx=(12, 0))
         self.title_label = ttk.Label(
             meta, text="Nothing playing", style="Panel.TLabel",
             font=theme.font(10, "bold"), wraplength=180, justify="left",

@@ -965,7 +965,7 @@ class LibraryView(ttk.Frame):
         elif self._sort_key in {"year", "added"}:
             direction = "oldest" if self._ascending else "newest"
         else:
-            direction = "A\u2013Z" if self._ascending else "Z\u2013A"
+            direction = "A-Z" if self._ascending else "Z-A"
         self.sort_label.configure(
             text=f"Sorted by {label.lower()} ({direction} first)"
         )

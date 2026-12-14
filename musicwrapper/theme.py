@@ -122,7 +122,9 @@ ACCENT_BUTTON = DEFAULT_ACCENT
 ACCENT_BUTTON_HOVER = DEFAULT_ACCENT
 ACCENT_BUTTON_PRESSED = DEFAULT_ACCENT
 ACCENT_BUTTON_TEXT = "#FFFFFF"
-BUTTON_COLOR_OVERRIDE: str | None = None
+# Default button colour; used when no saved override exists.
+DEFAULT_BUTTON_COLOR = "#633340"
+BUTTON_COLOR_OVERRIDE: str | None = DEFAULT_BUTTON_COLOR
 
 # Appearance preferences controlled from Settings.
 SQUARE_ARTWORK = False

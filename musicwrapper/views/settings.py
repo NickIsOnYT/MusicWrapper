@@ -108,6 +108,7 @@ class SettingsView(ttk.Frame):
         self.viz_show_peaks = tk.BooleanVar(value=viz.show_peaks)
         self.viz_show_baseline = tk.BooleanVar(value=viz.show_baseline)
         self.viz_two_tone = tk.BooleanVar(value=viz.two_tone)
+        self.viz_rounded_bars = tk.BooleanVar(value=viz.rounded_bars)
         self.single_instance = tk.BooleanVar(
             value=self._single_instance_enabled()
         )
@@ -237,7 +238,7 @@ class SettingsView(ttk.Frame):
         ttk.Label(accent, text="Accent colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            accent, text="Highlights and the playing track.",
+            accent, text="Highlights and the playing track. Right-click the swatch to reset.",
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(2, 6))
         accent_row = ttk.Frame(accent, style="Card.TFrame")
@@ -249,6 +250,7 @@ class SettingsView(ttk.Frame):
         )
         self.accent_box.pack(side="left")
         self.accent_box.bind("<Button-1>", lambda _event: self._open_accent_picker())
+        self.accent_box.bind("<Button-3>", lambda _event: self._reset_accent_color())
         self.accent_label = ttk.Label(
             accent_row, text=theme.ACCENT_COLOR.upper(), style="CardMuted.TLabel",
             font=theme.mono(9),
@@ -264,7 +266,7 @@ class SettingsView(ttk.Frame):
         ttk.Label(button, text="Button colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            button, text="Leave on Auto to follow the accent colour.",
+            button, text="Colour used for accent buttons. Right-click the swatch to reset.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 6))
         button_row = ttk.Frame(button, style="Card.TFrame")
@@ -276,10 +278,10 @@ class SettingsView(ttk.Frame):
         )
         self.button_box.pack(side="left")
         self.button_box.bind("<Button-1>", lambda _event: self._open_button_picker())
+        self.button_box.bind("<Button-3>", lambda _event: self._reset_button_color())
         self.button_label = ttk.Label(
             button_row,
-            text=(theme.BUTTON_COLOR_OVERRIDE.upper()
-                  if theme.BUTTON_COLOR_OVERRIDE else "Auto"),
+            text=theme.ACCENT_BUTTON.upper(),
             style="CardMuted.TLabel", font=theme.mono(9),
         )
         self.button_label.pack(side="left", padx=(9, 10))
@@ -287,11 +289,6 @@ class SettingsView(ttk.Frame):
             button_row, text="Choose\u2026", command=self._open_button_picker,
             kind="normal", surface=theme.PANEL, radius=8,
         ).pack(side="left")
-        if theme.BUTTON_COLOR_OVERRIDE:
-            RoundButton(
-                button_row, text="Use accent", command=self._reset_button_color,
-                kind="normal", surface=theme.PANEL, radius=8,
-            ).pack(side="left", padx=(6, 0))
 
         shapes = self._card(tab, "Shapes")
         ttk.Checkbutton(
@@ -393,6 +390,7 @@ class SettingsView(ttk.Frame):
             ("Peak caps", self.viz_show_peaks),
             ("Baseline", self.viz_show_baseline),
             ("Two-tone bar shading", self.viz_two_tone),
+            ("Rounded bars", self.viz_rounded_bars),
         )
         for idx, (text, var) in enumerate(element_checks):
             check = ttk.Checkbutton(
@@ -551,6 +549,19 @@ class SettingsView(ttk.Frame):
             reset, text="Reset all MusicWrapper data\u2026",
             icon=icons.photo(reset, "trash", 14, theme.RED),
             command=self._factory_reset, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(anchor="w")
+
+        settings_reset = self._card(
+            tab, "Reset settings",
+            "Restore all appearance, visualizer and application preferences to "
+            "their defaults. Your music library, playlists and listening history "
+            "are not affected.",
+        )
+        RoundButton(
+            settings_reset, text="Reset settings to defaults\u2026",
+            icon=icons.photo(settings_reset, "repeat", 14, theme.ICON),
+            command=self._reset_settings, kind="normal",
             surface=theme.PANEL, radius=8,
         ).pack(anchor="w")
 
@@ -954,6 +965,7 @@ class SettingsView(ttk.Frame):
             show_peaks=bool(self.viz_show_peaks.get()),
             show_baseline=bool(self.viz_show_baseline.get()),
             two_tone=bool(self.viz_two_tone.get()),
+            rounded_bars=bool(self.viz_rounded_bars.get()),
         ).normalized()
 
     def _update_viz_labels(self, cfg: visualizer_config.VisualizerConfig) -> None:
@@ -1100,6 +1112,7 @@ class SettingsView(ttk.Frame):
             self.viz_show_peaks.set(defaults.show_peaks)
             self.viz_show_baseline.set(defaults.show_baseline)
             self.viz_two_tone.set(defaults.two_tone)
+            self.viz_rounded_bars.set(defaults.rounded_bars)
         finally:
             self._suppress_viz_save = False
         self._flush_visualizer_save()
@@ -1175,6 +1188,17 @@ class SettingsView(ttk.Frame):
             f"Cleared all Wrapped data ({removed:,} play"
             f"{'' if removed == 1 else 's'})."
         )
+
+    def _reset_settings(self) -> None:
+        if not ask_confirm(
+            self, "Reset settings to defaults",
+            "Restore all appearance, visualizer and application preferences to "
+            "their defaults?\n\nYour music library, playlists and listening "
+            "history are not affected.",
+            confirm_text="Reset settings",
+        ):
+            return
+        self.app.reset_settings()
 
     def _factory_reset(self) -> None:
         if not ask_confirm(
@@ -1308,8 +1332,11 @@ class SettingsView(ttk.Frame):
             title="Button colour",
         )
 
+    def _reset_accent_color(self) -> None:
+        self.app.set_accent_color(theme.DEFAULT_ACCENT)
+
     def _reset_button_color(self) -> None:
-        self.app.set_button_color(None)
+        self.app.set_button_color(theme.DEFAULT_BUTTON_COLOR)
 
     def _open_date_picker(self, entry: ttk.Entry, var: tk.StringVar) -> None:
         if entry.instate(["disabled"]):

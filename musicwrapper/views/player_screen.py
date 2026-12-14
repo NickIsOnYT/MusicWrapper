@@ -521,7 +521,7 @@ class PlayerScreen(ttk.Frame):
         density = self._viz_config.bar_density / 100.0
         target = round((width / 14.0) * density)
         max_fit = max(8, (width - 3) // 5)
-        return max(8, min(72, max_fit, target))
+        return max(8, min(max_fit, target))
 
     def _update_viz_levels(self, count: int) -> None:
         if len(self._viz_levels) != count:
@@ -598,19 +598,31 @@ class PlayerScreen(ttk.Frame):
             if cfg.show_bars:
                 bar_h = max(2.0, usable * level)
                 top = floor - bar_h
+                r = min(bar_width / 2.0, bar_h / 2.0) if cfg.rounded_bars else 0.0
                 if cfg.two_tone:
                     split = top + bar_h * 0.45
                     canvas.create_rectangle(
                         left, split, right, floor, fill=low, outline="",
                     )
+                    cap_fill = mid if level < 0.82 else high
                     canvas.create_rectangle(
-                        left, top, right, split,
-                        fill=mid if level < 0.82 else high, outline="",
+                        left, top + r, right, split,
+                        fill=cap_fill, outline="",
                     )
+                    if r > 0:
+                        canvas.create_oval(
+                            left, top, right, top + r * 2,
+                            fill=cap_fill, outline="",
+                        )
                 else:
                     canvas.create_rectangle(
-                        left, top, right, floor, fill=mid, outline="",
+                        left, top + r, right, floor, fill=mid, outline="",
                     )
+                    if r > 0:
+                        canvas.create_oval(
+                            left, top, right, top + r * 2,
+                            fill=mid, outline="",
+                        )
             if cfg.show_peaks:
                 peak_y = floor - usable * peak
                 canvas.create_rectangle(

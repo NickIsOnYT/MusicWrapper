@@ -97,8 +97,8 @@ def _build_band_table(
     """Precompute ``(lo_bin, hi_bin, center_bin, tilt)`` for log-spaced bars."""
     nyquist = max(2000.0, sample_rate * 0.48)
     f_max = max(300.0, min(float(max_freq), nyquist))
-    f_min = max(15.0, min(float(min_freq), f_max * 0.75))
     bin_hz = sample_rate / _FFT_SIZE
+    f_min = max(15.0, min(float(min_freq), f_max * 0.75))
     max_bin = _FFT_SIZE // 2
     ratio = f_max / f_min
     table: list[tuple[int, int, float, float]] = []
@@ -111,6 +111,19 @@ def _build_band_table(
         center_bin = max(1.0, min(float(max_bin), f_mid / bin_hz))
         tilt = max(0.75, min(2.8, (f_mid / 220.0) ** 0.32))
         table.append((lo_bin, hi_bin, center_bin, tilt))
+
+    # Ensure every bar starts at a strictly higher bin than the previous one.
+    # At low frequencies the log spacing can place multiple bars inside the
+    # same 1-2 bin window, making them read identical values and appear flat.
+    for i in range(1, len(table)):
+        prev_lo, prev_hi, prev_center, prev_tilt = table[i - 1]
+        lo, hi, center, tilt = table[i]
+        if lo <= prev_lo:
+            lo = prev_lo + 1
+            hi = max(lo, hi)
+            center = max(float(lo), center)
+            table[i] = (lo, hi, center, tilt)
+
     return table
 
 

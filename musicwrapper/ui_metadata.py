@@ -28,7 +28,7 @@ class MetadataDialog(tk.Toplevel):
         self._saving = False
 
         self.withdraw()
-        self.title(f"Edit metadata \u2014 {track.get('title') or 'Song'}")
+        self.title(f"Edit metadata - {track.get('title') or 'Song'}")
         self.configure(bg=theme.BG)
         self.resizable(False, False)
         try:

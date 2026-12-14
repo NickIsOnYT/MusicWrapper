@@ -286,6 +286,11 @@ class Database:
             )
             self._conn.commit()
 
+    def delete_setting(self, key: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM settings WHERE key=?", (key,))
+            self._conn.commit()
+
     # ------------------------------------------------------------------ playlists
     def playlists(self) -> list[dict[str, Any]]:
         with self._lock:

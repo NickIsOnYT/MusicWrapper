@@ -43,7 +43,7 @@ class MusicWrapperApp:
         theme.set_accent(
             self.db.get_setting("accent_color", theme.DEFAULT_ACCENT)
         )
-        theme.set_button_color(self.db.get_setting("button_color", ""))
+        theme.set_button_color(self.db.get_setting("button_color", theme.DEFAULT_BUTTON_COLOR) or theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(
             (self.db.get_setting("square_artwork", "0") or "0") == "1"
         )
@@ -1479,6 +1479,40 @@ class MusicWrapperApp:
             pass
         self.reveal_path(str(config.DATA_DIR))
 
+    def reset_settings(self) -> None:
+        """Reset all user preferences to defaults, leaving library data untouched."""
+        _SETTINGS_KEYS = [
+            "theme", "accent_color", "button_color",
+            "square_artwork", "square_buttons",
+            "open_maximized", "taskbar_controls", "single_instance",
+            "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
+            "visualizer_enabled", "visualizer_visible",
+            "viz_min_freq", "viz_max_freq", "viz_max_height",
+            "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
+            "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
+            "viz_two_tone", "viz_rounded_bars",
+        ]
+        try:
+            for key in _SETTINGS_KEYS:
+                self.db.delete_setting(key)
+        except Exception as exc:
+            log.exception("Could not reset settings")
+            self.toast(f"Could not reset settings: {exc}")
+            return
+        theme.set_mode(LIGHT_THEME)
+        theme.set_accent(theme.DEFAULT_ACCENT)
+        theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
+        theme.set_square_artwork(False)
+        theme.set_square_buttons(False)
+        win_theme.prepare_app_mode(theme.MODE)
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+        self._pending_toast = ("Settings have been reset to defaults.", 3200)
+
     def factory_reset(self) -> None:
         """Erase library, playlists, history and settings, then start fresh."""
         self.hide_player_screen()
@@ -1517,7 +1551,7 @@ class MusicWrapperApp:
         artwork.clear_caches()
         theme.set_mode(LIGHT_THEME)
         theme.set_accent(theme.DEFAULT_ACCENT)
-        theme.set_button_color("")
+        theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(False)
         theme.set_square_buttons(False)
         win_theme.prepare_app_mode(theme.MODE)
@@ -1538,7 +1572,7 @@ class MusicWrapperApp:
     # ------------------------------------------------------------------ folders
     def add_folder_dialog(self) -> None:
         if self.scanning:
-            self.toast("A scan is already running \u2014 give it a moment.")
+            self.toast("A scan is already running - give it a moment.")
             return
         path = filedialog.askdirectory(
             parent=self.root, title="Add a music folder", mustexist=True
@@ -1567,7 +1601,7 @@ class MusicWrapperApp:
 
     def rescan_all(self) -> None:
         if self.scanning:
-            self.toast("A scan is already running \u2014 give it a moment.")
+            self.toast("A scan is already running - give it a moment.")
             return
         folders = [f["path"] for f in self.db.folders() if os.path.isdir(f["path"])]
         if not folders:
@@ -1733,7 +1767,7 @@ class MusicWrapperApp:
         if current:
             self.root.title(
                 f"{current.get('title', '')} \u00b7 {current.get('artist', '')} "
-                f"\u2014 {config.APP_NAME}"
+                f"- {config.APP_NAME}"
             )
         else:
             self.root.title(config.APP_NAME)
