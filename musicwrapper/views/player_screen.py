@@ -31,6 +31,7 @@ class PlayerScreen(ttk.Frame):
         self._dragging = False
         self._updating_seek = False
         self._updating_volume = False
+        self._updating_speed = False
         self._updating_shuffle = False
         self._queue_signature: Any = None
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
@@ -39,6 +40,9 @@ class PlayerScreen(ttk.Frame):
         self._playing = False
         self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
+        self._speed_controls_enabled = self._setting_flag(
+            "speed_controls_enabled", "1"
+        )
         self._viz_after: str | None = None
         self._viz_levels: list[float] = []
         self._viz_peaks: list[float] = []
@@ -52,6 +56,8 @@ class PlayerScreen(ttk.Frame):
         self.set_volume(80)
         self.set_shuffle(False)
         self.set_repeat("off")
+        self.set_speed(self._saved_float("playback_speed", 100.0))
+        self.refresh_speed_controls()
         self.refresh_visualizer_controls()
 
     def _setting_flag(self, key: str, default: str) -> bool:
@@ -59,6 +65,12 @@ class PlayerScreen(ttk.Frame):
             return (self.app.db.get_setting(key, default) or default) == "1"
         except Exception:
             return default == "1"
+
+    def _saved_float(self, key: str, default: float) -> float:
+        try:
+            return float(self.app.db.get_setting(key, str(default)) or default)
+        except (TypeError, ValueError):
+            return default
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
@@ -144,42 +156,68 @@ class PlayerScreen(ttk.Frame):
         )
         self.total_label.grid(row=0, column=2, padx=(8, 0))
 
-        buttons = ttk.Frame(card, style="Card.TFrame")
-        buttons.grid(row=5, column=0, pady=(14, 12))
+        controls_row = ttk.Frame(card, style="Card.TFrame")
+        controls_row.grid(row=5, column=0, sticky="ew", pady=(14, 8))
+        # Equal outer columns keep the transport cluster centered in the card,
+        # with adjustments on its left and volume on its right.
+        controls_row.grid_columnconfigure(0, weight=1, uniform="transport")
+        controls_row.grid_columnconfigure(1, weight=1, uniform="transport")
+        controls_row.grid_columnconfigure(2, weight=1, uniform="transport")
+        slider_panel = ttk.Frame(controls_row, style="Card.TFrame")
+        slider_panel.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        slider_panel.grid_columnconfigure(0, weight=1)
+        self.speed_var = tk.DoubleVar(
+            value=self._saved_float("playback_speed", 100.0)
+        )
+        self.speed_row, self.speed_scale, self.speed_label = self._build_adjustment_row(
+            slider_panel, 0, 0, "Speed", self.speed_var, 30.0, 200.0,
+            self._speed_changed, "100%",
+        )
+        for widget in self.speed_row.winfo_children():
+            widget.bind("<Button-3>", self._reset_speed)
+            widget.bind("<Button-2>", self._reset_speed)
+        self.speed_scale.bind("<Button-3>", self._reset_speed)
+        self.speed_scale.bind("<Button-2>", self._reset_speed)
+
+        center = ttk.Frame(controls_row, style="Card.TFrame")
+        center.grid(row=0, column=1, sticky="ew")
+        center.grid_columnconfigure(0, weight=1)
+        buttons = ttk.Frame(center, style="Card.TFrame")
+        buttons.grid(row=0, column=0)
         self.shuffle_button = RoundButton(
-            buttons, icon=self._icon("shuffle", 22), command=self._shuffle,
+            buttons, icon=self._icon("shuffle", 18), command=self._shuffle,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.shuffle_button.pack(side="left", padx=5)
+        self.shuffle_button.pack(side="left", padx=2)
         previous = RoundButton(
-            buttons, icon=self._icon("previous", 24), command=self._previous,
+            buttons, icon=self._icon("previous", 20), command=self._previous,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        previous.pack(side="left", padx=5)
+        previous.pack(side="left", padx=2)
         self.play_button = RoundButton(
-            buttons, icon=self._icon("play", 32), command=self._toggle,
+            buttons, icon=self._icon("play", 26), command=self._toggle,
             kind="icon", surface=theme.PANEL, radius=10,
         )
-        self.play_button.pack(side="left", padx=7)
+        self.play_button.pack(side="left", padx=3)
         nxt = RoundButton(
-            buttons, icon=self._icon("next", 24), command=self._next,
+            buttons, icon=self._icon("next", 20), command=self._next,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        nxt.pack(side="left", padx=5)
+        nxt.pack(side="left", padx=2)
         self.repeat_button = RoundButton(
-            buttons, icon=self._icon("repeat", 22), command=self._repeat,
+            buttons, icon=self._icon("repeat", 18), command=self._repeat,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.repeat_button.pack(side="left", padx=5)
+        self.repeat_button.pack(side="left", padx=2)
 
-        volume_row = ttk.Frame(card, style="Card.TFrame")
-        volume_row.grid(row=6, column=0)
+        volume_row = ttk.Frame(controls_row, style="Card.TFrame")
+        volume_row.grid(row=0, column=2, sticky="e", padx=(5, 0))
         self.volume_var = tk.DoubleVar(value=80.0)
         self.mute_button = RoundButton(
-            volume_row, icon=self._icon("volume", 20), command=self._mute,
+            volume_row, icon=self._icon("volume", 16), command=self._mute,
             kind="icon", surface=theme.PANEL, radius=8,
         )
-        self.mute_button.pack(side="left", padx=(0, 6))
+        self.mute_button.pack(side="left", padx=(0, 4))
         self.volume = ttk.Scale(
             volume_row, from_=0.0, to=100.0, orient="horizontal", length=170,
             variable=self.volume_var, command=self._volume_changed,
@@ -194,9 +232,9 @@ class PlayerScreen(ttk.Frame):
             widget.bind("<Button-3>", self._reset_volume)
             widget.bind("<Button-2>", self._reset_volume)
 
-        card.grid_rowconfigure(7, weight=1)
+        card.grid_rowconfigure(6, weight=1)
         self.viz_frame = ttk.Frame(card, style="Card.TFrame")
-        self.viz_frame.grid(row=7, column=0, sticky="nsew", pady=(8, 0))
+        self.viz_frame.grid(row=6, column=0, sticky="nsew", pady=(8, 0))
         self.viz_frame.grid_propagate(False)
         self.viz_canvas = tk.Canvas(
             self.viz_frame, bg=theme.PANEL, bd=0, highlightthickness=0,
@@ -205,6 +243,32 @@ class PlayerScreen(ttk.Frame):
         self.viz_canvas.place(relx=0, rely=1, relwidth=1, anchor="sw")
         self.viz_frame.bind("<Configure>", self._on_viz_slot_configure)
         self.viz_canvas.bind("<Configure>", lambda _e: self._draw_visualizer(False))
+
+    def _build_adjustment_row(
+        self, parent: tk.Misc, row: int, column: int, label: str,
+        variable: tk.DoubleVar,
+        minimum: float, maximum: float, command, value_text: str,
+    ) -> tuple[ttk.Frame, ttk.Scale, ttk.Label]:
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        frame.grid(row=row, column=column, sticky="ew", padx=(0, 14))
+        frame.grid_columnconfigure(0, weight=1)
+        header = ttk.Frame(frame, style="Card.TFrame")
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        header.grid_columnconfigure(0, weight=1)
+        ttk.Label(
+            header, text=label, style="CardMuted.TLabel",
+        ).grid(row=0, column=0, sticky="w")
+        value = ttk.Label(
+            header, text=value_text, style="CardMuted.TLabel",
+            font=theme.mono(9), width=8, anchor="e",
+        )
+        value.grid(row=0, column=1, sticky="e")
+        scale = ttk.Scale(
+            frame, from_=minimum, to=maximum, orient="horizontal",
+            variable=variable, command=command, length=150,
+        )
+        scale.grid(row=1, column=0, sticky="ew")
+        return frame, scale, value
 
     def _build_queue(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=18)
@@ -359,6 +423,24 @@ class PlayerScreen(ttk.Frame):
             self._updating_volume = False
         self._update_volume_icon(int(volume))
         self._update_volume_label(int(volume))
+
+    def set_speed(self, speed_percent: float) -> None:
+        self._updating_speed = True
+        try:
+            value = max(30.0, min(200.0, float(speed_percent)))
+            self.speed_var.set(value)
+            self.speed_label.configure(text=f"{value:.0f}%")
+        finally:
+            self._updating_speed = False
+
+    def refresh_speed_controls(self) -> None:
+        self._speed_controls_enabled = self._setting_flag(
+            "speed_controls_enabled", "1"
+        )
+        if self._speed_controls_enabled:
+            self.speed_row.grid()
+        else:
+            self.speed_row.grid_remove()
 
     def set_shuffle(self, shuffle: bool) -> None:
         self._updating_shuffle = True
@@ -690,6 +772,25 @@ class PlayerScreen(ttk.Frame):
             self.app.player_bar.set_volume(player.volume)
         else:
             self.set_volume(100)
+        return "break"
+
+    def _speed_changed(self, raw_value) -> None:
+        if self._updating_speed:
+            return
+        try:
+            value = max(30.0, min(200.0, float(raw_value)))
+        except (TypeError, ValueError):
+            return
+        self.speed_label.configure(text=f"{value:.0f}%")
+        player = self._player()
+        if player is None:
+            self.app.db.set_setting("playback_speed", str(value))
+        else:
+            player.set_speed(value)
+
+    def _reset_speed(self, _event=None) -> str:
+        self.set_speed(100.0)
+        self._speed_changed(100.0)
         return "break"
 
     def _toggle(self) -> None:

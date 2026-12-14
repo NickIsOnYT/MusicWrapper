@@ -75,6 +75,9 @@ def load_vlc():
 
 
 class Player:
+    MIN_SPEED_PERCENT = 30.0
+    MAX_SPEED_PERCENT = 200.0
+
     def __init__(
         self,
         db: Any,
@@ -86,13 +89,6 @@ class Player:
         self.on_track_changed = on_track_changed or (lambda _track: None)
         self.on_state_changed = on_state_changed or (lambda _playing: None)
         self.on_error = on_error or (lambda _message: None)
-
-        vlc = load_vlc()
-        self.vlc = vlc
-        self.instance = vlc.Instance("--no-video", "--no-osd", "--quiet", "--no-video-title-show")
-        if self.instance is None:
-            raise PlaybackUnavailable("VLC could not create a playback instance.")
-        self.media_player = self.instance.media_player_new()
 
         self.queue: list[dict[str, Any]] = []
         self.index: int | None = None
@@ -107,7 +103,21 @@ class Player:
         self.shuffle = db.get_setting("shuffle", "0") == "1"
         repeat = db.get_setting("repeat", "off") or "off"
         self.repeat = repeat if repeat in {"off", "all", "one"} else "off"
-
+        try:
+            self.speed_percent = max(
+                self.MIN_SPEED_PERCENT,
+                min(self.MAX_SPEED_PERCENT,
+                    float(db.get_setting("playback_speed", "100") or 100))
+            )
+        except (TypeError, ValueError):
+            self.speed_percent = 100.0
+        self.vlc = load_vlc()
+        self.instance = self.vlc.Instance(
+            "--no-video", "--no-osd", "--quiet", "--no-video-title-show"
+        )
+        if self.instance is None:
+            raise PlaybackUnavailable("VLC could not create a playback instance.")
+        self.media_player = self.instance.media_player_new()
         self._play_id: int | None = None
         self._pending = 0.0
         self._last_tick = time.monotonic()
@@ -116,8 +126,8 @@ class Player:
         self._history: list[int] = []
         self._last_persist = time.monotonic()
         self._volume_muted = False
-
-        self.media_player.audio_set_volume(self.volume)
+        self._rate_pending = False
+        self._rate_retry_count = 0
 
     # ------------------------------------------------------------------ public
     def play_queue(self, tracks: list[dict[str, Any]], index: int = 0) -> bool:
@@ -244,7 +254,10 @@ class Player:
         if self.index is None:
             self.index = 0
         if auto and self.repeat == "one":
-            return self._start(self.queue[self.index])
+            return self._start(
+                self.queue[self.index],
+                count_as_play=self._loop_counts_as_play(),
+            )
 
         if self.shuffle and len(self.queue) > 1:
             choice = self.index
@@ -297,6 +310,16 @@ class Player:
             pass
         self.db.set_setting("volume", str(self.volume))
 
+    def set_speed(self, speed_percent: float) -> None:
+        self.speed_percent = max(
+            self.MIN_SPEED_PERCENT,
+            min(self.MAX_SPEED_PERCENT, float(speed_percent)),
+        )
+        self._rate_retry_count = 0
+        self._rate_pending = self.current is not None
+        self._apply_speed_rate()
+        self.db.set_setting("playback_speed", str(self.speed_percent))
+
     def toggle_mute(self) -> None:
         if self.volume > 0:
             self._last_volume = self.volume
@@ -334,6 +357,8 @@ class Player:
     # ------------------------------------------------------------------ ticking
     def tick(self) -> None:
         now = time.monotonic()
+        if self._rate_pending and self.current is not None:
+            self._apply_speed_rate()
         try:
             if self._session_active and self.playing and self.media_player.is_playing():
                 delta = now - self._last_tick
@@ -361,6 +386,10 @@ class Player:
             return
         if state == self.vlc.State.Ended and not self._end_handled:
             self._end_handled = True
+            if self.repeat == "one" and not self._loop_counts_as_play():
+                if not self.next(auto=True):
+                    self.on_state_changed(False)
+                return
             self._persist()
             self._finish_session()
             self.playing = False
@@ -368,9 +397,12 @@ class Player:
                 self.on_state_changed(False)
 
     # ------------------------------------------------------------------ internal
-    def _start(self, track: dict[str, Any]) -> bool:
+    def _start(
+        self, track: dict[str, Any], *, count_as_play: bool = True
+    ) -> bool:
         self._persist()
-        self._finish_session()
+        if count_as_play:
+            self._finish_session()
         path = str(track.get("path") or "")
         if not os.path.isfile(path):
             self._failed_start()
@@ -385,6 +417,9 @@ class Player:
             self.media_player.set_media(media)
             self.media_player.play()
             self.media_player.audio_set_volume(self.volume)
+            self._rate_retry_count = 0
+            self._rate_pending = True
+            self._apply_speed_rate()
         except Exception as exc:
             self._failed_start()
             self.on_error(f"Could not play {Path(path).name}: {exc}")
@@ -397,13 +432,36 @@ class Player:
         self._pending = 0.0
         self._last_tick = time.monotonic()
         self._last_persist = time.monotonic()
-        try:
-            self._play_id = self.db.add_play(int(track["id"]))
-        except Exception:
-            self._play_id = None
+        if count_as_play:
+            try:
+                self._play_id = self.db.add_play(int(track["id"]))
+            except Exception:
+                self._play_id = None
         self.on_track_changed(track)
         self.on_state_changed(True)
         return True
+
+    def _loop_counts_as_play(self) -> bool:
+        try:
+            return (
+                self.db.get_setting("wrapped_loop_counts_as_play", "1") or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def _apply_speed_rate(self) -> bool:
+        try:
+            result = self.media_player.set_rate(self.speed_percent / 100.0)
+        except Exception:
+            result = -1
+        if result == 0:
+            self._rate_pending = False
+            self._rate_retry_count = 0
+            return True
+        self._rate_retry_count += 1
+        # Retry while this track is active; decoders may take several seconds.
+        self._rate_pending = True
+        return False
 
     def _failed_start(self) -> None:
         """Stop stale audio and clear the previous track after a failed start."""

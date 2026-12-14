@@ -101,6 +101,9 @@ class SettingsView(ttk.Frame):
         self.visualizer_enabled = tk.BooleanVar(
             value=self._visualizer_enabled()
         )
+        self.speed_controls_enabled = tk.BooleanVar(
+            value=self._speed_controls_enabled()
+        )
         self.viz_min_freq = tk.IntVar(value=viz.min_freq)
         self.viz_max_freq = tk.IntVar(value=viz.max_freq)
         self.viz_max_height = tk.IntVar(value=viz.max_height)
@@ -136,6 +139,10 @@ class SettingsView(ttk.Frame):
         self.ignore_missing = tk.BooleanVar(value=settings.ignore_missing)
         self.show_tracking_note = tk.BooleanVar(
             value=settings.show_tracking_note
+        )
+        self.wrapped_loop_counts_as_play = tk.BooleanVar(
+            value=(app.db.get_setting("wrapped_loop_counts_as_play", "1") or "1")
+            == "1"
         )
         self.pause_enabled = tk.BooleanVar(value=settings.pause_enabled)
         self.pause_start = tk.StringVar(
@@ -665,6 +672,15 @@ class SettingsView(ttk.Frame):
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
+        now_playing = self._card(tab, "Fullscreen player")
+        ttk.Checkbutton(
+            now_playing,
+            text="Show the speed slider",
+            variable=self.speed_controls_enabled,
+            style="Settings.TCheckbutton",
+            command=self._toggle_speed_controls,
+        ).pack(anchor="w")
+
     def _wrapped_tab(self) -> None:
         body = self._tab("Wrapped")
 
@@ -762,6 +778,12 @@ class SettingsView(ttk.Frame):
         ttk.Checkbutton(
             stats, text="Show \u201cTracking began\u201d notes",
             variable=self.show_tracking_note, style="Settings.TCheckbutton",
+            command=self._wrapped_options_changed,
+        ).pack(anchor="w", pady=(6, 0))
+        ttk.Checkbutton(
+            stats, text="Count Repeat One loops as extra plays",
+            variable=self.wrapped_loop_counts_as_play,
+            style="Settings.TCheckbutton",
             command=self._wrapped_options_changed,
         ).pack(anchor="w", pady=(6, 0))
 
@@ -1030,6 +1052,20 @@ class SettingsView(ttk.Frame):
             return (self.app.db.get_setting("visualizer_enabled", "0") or "0") == "1"
         except Exception:
             return False
+
+    def _speed_controls_enabled(self) -> bool:
+        try:
+            return (
+                self.app.db.get_setting("speed_controls_enabled", "1")
+                or "1"
+            ) == "1"
+        except Exception:
+            return True
+
+    def _toggle_speed_controls(self) -> None:
+        self.app.set_speed_controls_enabled(
+            bool(self.speed_controls_enabled.get())
+        )
 
     def _toggle_visualizer(self) -> None:
         self.app.set_visualizer_enabled(bool(self.visualizer_enabled.get()))
@@ -1416,6 +1452,9 @@ class SettingsView(ttk.Frame):
         )
         values["wrapped_show_tracking_note"] = (
             "1" if self.show_tracking_note.get() else "0"
+        )
+        values["wrapped_loop_counts_as_play"] = (
+            "1" if self.wrapped_loop_counts_as_play.get() else "0"
         )
 
         for key, value in values.items():

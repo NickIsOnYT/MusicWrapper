@@ -153,6 +153,36 @@ class Database:
             self._conn.commit()
             return int(cur.lastrowid)
 
+    def update_track_metadata(self, track_id: int, meta: dict[str, Any]) -> int:
+        """Update a track row in place, preserving its play-history identity."""
+        path = _norm(meta["path"])
+        values = (
+            path,
+            str(meta.get("title") or "").strip(),
+            str(meta.get("artist") or "").strip(),
+            str(meta.get("album") or "").strip(),
+            str(meta.get("genre") or "").strip(),
+            float(meta.get("duration") or 0),
+            meta.get("track_number"),
+            meta.get("disc_number"),
+            meta.get("year"),
+            meta.get("art_key"),
+            meta.get("size"),
+            meta.get("mtime"),
+            int(track_id),
+        )
+        with self._lock:
+            cur = self._conn.execute(
+                """UPDATE tracks SET path=?, title=?, artist=?, album=?, genre=?,
+                       duration=?, track_number=?, disc_number=?, year=?, art_key=?,
+                       size=?, mtime=? WHERE id=?""",
+                values,
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Track {track_id} no longer exists.")
+            self._conn.commit()
+        return int(track_id)
+
     def all_tracks(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

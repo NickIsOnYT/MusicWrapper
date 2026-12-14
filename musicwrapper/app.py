@@ -733,7 +733,10 @@ class MusicWrapperApp:
                     path, values,
                     art_data=art_data, remove_art=remove_art,
                 )
-                new_id = self.db.upsert_track(updated)
+                track_id = track.get("id")
+                if track_id is None:
+                    return "Cannot save metadata: track has no library ID."
+                new_id = self.db.update_track_metadata(int(track_id), updated)
         except Exception as exc:
             log.exception("Could not save metadata for %s", path)
             return f"Could not save metadata:\n{exc}"
@@ -911,6 +914,14 @@ class MusicWrapperApp:
         if screen is not None:
             screen.reload_visualizer_config(cfg)
 
+    def set_speed_controls_enabled(self, enabled: bool) -> None:
+        self.db.set_setting(
+            "speed_controls_enabled", "1" if enabled else "0"
+        )
+        screen = self._screen()
+        if screen is not None:
+            screen.refresh_speed_controls()
+
     def _rebuild_ui(self) -> None:
         self._theme_after = None
         if self._closing:
@@ -1039,6 +1050,7 @@ class MusicWrapperApp:
             screen.set_volume(self.player.volume)
             screen.set_shuffle(self.player.shuffle)
             screen.set_repeat(self.player.repeat)
+            screen.set_speed(self.player.speed_percent)
             screen.set_track(self.player.current)
             screen.set_playing(self.player.playing)
         position, length = self.player.get_position()
@@ -1602,6 +1614,9 @@ class MusicWrapperApp:
             "open_maximized", "taskbar_controls", "single_instance",
             "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
             "visualizer_enabled", "visualizer_visible",
+            "speed_controls_enabled", "playback_speed", "playback_pitch",
+            "speed_pitch_controls_enabled",
+            "wrapped_loop_counts_as_play",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
             "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
@@ -1621,6 +1636,8 @@ class MusicWrapperApp:
         theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(False)
         theme.set_square_buttons(False)
+        if self.player is not None:
+            self.player.set_speed(100.0)
         win_theme.prepare_app_mode(theme.MODE)
         if self._theme_after is not None:
             try:
@@ -1666,6 +1683,8 @@ class MusicWrapperApp:
         except Exception:
             pass
         artwork.clear_caches()
+        if player is not None:
+            player.set_speed(100.0)
         theme.set_mode(LIGHT_THEME)
         theme.set_font_choice("atkinson")
         theme.set_font_scale(100)

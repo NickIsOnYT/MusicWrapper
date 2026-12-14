@@ -1,0 +1,3 @@
+### Todo
+
+- Add lyrics (will work like captions) with a way to edit them in the program or via a text editor
