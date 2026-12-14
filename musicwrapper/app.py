@@ -723,12 +723,24 @@ class MusicWrapperApp:
             return
         path = str(track.get("path") or "")
         try:
-            editable_track = metadata.read_track(
-                path, use_filename_fallback=False
-            )
-            editable_track["id"] = track.get("id")
-            if path.lower().endswith(".wav"):
+            if self._uses_metadata_sidecar(path):
+                ext = Path(path).suffix.lower()
+                if ext in {".wav", ".wave", ".aiff", ".aif", ".aifc"}:
+                    # These formats can hold embedded ID3 tags that mutagen can
+                    # read but not write through the easy interface; re-read
+                    # from disk so the editor shows what's actually in the file.
+                    editable_track = metadata.read_track(
+                        path, use_filename_fallback=False
+                    )
+                    editable_track["id"] = track.get("id")
+                else:
+                    editable_track = dict(track)
                 editable_track = self.wav_meta.apply_to_track(editable_track)
+            else:
+                editable_track = metadata.read_track(
+                    path, use_filename_fallback=False
+                )
+                editable_track["id"] = track.get("id")
         except Exception:
             log.exception("Could not read editable metadata for %s", path)
             editable_track = dict(track)
@@ -742,9 +754,9 @@ class MusicWrapperApp:
     def _save_metadata(self, track: dict[str, Any], values: dict[str, Any],
                        art_data: bytes | None, remove_art: bool) -> str | None:
         path = str(track.get("path") or "")
-        is_wav = path.lower().endswith(".wav")
+        use_sidecar = self._uses_metadata_sidecar(path)
         try:
-            if is_wav:
+            if use_sidecar:
                 track_id = track.get("id")
                 if track_id is None:
                     return "Cannot save metadata: track has no library ID."
@@ -781,6 +793,13 @@ class MusicWrapperApp:
         title = updated.get("title") or "song"
         self.toast(f"Updated metadata for \u201c{title}\u201d.")
         return None
+
+    @staticmethod
+    def _uses_metadata_sidecar(path: str) -> bool:
+        return (
+            path.lower().endswith(".wav")
+            or not metadata.supports_tag_writing(path)
+        )
 
     def _replace_track_metadata(self, old_id: Any, updated: dict[str, Any],
                                 new_id: int) -> None:
@@ -1673,20 +1692,20 @@ class MusicWrapperApp:
         return result
 
     def clear_wav_metadata(self) -> None:
-        """Delete every WAV sidecar entry."""
+        """Delete every sidecar metadata entry."""
         count = self.wav_meta.purge_all()
         self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
-        self.toast(f"Cleared {count} WAV metadata override{'s' if count != 1 else ''}.")
+        self.toast(f"Cleared {count} metadata override{'s' if count != 1 else ''}.")
 
     def purge_orphan_wav_metadata(self) -> None:
-        """Delete WAV sidecar entries whose track is no longer in the library."""
+        """Delete sidecar entries whose track is no longer in the library."""
         existing = {t["id"] for t in self.db.all_tracks() if t.get("id") is not None}
         count = self.wav_meta.purge_orphans(existing)
         if count:
-            self.toast(f"Removed {count} orphaned WAV metadata override{'s' if count != 1 else ''}.")
+            self.toast(f"Removed {count} orphaned metadata override{'s' if count != 1 else ''}.")
         else:
-            self.toast("No orphaned WAV metadata found.")
+            self.toast("No orphaned metadata overrides found.")
 
     def reset_settings(self) -> None:
         """Reset all user preferences to defaults, leaving library data untouched."""

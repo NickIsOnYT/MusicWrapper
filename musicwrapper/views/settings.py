@@ -533,8 +533,8 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
 
         wav_card = self._card(
-            tab, "WAV metadata",
-            "WAV edits are stored in MusicWrapper, not in the audio files.",
+            tab, "Metadata overrides",
+            "WAV files and formats without writable tags store metadata edits in MusicWrapper, not in the audio files.",
         )
         from ..wav_meta import _DB_PATH as _wav_db_path
         try:
@@ -550,13 +550,13 @@ class SettingsView(ttk.Frame):
         wav_buttons = ttk.Frame(wav_card, style="Card.TFrame")
         wav_buttons.pack(anchor="w")
         RoundButton(
-            wav_buttons, text="Clear all WAV metadata\u2026",
+            wav_buttons, text="Clear all metadata overrides\u2026",
             icon=icons.photo(wav_buttons, "trash", 14, theme.RED),
             command=self._clear_wav_metadata, kind="normal",
             surface=theme.PANEL, radius=8,
         ).pack(side="left")
         RoundButton(
-            wav_buttons, text="Remove orphaned entries\u2026",
+            wav_buttons, text="Remove orphaned overrides\u2026",
             icon=icons.photo(wav_buttons, "trash", 14, theme.ICON),
             command=self._purge_orphan_wav_metadata, kind="normal",
             surface=theme.PANEL, radius=8,
@@ -1372,10 +1372,10 @@ class SettingsView(ttk.Frame):
 
     def _clear_wav_metadata(self) -> None:
         if not ask_confirm(
-            self, "Clear all WAV metadata",
-            "Delete every stored WAV metadata override?\n\n"
-            "WAV files will fall back to whatever tags are embedded in the "
-            "files themselves. This cannot be undone.",
+            self, "Clear all metadata overrides",
+            "Delete every metadata override stored in MusicWrapper? Files "
+            "will fall back to their embedded tags where available. "
+            "This cannot be undone.",
             confirm_text="Clear all",
         ):
             return
@@ -1383,9 +1383,9 @@ class SettingsView(ttk.Frame):
 
     def _purge_orphan_wav_metadata(self) -> None:
         if not ask_confirm(
-            self, "Remove orphaned WAV metadata",
-            "Delete WAV metadata overrides for files that are no longer in "
-            "your library?\n\nThis is safe to do at any time.",
+            self, "Remove orphaned metadata overrides",
+            "Delete metadata overrides for files that are no longer in your "
+            "library?\n\nThis is safe to do at any time.",
             confirm_text="Remove orphans",
         ):
             return

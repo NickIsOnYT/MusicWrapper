@@ -106,15 +106,10 @@ class MetadataDialog(tk.Toplevel):
         ttk.Label(header, text="Edit metadata", style="CardTitle.TLabel").pack(
             anchor="w"
         )
-        is_wav = str(self.track.get("path") or "").lower().endswith(".wav")
-        subtitle = (
-            "Changes are saved to the MusicWrapper WAV metadata store, not the file."
-            if is_wav else
-            "Changes are written to the audio file and your library."
-        )
         ttk.Label(
             header,
-            text=subtitle,
+            text=("Changes are written to the audio file when supported; "
+                  "otherwise they are stored in MusicWrapper."),
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(2, 12))
 

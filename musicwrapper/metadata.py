@@ -539,6 +539,22 @@ def write_track(path: str | os.PathLike[str], values: dict[str, Any],
     return refreshed
 
 
+def supports_tag_writing(path: str | os.PathLike[str]) -> bool:
+    """Return whether Mutagen can expose writable tags for this audio file."""
+    try:
+        audio = MutagenFile(str(path), easy=True)
+        if audio is None or not callable(getattr(audio, "save", None)):
+            return False
+        if getattr(audio, "tags", None) is None:
+            add_tags = getattr(audio, "add_tags", None)
+            if not callable(add_tags):
+                return False
+            add_tags()
+        return getattr(audio, "tags", None) is not None
+    except Exception:
+        return False
+
+
 def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:
     root = os.path.normpath(os.path.abspath(str(root)))
     for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):

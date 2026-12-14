@@ -1,8 +1,8 @@
-"""Sidecar metadata store for WAV files.
+"""Sidecar metadata store for audio files without reliable tag writing.
 
-WAV files are not reliably writable via mutagen on all platforms, so edits are
-stored here instead of in the audio file itself.  The store lives in a small
-SQLite database alongside the main library database.
+Files whose format does not support writable tags (WAV, WebM, MKV, AVI, and
+others) store edits here instead of in the audio file itself.  The store lives
+in a small SQLite database alongside the main library database.
 """
 from __future__ import annotations
 
@@ -40,12 +40,8 @@ _FIELDS = ("title", "artist", "album", "genre", "year",
            "track_number", "disc_number", "art_key")
 
 
-def _is_wav(path: str) -> bool:
-    return Path(path).suffix.lower() == ".wav"
-
-
 class WavMetaStore:
-    """Thread-safe sidecar metadata store for WAV files."""
+    """Thread-safe sidecar metadata store keyed by library track ID."""
 
     def __init__(self, path: str | Path | None = None):
         self._path = Path(path) if path else _DB_PATH
@@ -85,7 +81,7 @@ class WavMetaStore:
         art_data: bytes | None = None,
         remove_art: bool = False,
     ) -> str | None:
-        """Persist sidecar metadata for one WAV track.
+        """Persist sidecar metadata for one track.
 
         Returns the art_key that was stored (or None), so the caller can update
         the in-memory track dict.
