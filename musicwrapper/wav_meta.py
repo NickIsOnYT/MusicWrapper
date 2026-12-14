@@ -1,0 +1,232 @@
+"""Sidecar metadata store for WAV files.
+
+WAV files are not reliably writable via mutagen on all platforms, so edits are
+stored here instead of in the audio file itself.  The store lives in a small
+SQLite database alongside the main library database.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+from . import config
+
+_DB_PATH = config.DATA_DIR / "wav_metadata.db"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS wav_metadata (
+    track_id      INTEGER PRIMARY KEY,
+    title         TEXT,
+    artist        TEXT,
+    album         TEXT,
+    genre         TEXT,
+    year          INTEGER,
+    track_number  INTEGER,
+    disc_number   INTEGER,
+    art_key       TEXT
+);
+
+CREATE TABLE IF NOT EXISTS wav_art (
+    key   TEXT PRIMARY KEY,
+    data  BLOB NOT NULL
+);
+"""
+
+# Fields stored in the sidecar (all are nullable - None means "not overridden").
+_FIELDS = ("title", "artist", "album", "genre", "year",
+           "track_number", "disc_number", "art_key")
+
+
+def _is_wav(path: str) -> bool:
+    return Path(path).suffix.lower() == ".wav"
+
+
+class WavMetaStore:
+    """Thread-safe sidecar metadata store for WAV files."""
+
+    def __init__(self, path: str | Path | None = None):
+        self._path = Path(path) if path else _DB_PATH
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self._path), check_same_thread=False, timeout=30
+        )
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
+        self._restore_art_cache()
+
+    def _restore_art_cache(self) -> None:
+        """Re-populate the main art cache from wav_art for any missing files."""
+        from . import metadata as md
+        with self._lock:
+            rows = self._conn.execute("SELECT key, data FROM wav_art").fetchall()
+        for row in rows:
+            key = row["key"]
+            data = row["data"]
+            cache_file = md.art_cache_path(key)
+            if not cache_file.exists():
+                try:
+                    cache_file.write_bytes(data)
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------------ write
+
+    def save(
+        self,
+        track_id: int,
+        values: dict[str, Any],
+        art_data: bytes | None = None,
+        remove_art: bool = False,
+    ) -> str | None:
+        """Persist sidecar metadata for one WAV track.
+
+        Returns the art_key that was stored (or None), so the caller can update
+        the in-memory track dict.
+        """
+        from . import metadata as md
+
+        art_key: str | None = values.get("art_key")
+
+        if remove_art:
+            art_key = None
+        elif art_data is not None:
+            # Store the raw bytes in wav_art and derive the key from them.
+            art_key = md._store_art(art_data)
+            if art_key is not None:
+                with self._lock:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO wav_art (key, data) VALUES (?, ?)",
+                        (art_key, art_data),
+                    )
+
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO wav_metadata
+                       (track_id, title, artist, album, genre, year,
+                        track_number, disc_number, art_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(track_id) DO UPDATE SET
+                       title=excluded.title,
+                       artist=excluded.artist,
+                       album=excluded.album,
+                       genre=excluded.genre,
+                       year=excluded.year,
+                       track_number=excluded.track_number,
+                       disc_number=excluded.disc_number,
+                       art_key=excluded.art_key""",
+                (
+                    int(track_id),
+                    values.get("title") or None,
+                    values.get("artist") or None,
+                    values.get("album") or None,
+                    values.get("genre") or None,
+                    values.get("year"),
+                    values.get("track_number"),
+                    values.get("disc_number"),
+                    art_key,
+                ),
+            )
+            self._conn.commit()
+
+        return art_key
+
+    # ------------------------------------------------------------------ read
+
+    def load(self, track_id: int) -> dict[str, Any] | None:
+        """Return the sidecar row for *track_id*, or None if there is none."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wav_metadata WHERE track_id=?", (int(track_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def apply_to_track(self, track: dict[str, Any]) -> dict[str, Any]:
+        """Return a copy of *track* with any sidecar overrides applied."""
+        track_id = track.get("id")
+        if track_id is None:
+            return track
+        row = self.load(int(track_id))
+        if row is None:
+            return track
+        result = dict(track)
+        for field in _FIELDS:
+            value = row.get(field)
+            if value is not None:
+                result[field] = value
+        return result
+
+    def apply_to_tracks(self, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Bulk-apply sidecar overrides for a list of tracks efficiently."""
+        if not tracks:
+            return tracks
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM wav_metadata"
+            ).fetchall()
+        overrides: dict[int, dict[str, Any]] = {int(r["track_id"]): dict(r) for r in rows}
+        if not overrides:
+            return tracks
+        result = []
+        for track in tracks:
+            tid = track.get("id")
+            row = overrides.get(int(tid)) if tid is not None else None
+            if row is None:
+                result.append(track)
+            else:
+                merged = dict(track)
+                for field in _FIELDS:
+                    value = row.get(field)
+                    if value is not None:
+                        merged[field] = value
+                result.append(merged)
+        return result
+
+    # ------------------------------------------------------------------ maintenance
+
+    def track_ids(self) -> list[int]:
+        """Return all track IDs that have sidecar entries."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_id FROM wav_metadata"
+            ).fetchall()
+        return [int(r["track_id"]) for r in rows]
+
+    def purge_all(self) -> int:
+        """Delete every sidecar entry. Returns the number of rows removed."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM wav_metadata")
+            self._conn.execute("DELETE FROM wav_art")
+            self._conn.commit()
+        return cur.rowcount
+
+    def purge_orphans(self, existing_ids: set[int]) -> int:
+        """Delete entries whose track_id is no longer in the library.
+
+        Returns the number of rows removed.
+        """
+        stale = [tid for tid in self.track_ids() if tid not in existing_ids]
+        if not stale:
+            return 0
+        with self._lock:
+            for i in range(0, len(stale), 500):
+                chunk = stale[i:i + 500]
+                self._conn.execute(
+                    f"DELETE FROM wav_metadata WHERE track_id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+            self._conn.commit()
+        return len(stale)
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass

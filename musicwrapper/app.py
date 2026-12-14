@@ -27,6 +27,7 @@ from .views.library import LibraryView
 from .views.player_bar import PlayerBar
 from .views.player_screen import PlayerScreen
 from .views.sidebar import Sidebar
+from .wav_meta import WavMetaStore
 from .windows import SettingsWindow, WrappedWindow
 
 log = logging.getLogger("musicwrapper")
@@ -38,6 +39,7 @@ class MusicWrapperApp:
     def __init__(self) -> None:
         log_bus()
         self.db = Database()
+        self.wav_meta = WavMetaStore()
         saved_theme = self.db.get_setting("theme", LIGHT_THEME) or LIGHT_THEME
         theme.set_mode(saved_theme)
         theme.set_accent(
@@ -695,14 +697,32 @@ class MusicWrapperApp:
 
     def _save_metadata(self, track: dict[str, Any], values: dict[str, Any],
                        art_data: bytes | None, remove_art: bool) -> str | None:
+        path = str(track.get("path") or "")
+        is_wav = path.lower().endswith(".wav")
         try:
-            updated = metadata.write_track(
-                str(track.get("path") or ""), values,
-                art_data=art_data, remove_art=remove_art,
-            )
-            new_id = self.db.upsert_track(updated)
+            if is_wav:
+                track_id = track.get("id")
+                if track_id is None:
+                    return "Cannot save metadata: track has no library ID."
+                art_key = self.wav_meta.save(
+                    int(track_id), values,
+                    art_data=art_data, remove_art=remove_art,
+                )
+                updated = dict(track)
+                updated.update({k: v for k, v in values.items() if v is not None})
+                if remove_art:
+                    updated["art_key"] = None
+                elif art_key:
+                    updated["art_key"] = art_key
+                new_id = int(track_id)
+            else:
+                updated = metadata.write_track(
+                    path, values,
+                    art_data=art_data, remove_art=remove_art,
+                )
+                new_id = self.db.upsert_track(updated)
         except Exception as exc:
-            log.exception("Could not save metadata for %s", track.get("path"))
+            log.exception("Could not save metadata for %s", path)
             return f"Could not save metadata:\n{exc}"
 
         updated["id"] = new_id
@@ -1091,6 +1111,7 @@ class MusicWrapperApp:
         if not track:
             self.toast("That song is no longer in your library.")
             return
+        track = self.wav_meta.apply_to_track(track)
         self.play_tracks([track], 0)
 
     def play_next(self, track: dict[str, Any]) -> None:
@@ -1478,6 +1499,26 @@ class MusicWrapperApp:
         except Exception:
             pass
         self.reveal_path(str(config.DATA_DIR))
+
+    def apply_wav_overrides(self, tracks: list[dict]) -> list[dict]:
+        """Stamp WAV sidecar metadata onto a list of tracks in-place."""
+        return self.wav_meta.apply_to_tracks(tracks)
+
+    def clear_wav_metadata(self) -> None:
+        """Delete every WAV sidecar entry."""
+        count = self.wav_meta.purge_all()
+        self.library_view.refresh(preserve_scroll=True)
+        self.refresh_sidebar()
+        self.toast(f"Cleared {count} WAV metadata override{'s' if count != 1 else ''}.")
+
+    def purge_orphan_wav_metadata(self) -> None:
+        """Delete WAV sidecar entries whose track is no longer in the library."""
+        existing = {t["id"] for t in self.db.all_tracks() if t.get("id") is not None}
+        count = self.wav_meta.purge_orphans(existing)
+        if count:
+            self.toast(f"Removed {count} orphaned WAV metadata override{'s' if count != 1 else ''}.")
+        else:
+            self.toast("No orphaned WAV metadata found.")
 
     def reset_settings(self) -> None:
         """Reset all user preferences to defaults, leaving library data untouched."""

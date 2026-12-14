@@ -565,6 +565,37 @@ class SettingsView(ttk.Frame):
             surface=theme.PANEL, radius=8,
         ).pack(anchor="w")
 
+        wav_card = self._card(
+            tab, "WAV metadata",
+            "MusicWrapper stores metadata edits for WAV files in a separate "
+            "database rather than writing to the audio file.",
+        )
+        from ..wav_meta import _DB_PATH as _wav_db_path
+        try:
+            wav_db_size = _wav_db_path.stat().st_size
+            size_text = self._format_bytes(wav_db_size)
+        except OSError:
+            size_text = "0 B"
+        ttk.Label(
+            wav_card,
+            text=f"Database size: {size_text}",
+            style="CardMuted.TLabel",
+        ).pack(anchor="w", pady=(0, 8))
+        wav_buttons = ttk.Frame(wav_card, style="Card.TFrame")
+        wav_buttons.pack(anchor="w")
+        RoundButton(
+            wav_buttons, text="Clear all WAV metadata\u2026",
+            icon=icons.photo(wav_buttons, "trash", 14, theme.RED),
+            command=self._clear_wav_metadata, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+        RoundButton(
+            wav_buttons, text="Remove orphaned entries\u2026",
+            icon=icons.photo(wav_buttons, "trash", 14, theme.ICON),
+            command=self._purge_orphan_wav_metadata, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(8, 0))
+
     def _playback_tab(self) -> None:
         tab = self._tab("Playback")
         body = self._card(tab, "VLC playback")
@@ -1188,6 +1219,35 @@ class SettingsView(ttk.Frame):
             f"Cleared all Wrapped data ({removed:,} play"
             f"{'' if removed == 1 else 's'})."
         )
+
+    @staticmethod
+    def _format_bytes(n: int) -> str:
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return f"{n:,.0f} {unit}" if unit == "B" else f"{n / 1024:.1f} {unit}"
+            n //= 1024
+        return f"{n} GB"
+
+    def _clear_wav_metadata(self) -> None:
+        if not ask_confirm(
+            self, "Clear all WAV metadata",
+            "Delete every stored WAV metadata override?\n\n"
+            "WAV files will fall back to whatever tags are embedded in the "
+            "files themselves. This cannot be undone.",
+            confirm_text="Clear all",
+        ):
+            return
+        self.app.clear_wav_metadata()
+
+    def _purge_orphan_wav_metadata(self) -> None:
+        if not ask_confirm(
+            self, "Remove orphaned WAV metadata",
+            "Delete WAV metadata overrides for files that are no longer in "
+            "your library?\n\nThis is safe to do at any time.",
+            confirm_text="Remove orphans",
+        ):
+            return
+        self.app.purge_orphan_wav_metadata()
 
     def _reset_settings(self) -> None:
         if not ask_confirm(

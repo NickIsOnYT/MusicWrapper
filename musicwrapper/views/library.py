@@ -642,7 +642,7 @@ class LibraryView(ttk.Frame):
     # ------------------------------------------------------------------ data
     def refresh(self, preserve_scroll: bool = True) -> None:
         previous = self._current_scroll() if preserve_scroll else 0.0
-        self._all_tracks = self.app.db.all_tracks()
+        self._all_tracks = self.app.apply_wav_overrides(self.app.db.all_tracks())
         self._apply(preserve_scroll, previous)
 
     def _current_scroll(self) -> float:
