@@ -294,8 +294,8 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(
             visualizer,
-            text="A small button in the fullscreen player shows or hides it. "
-                 "The choice is remembered.",
+            text="A button in the top right of the fullscreen player shows or "
+                 "hides it. The choice is remembered.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
 

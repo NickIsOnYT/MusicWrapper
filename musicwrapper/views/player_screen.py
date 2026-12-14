@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import random
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
@@ -41,6 +42,10 @@ class PlayerScreen(ttk.Frame):
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
         self._viz_after: str | None = None
         self._viz_phase = 0.0
+        self._viz_levels: list[float] = []
+        self._viz_peaks: list[float] = []
+        self._viz_offsets: list[float] = []
+        self._viz_slot_height = 0
         self._build()
         self.refresh_queue(force=True)
         self.set_track(None)
@@ -71,21 +76,28 @@ class PlayerScreen(ttk.Frame):
         ttk.Label(header, text="Now playing", style="Heading.TLabel").grid(
             row=0, column=0, sticky="w"
         )
+        self.viz_toggle_button = RoundButton(
+            header, text="Show visualizer",
+            icon=self._icon("music", 14), command=self._toggle_visualizer,
+            kind="normal", surface=theme.BG, radius=8,
+        )
+        self.viz_toggle_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
         self.back_button = RoundButton(
             header, text="Back to library",
             icon=self._icon("collapse", 16),
             command=self.app.hide_player_screen, kind="normal",
             surface=theme.BG, radius=8,
         )
-        self.back_button.grid(row=0, column=1, sticky="e")
+        self.back_button.grid(row=0, column=2, sticky="e")
 
         self._build_details()
         self._build_queue()
 
     def _build_details(self) -> None:
-        card = ttk.Frame(self, style="Outlined.TFrame", padding=22)
+        card = ttk.Frame(self, style="Outlined.TFrame", padding=(22, 22, 22, 0))
         card.grid(row=1, column=0, sticky="nsew", padx=(24, 12), pady=(0, 20))
         card.grid_columnconfigure(0, weight=1)
+        self._details_card = card
 
         self.art_label = tk.Label(card, bg=theme.PANEL, bd=0)
         self.art_label.grid(row=0, column=0, pady=(0, 16))
@@ -184,21 +196,15 @@ class PlayerScreen(ttk.Frame):
 
         card.grid_rowconfigure(7, weight=1)
         self.viz_frame = ttk.Frame(card, style="Card.TFrame")
-        self.viz_frame.grid(row=7, column=0, sticky="sew", pady=(14, 0))
-        self.viz_frame.grid_columnconfigure(0, weight=1)
-        self.viz_frame.grid_rowconfigure(0, weight=1)
+        self.viz_frame.grid(row=7, column=0, sticky="nsew", pady=(8, 0))
+        self.viz_frame.grid_propagate(False)
         self.viz_canvas = tk.Canvas(
-            self.viz_frame, height=84, bg=theme.PANEL_ALT, bd=0,
-            highlightthickness=1, highlightbackground=theme.BORDER_SOFT,
+            self.viz_frame, bg=theme.PANEL, bd=0, highlightthickness=0,
+            height=1,
         )
-        self.viz_canvas.grid(row=0, column=0, sticky="nsew")
-        self.viz_canvas.bind("<Configure>", lambda _e: self._draw_visualizer())
-        self.viz_toggle_button = RoundButton(
-            self.viz_frame, text="Visualizer",
-            icon=self._icon("music", 14), command=self._toggle_visualizer,
-            kind="normal", surface=theme.PANEL, radius=8,
-        )
-        self.viz_toggle_button.grid(row=1, column=0, pady=(8, 0))
+        self.viz_canvas.place(relx=0, rely=1, relwidth=1, anchor="sw")
+        self.viz_frame.bind("<Configure>", self._on_viz_slot_configure)
+        self.viz_canvas.bind("<Configure>", lambda _e: self._draw_visualizer(False))
 
     def _build_queue(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=18)
@@ -395,9 +401,15 @@ class PlayerScreen(ttk.Frame):
             return
         if not self._viz_enabled:
             self._viz_visible = False
+            self.viz_toggle_button.grid_remove()
             self.viz_frame.grid_remove()
+            if hasattr(self, "_details_card"):
+                self._details_card.configure(padding=22)
             self._stop_visualizer()
             return
+        self.viz_toggle_button.grid()
+        if hasattr(self, "_details_card"):
+            self._details_card.configure(padding=(22, 22, 22, 0))
         self.viz_frame.grid()
         self._sync_visualizer_widgets()
 
@@ -409,14 +421,15 @@ class PlayerScreen(ttk.Frame):
     def _sync_visualizer_widgets(self) -> None:
         if not hasattr(self, "viz_toggle_button"):
             return
-        self.viz_toggle_button.configure(
-            text="Hide visualizer" if self._viz_visible else "Show visualizer"
+        self.viz_toggle_button.set_text(
+            "Hide visualizer" if self._viz_visible else "Show visualizer"
         )
         if self._viz_visible:
-            self.viz_canvas.grid()
+            self.viz_canvas.place(relx=0, rely=1, relwidth=1, anchor="sw")
+            self._fit_visualizer_canvas()
             self._schedule_visualizer()
         else:
-            self.viz_canvas.grid_remove()
+            self.viz_canvas.place_forget()
             self._stop_visualizer()
 
     def _toggle_visualizer(self) -> None:
@@ -437,11 +450,32 @@ class PlayerScreen(ttk.Frame):
                 pass
             self._viz_after = None
 
+    def _on_viz_slot_configure(self, event) -> None:
+        height = max(0, int(event.height))
+        if height == self._viz_slot_height:
+            return
+        self._viz_slot_height = height
+        self._fit_visualizer_canvas()
+
+    def _fit_visualizer_canvas(self) -> None:
+        if not self._viz_visible or not hasattr(self, "viz_canvas"):
+            return
+        try:
+            slot = max(0, int(self.viz_frame.winfo_height()))
+        except tk.TclError:
+            return
+        # The slot is the leftover area below the player controls. Never let
+        # the bars grow outside it, even if the window is resized.
+        height = max(1, slot)
+        self.viz_canvas.configure(height=height)
+        self.viz_canvas.place(relx=0, rely=1, relwidth=1, height=height,
+                              anchor="sw")
+
     def _schedule_visualizer(self) -> None:
         if not self._viz_visible or self._viz_after is not None:
             return
         try:
-            self._viz_after = self.after(60, self._animate_visualizer)
+            self._viz_after = self.after(33, self._animate_visualizer)
         except tk.TclError:
             self._viz_after = None
 
@@ -449,13 +483,53 @@ class PlayerScreen(ttk.Frame):
         self._viz_after = None
         if not self._viz_visible:
             return
-        if self._playing:
-            self._viz_phase += 0.24
-        self._draw_visualizer()
+        self._draw_visualizer(True)
         self._schedule_visualizer()
 
-    def _draw_visualizer(self) -> None:
-        if not hasattr(self, "viz_canvas"):
+    def _bar_count(self, width: int) -> int:
+        return max(18, min(48, width // 14))
+
+    def _update_viz_levels(self, count: int) -> None:
+        if len(self._viz_levels) != count:
+            self._viz_levels = [0.04] * count
+            self._viz_peaks = [0.04] * count
+            self._viz_offsets = [random.random() * math.tau for _ in range(count)]
+        if not self._playing:
+            for index in range(count):
+                self._viz_levels[index] *= 0.78
+                self._viz_peaks[index] = max(
+                    self._viz_levels[index],
+                    self._viz_peaks[index] - 0.016,
+                )
+            return
+        self._viz_phase += 0.28
+        phase = self._viz_phase
+        pulse = 0.55 + 0.45 * abs(math.sin(phase * 0.53))
+        for index in range(count):
+            freq = index / max(1, count - 1)
+            bass = 1.0 - freq
+            offset = self._viz_offsets[index]
+            speed = 0.85 + 2.4 * freq
+            wave = (
+                abs(math.sin(phase * speed + offset)) * (0.55 + 0.35 * bass)
+                + abs(math.sin(phase * (1.7 + freq * 2.2) + offset * 1.9)) * 0.32
+            )
+            target = min(1.0, (0.06 + wave * 0.9) * pulse * (0.62 + 0.5 * bass))
+            if random.random() < 0.06:
+                target = min(1.0, target + 0.18 + 0.4 * random.random() * bass)
+            current = self._viz_levels[index]
+            if target > current:
+                current += (target - current) * 0.62
+            else:
+                current += (target - current) * 0.14
+            self._viz_levels[index] = current
+            if current > self._viz_peaks[index]:
+                self._viz_peaks[index] = current
+            else:
+                self._viz_peaks[index] = max(current, self._viz_peaks[index] - 0.012)
+
+    def _draw_visualizer(self, update: bool = True) -> None:
+        if not hasattr(self, "viz_canvas") or not self._viz_visible:
             return
         canvas = self.viz_canvas
         width = max(1, canvas.winfo_width())
@@ -463,27 +537,42 @@ class PlayerScreen(ttk.Frame):
         canvas.delete("all")
         if width <= 2 or height <= 2:
             return
-        count = max(12, min(64, width // 13))
+        count = self._bar_count(width)
+        if update:
+            self._update_viz_levels(count)
+        elif len(self._viz_levels) != count:
+            self._update_viz_levels(count)
         gap = 3
-        bar_width = max(2, (width - gap * (count + 1)) / count)
-        centre = height / 2
-        base = theme.mix(theme.ACCENT, theme.PANEL_ALT, 0.15)
-        accent = theme.ACCENT
-        energy = 1.0 if self._playing else 0.22
+        bar_width = max(3, (width - gap * (count + 1)) / count)
+        floor = height - 1
+        usable = max(8.0, height - 6)
+        low = theme.mix(theme.ACCENT, theme.PANEL, 0.42)
+        mid = theme.ACCENT
+        high = theme.ACCENT_HOVER
+        peak_fill = theme.mix(theme.ACCENT_HOVER, theme.TEXT, 0.25)
+        canvas.create_line(
+            0, floor, width, floor,
+            fill=theme.mix(theme.ACCENT, theme.PANEL, 0.72), width=1,
+        )
         for index in range(count):
-            phase = self._viz_phase + index * 0.55
-            wave = (
-                math.sin(phase) * 0.45
-                + math.sin(phase * 1.7 + 0.9) * 0.30
-                + math.sin(phase * 0.43 + 2.1) * 0.25
-            )
-            level = 0.12 + abs(wave) * 0.82 * energy
-            span = max(4.0, (height - 12) * min(1.0, level))
+            level = max(0.0, min(1.0, self._viz_levels[index]))
+            peak = max(level, min(1.0, self._viz_peaks[index]))
             left = gap + index * (bar_width + gap)
             right = left + bar_width
+            bar_h = max(2.0, usable * level)
+            top = floor - bar_h
+            split = top + bar_h * 0.45
             canvas.create_rectangle(
-                left, centre - span / 2, right, centre + span / 2,
-                fill=accent if index % 5 == 0 else base, outline="",
+                left, split, right, floor, fill=low, outline="",
+            )
+            canvas.create_rectangle(
+                left, top, right, split, fill=mid if level < 0.82 else high,
+                outline="",
+            )
+            peak_y = floor - usable * peak
+            canvas.create_rectangle(
+                left, peak_y - 2, right, peak_y,
+                fill=peak_fill, outline="",
             )
 
     def set_error(self, message: str) -> None:

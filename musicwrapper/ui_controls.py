@@ -133,6 +133,13 @@ class RoundButton(tk.Canvas):
     # ------------------------------------------------------------------ public
     def set_icon(self, icon) -> None:
         self._icon = icon
+        self._resize_and_draw()
+
+    def set_text(self, text: str) -> None:
+        self._text = text
+        self._resize_and_draw()
+
+    def _resize_and_draw(self) -> None:
         self._size = self._measure()
         self.configure(width=self._size[0], height=self._size[1])
         self._draw()
