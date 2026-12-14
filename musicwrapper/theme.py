@@ -533,6 +533,14 @@ def apply_ttk(root: tk.Misc) -> None:
     base_font = font(9)
     style.configure(".", font=base_font)
 
+    # The themed paned-window sash otherwise falls back to the platform's
+    # bright default, which is especially stark against the dark sidebar.
+    sash_color = "#4A4A4A" if MODE == "dark" else BORDER
+    style.configure(
+        "TPanedwindow", background=sash_color,
+        sashthickness=5, sashrelief="flat",
+    )
+
     style.configure("TFrame", background=BG)
     style.configure("Panel.TFrame", background=PANEL)
     style.configure("Sidebar.TFrame", background=SIDEBAR)
