@@ -287,9 +287,6 @@ class MusicWrapperApp:
                 None,
                 ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
             ]),
-            ("Help", [
-                ("About MusicWrapper", self._about, ""),
-            ]),
         ]
         return MenuBar(master, menus)
 
@@ -506,14 +503,6 @@ class MusicWrapperApp:
     def focus_search(self) -> None:
         self.show_view("library")
         self.library_view.set_search_focus()
-
-    def _about(self) -> None:
-        messagebox.showinfo(
-            f"About {config.APP_NAME}",
-            f"{config.APP_NAME} {config.VERSION}\n\n"
-            f"Data folder:\n{config.DATA_DIR}",
-            parent=self.root,
-        )
 
     # ------------------------------------------------------------------ views
     def show_view(self, name: str) -> None:
