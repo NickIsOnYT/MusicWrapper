@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
+import tkinter.font as tkfont
 from datetime import datetime
 from tkinter import ttk
 from typing import Any
@@ -61,6 +62,8 @@ GRID_TILE_H = 200
 GRID_SECTION_H = 24
 GRID_GAP = 14
 GRID_PAD = 14
+DETAILS_DISC_ROW_H = 20
+DETAILS_TRACK_ROW_H = 58
 ROW_BADGE_GUTTER = 28
 ROW_TITLE_GAP = 10
 
@@ -97,6 +100,11 @@ class LibraryView(ttk.Frame):
         self._search_icon: ImageTk.PhotoImage | None = None
         self._art_cache: dict[Any, ImageTk.PhotoImage] = {}
         self._grid_photos: list[ImageTk.PhotoImage] = []
+        self._details_rows: list[tuple[str, Any, int, int]] = []
+        self._details_layout_after: str | None = None
+        self._details_font: tkfont.Font | None = None
+        self._details_separator_font: tkfont.Font | None = None
+        self._details_photos: list[ImageTk.PhotoImage] = []
         self._grid_redraw_after: str | None = None
         self._grid_rendering = False
         self._grid_first = 0.0
@@ -192,12 +200,29 @@ class LibraryView(ttk.Frame):
                                  selectmode="browse")
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree_scrollbar = ttk.Scrollbar(
-            self.tree_frame, orient="vertical", command=self.tree.yview
+            self.tree_frame, orient="vertical", command=self._library_yview
         )
         self.tree_scrollbar.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
+        self.tree.configure(yscrollcommand=self._on_tree_yscroll)
         self.tree_frame.grid_rowconfigure(0, weight=1)
         self.tree_frame.grid_columnconfigure(0, weight=1)
+
+        self.details_canvas = tk.Canvas(
+            self.tree_frame, bg=theme.PANEL, highlightthickness=0, bd=0,
+        )
+        self.details_canvas.configure(yscrollcommand=self._on_details_yscroll)
+        self.details_canvas.bind("<Configure>", lambda _e: self._draw_details_canvas())
+        self.details_canvas.bind("<Button-1>", self._details_click)
+        self.details_canvas.bind("<Double-1>", self._details_double_click)
+        self.details_canvas.bind("<Button-3>", self._details_context_menu)
+        self.details_canvas.bind("<Return>", lambda _e: self._play_selected())
+        self.details_canvas.bind(
+            "<Up>", lambda _e: self._move_details_selection(-1),
+        )
+        self.details_canvas.bind(
+            "<Down>", lambda _e: self._move_details_selection(1),
+        )
+        self.tree.bind("<Configure>", self._schedule_details_layout, add="+")
 
         self._configure_tree()
         self.tree.tag_configure("odd", background=theme.PANEL, foreground=theme.TEXT)
@@ -207,7 +232,8 @@ class LibraryView(ttk.Frame):
             font=theme.font(9, "bold"),
         )
         self.tree.tag_configure(
-            "disc_separator", background=theme.SURFACE_3,
+            "disc_separator",
+            background=theme.mix(theme.SURFACE_3, theme.WHITE, 0.08),
             foreground=theme.MUTED, font=theme.font(8, "bold"),
         )
         self.tree.bind("<Double-1>", self._double_click)
@@ -305,7 +331,11 @@ class LibraryView(ttk.Frame):
     def _configure_tree(self) -> None:
         style = "LibraryLarge.Treeview" if self._view_mode == "details_plus" else "Library.Treeview"
         if self._view_mode == "details_plus":
-            ttk.Style(self).configure(style, rowheight=58)
+            rowheight = (
+                DETAILS_DISC_ROW_H if self._sort_key == "track"
+                else DETAILS_TRACK_ROW_H
+            )
+            ttk.Style(self).configure(style, rowheight=rowheight)
             columns = self._display_columns()
             self.tree.configure(columns=columns, show=("tree", "headings"),
                                 style=style)
@@ -336,7 +366,58 @@ class LibraryView(ttk.Frame):
                 stretch=column in {"title", "artist", "album", "genre", "path"},
                 anchor=anchor,
             )
+        try:
+            self._details_font = tkfont.Font(
+                root=self.tree,
+                font=ttk.Style(self.tree).lookup(style, "font") or theme.font(9),
+            )
+        except tk.TclError:
+            self._details_font = tkfont.Font(root=self.tree, font=theme.font(9))
+        self._details_separator_font = tkfont.Font(
+            root=self.tree, font=theme.font(8, "bold"),
+        )
         self._apply_selection_style()
+
+    def _uses_details_canvas(self) -> bool:
+        return self._view_mode == "details_plus" and self._sort_key == "track"
+
+    def _library_yview(self, *args) -> None:
+        view = self.details_canvas if self._uses_details_canvas() else self.tree
+        view.yview(*args)
+
+    def _on_tree_yscroll(self, first: str, last: str) -> None:
+        if not self._uses_details_canvas():
+            self.tree_scrollbar.set(first, last)
+
+    def _on_details_yscroll(self, first: str, last: str) -> None:
+        if self._uses_details_canvas():
+            self.tree_scrollbar.set(first, last)
+
+    def _schedule_details_layout(self, _event=None) -> None:
+        if self._details_layout_after is None:
+            self._details_layout_after = self.after_idle(self._layout_details_canvas)
+
+    def _layout_details_canvas(self) -> None:
+        self._details_layout_after = None
+        if not self._uses_details_canvas():
+            self.details_canvas.place_forget()
+            return
+        height, width = self.tree.winfo_height(), self.tree.winfo_width()
+        if height <= 1 or width <= 1:
+            return
+        heading_height = 0
+        saw_heading = False
+        for y in range(height):
+            if self.tree.identify_region(1, y) == "heading":
+                saw_heading = True
+            elif saw_heading:
+                heading_height = y
+                break
+        self.details_canvas.place(
+            x=0, y=heading_height, width=width,
+            height=max(1, height - heading_height),
+        )
+        self._draw_details_canvas()
 
     def _apply_selection_style(self) -> None:
         """Show the playing track in accent colours even when it is selected."""
@@ -653,19 +734,23 @@ class LibraryView(ttk.Frame):
         return "break"
 
     def _grid_wheel(self, event) -> str | None:
-        if self._view_mode != "grid" or not self.grid_canvas.winfo_ismapped():
+        if self._view_mode == "grid" and self.grid_canvas.winfo_ismapped():
+            canvas = self.grid_canvas
+        elif self._uses_details_canvas() and self.details_canvas.winfo_ismapped():
+            canvas = self.details_canvas
+        else:
             return None
         try:
-            pointer_x, pointer_y = self.grid_canvas.winfo_pointerxy()
-            left = self.grid_canvas.winfo_rootx()
-            top = self.grid_canvas.winfo_rooty()
+            pointer_x, pointer_y = canvas.winfo_pointerxy()
+            left = canvas.winfo_rootx()
+            top = canvas.winfo_rooty()
         except tk.TclError:
             return None
-        if not (left <= pointer_x < left + self.grid_canvas.winfo_width()
-                and top <= pointer_y < top + self.grid_canvas.winfo_height()):
+        if not (left <= pointer_x < left + canvas.winfo_width()
+                and top <= pointer_y < top + canvas.winfo_height()):
             return None
         step = -3 if getattr(event, "delta", 0) > 0 else 3
-        self.grid_canvas.yview_scroll(step, "units")
+        canvas.yview_scroll(step, "units")
         return "break"
 
     def _grid_motion(self, event) -> None:
@@ -680,7 +765,12 @@ class LibraryView(ttk.Frame):
 
     def _current_scroll(self) -> float:
         try:
-            view = (self.grid_canvas if self._view_mode == "grid" else self.tree)
+            if self._view_mode == "grid":
+                view = self.grid_canvas
+            elif self._uses_details_canvas():
+                view = self.details_canvas
+            else:
+                view = self.tree
             return float(view.yview()[0])
         except (tk.TclError, IndexError):
             return 0.0
@@ -824,6 +914,8 @@ class LibraryView(ttk.Frame):
             self._update_empty_state()
             self._schedule_grid_redraw()
         else:
+            if not preserve_scroll and self._uses_details_canvas():
+                self.details_canvas.yview_moveto(0)
             self._render_tree()
             self._update_labels()
             self._update_empty_state()
@@ -833,7 +925,12 @@ class LibraryView(ttk.Frame):
 
     def _restore_scroll(self, previous: float) -> None:
         try:
-            view = (self.grid_canvas if self._view_mode == "grid" else self.tree)
+            if self._view_mode == "grid":
+                view = self.grid_canvas
+            elif self._uses_details_canvas():
+                view = self.details_canvas
+            else:
+                view = self.tree
             view.yview_moveto(previous)
         except tk.TclError:
             pass
@@ -913,9 +1010,195 @@ class LibraryView(ttk.Frame):
             for column in self._display_columns()
         )
 
+    def _make_details_rows(self) -> list[tuple[str, Any, int, int]]:
+        rows: list[tuple[str, Any, int, int]] = []
+        previous_group = None
+        for index, track in enumerate(self._visible):
+            artist = str(track.get("artist") or "Unknown Artist").strip()
+            album = str(track.get("album") or "Unknown Album").strip()
+            try:
+                disc = max(1, int(track.get("disc_number") or 1))
+            except (TypeError, ValueError):
+                disc = 1
+            group = (artist.casefold(), album.casefold(), disc)
+            if group != previous_group:
+                name = " — ".join(part for part in (artist, album) if part)
+                rows.append((
+                    "separator", f"{name or 'Unknown album'} · Disc {disc}",
+                    -1, self._details_disc_height(),
+                ))
+                previous_group = group
+            rows.append(("track", track, index, DETAILS_TRACK_ROW_H))
+        return rows
+
+    def _details_disc_height(self) -> int:
+        font = self._details_separator_font
+        return max(
+            DETAILS_DISC_ROW_H,
+            (font.metrics("linespace") + 6) if font is not None else 0,
+        )
+
+    def _fit_details_text(self, text: str, width: int,
+                          font: tkfont.Font | None = None) -> str:
+        measure_font = font or self._details_font
+        if not text or width <= 0 or measure_font is None:
+            return "" if width <= 0 else text
+        if measure_font.measure(text) <= width:
+            return text
+        low, high = 0, len(text)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if measure_font.measure(text[:middle].rstrip() + "…") <= width:
+                low = middle
+            else:
+                high = middle - 1
+        return text[:low].rstrip() + "…" if low else "…"
+
+    def _draw_details_canvas(self) -> None:
+        if not self._uses_details_canvas() or not self.details_canvas.winfo_exists():
+            return
+        canvas = self.details_canvas
+        canvas.delete("all")
+        self._details_photos = []
+        width = max(1, canvas.winfo_width())
+        total_height = sum(height for _kind, _value, _index, height
+                           in self._details_rows)
+        canvas.configure(scrollregion=(0, 0, width, max(1, total_height)))
+
+        title_width = int(self.tree.column("#0", "width"))
+        columns = [
+            (column, int(self.tree.column(column, "width")))
+            for column in self._display_columns()
+        ]
+        y = 0
+        for kind, payload, index, row_height in self._details_rows:
+            if kind == "separator":
+                fill = theme.mix(theme.SURFACE_3, theme.WHITE, 0.08)
+                canvas.create_rectangle(
+                    0, y, width, y + row_height, fill=fill, outline="",
+                )
+                label = self._fit_details_text(
+                    str(payload), width - 16, self._details_separator_font,
+                )
+                canvas.create_text(
+                    8, y + row_height / 2, text=label, anchor="w",
+                    fill=theme.TEXT_SOFT,
+                    font=self._details_separator_font or theme.font(8, "bold"),
+                )
+                y += row_height
+                continue
+
+            track = payload
+            playing = track.get("id") == self._playing_id
+            selected = track.get("id") == self._selected_id
+            if playing and selected:
+                fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
+                foreground = theme.contrast_text(fill)
+            elif playing:
+                fill, foreground = theme.ACCENT_SOFT, theme.ACCENT_HOVER
+            elif selected:
+                fill, foreground = theme.SELECT, theme.TEXT
+            else:
+                fill = theme.PANEL if index % 2 == 0 else theme.ROW_ALT
+                foreground = theme.TEXT
+            canvas.create_rectangle(
+                0, y, width, y + row_height, fill=fill, outline="",
+            )
+            photo = self._row_photo(track.get("art_key"), playing, fill)
+            self._details_photos.append(photo)
+            image_x = 4
+            canvas.create_image(
+                image_x, y + (row_height - 40) // 2, image=photo, anchor="nw",
+            )
+            title_x = image_x + photo.width()
+            title = self._fit_details_text(
+                str(track.get("title") or ""), title_width - title_x - 8,
+            )
+            canvas.create_text(
+                title_x, y + row_height / 2, text=title, anchor="w",
+                fill=foreground, font=self._details_font or theme.font(9),
+            )
+
+            x = title_width
+            for column, column_width in columns:
+                if column == TIME_SPACER:
+                    x += column_width
+                    continue
+                value = self._fit_details_text(
+                    self._cell(track, column, index), column_width - 16,
+                )
+                anchor = COLUMN_SPECS[column][2]
+                text_x = (x + 8 if anchor == "w" else
+                          x + column_width - 8 if anchor == "e" else
+                          x + column_width / 2)
+                canvas.create_text(
+                    text_x, y + row_height / 2, text=value, anchor=anchor,
+                    fill=foreground, font=self._details_font or theme.font(9),
+                )
+                x += column_width
+            y += row_height
+
+    def _details_row_at(self, y: int) -> int | None:
+        content_y = self.details_canvas.canvasy(y)
+        top = 0
+        for kind, _value, index, height in self._details_rows:
+            if top <= content_y < top + height:
+                return index if kind == "track" else None
+            top += height
+        return None
+
+    def _details_click(self, event) -> None:
+        self.details_canvas.focus_set()
+        index = self._details_row_at(event.y)
+        if index is None:
+            self._clear_selection()
+            return
+        self._selected_id = int(self._visible[index]["id"])
+        self._draw_details_canvas()
+
+    def _details_double_click(self, event) -> None:
+        index = self._details_row_at(event.y)
+        if index is not None:
+            self._play_id(int(self._visible[index]["id"]))
+
+    def _details_context_menu(self, event) -> str:
+        index = self._details_row_at(event.y)
+        if index is None:
+            return "break"
+        track = self._visible[index]
+        self._selected_id = int(track["id"])
+        self._draw_details_canvas()
+        self._open_track_menu(track, event.x_root, event.y_root)
+        return "break"
+
+    def _move_details_selection(self, direction: int) -> str:
+        if not self._visible:
+            return "break"
+        current = next(
+            (index for index, track in enumerate(self._visible)
+             if track.get("id") == self._selected_id),
+            None,
+        )
+        if current is None:
+            index = 0 if direction > 0 else len(self._visible) - 1
+        else:
+            index = max(0, min(len(self._visible) - 1, current + direction))
+        self.select_track(int(self._visible[index]["id"]))
+        return "break"
+
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         detail_plus = self._view_mode == "details_plus"
+        if self._uses_details_canvas():
+            self._details_rows = self._make_details_rows()
+            selection = self.tree.selection()
+            if selection:
+                self.tree.selection_remove(*selection)
+            self._schedule_details_layout()
+            self._apply_selection_style()
+            return
+        self.details_canvas.place_forget()
+        self.tree_scrollbar.set(0, 1)
         previous_group = None
         separator_index = 0
         for index, track in enumerate(self._visible):
@@ -1186,6 +1469,8 @@ class LibraryView(ttk.Frame):
 
     # ------------------------------------------------------------------ selection
     def _on_tree_select(self, _event=None) -> None:
+        if self._uses_details_canvas():
+            return
         selection = self.tree.selection()
         if not selection:
             self._selected_id = None
@@ -1205,6 +1490,9 @@ class LibraryView(ttk.Frame):
         self._selected_id = None
         if self._view_mode == "grid":
             self._schedule_grid_redraw()
+            return
+        if self._uses_details_canvas():
+            self._draw_details_canvas()
             return
         if selection:
             self.tree.selection_remove(*selection)
@@ -1239,6 +1527,7 @@ class LibraryView(ttk.Frame):
         if widget in (
             self.tree,
             self.grid_canvas,
+            self.details_canvas,
             self.tree_scrollbar,
             self.grid_scrollbar,
         ):
@@ -1258,6 +1547,8 @@ class LibraryView(ttk.Frame):
 
     def selected_track(self) -> dict[str, Any] | None:
         if self._view_mode == "grid":
+            track_id = self._selected_id
+        elif self._uses_details_canvas():
             track_id = self._selected_id
         else:
             selection = self.tree.selection()
@@ -1280,12 +1571,36 @@ class LibraryView(ttk.Frame):
             self._scroll_grid_to(int(track_id))
             self._schedule_grid_redraw()
             return
+        if self._uses_details_canvas():
+            self._scroll_details_to(int(track_id))
+            self._draw_details_canvas()
+            return
         iid = str(track_id)
         if not self.tree.exists(iid):
             return
         self.tree.selection_set(iid)
         self.tree.focus(iid)
         self.tree.see(iid)
+
+    def _scroll_details_to(self, track_id: int) -> None:
+        top = 0
+        for kind, payload, _index, height in self._details_rows:
+            if kind == "track" and int(payload.get("id", 0)) == track_id:
+                break
+            top += height
+        else:
+            return
+        total = sum(height for _kind, _payload, _index, height
+                    in self._details_rows)
+        view_top = self.details_canvas.canvasy(0)
+        view_height = max(1, self.details_canvas.winfo_height())
+        if top < view_top:
+            self.details_canvas.yview_moveto(top / max(1, total))
+        elif top + DETAILS_TRACK_ROW_H > view_top + view_height:
+            self.details_canvas.yview_moveto(
+                max(0.0, (top + DETAILS_TRACK_ROW_H - view_height)
+                    / max(1, total))
+            )
 
     def _scroll_grid_to(self, track_id: int) -> None:
         index = next(
@@ -1449,6 +1764,9 @@ class LibraryView(ttk.Frame):
         if self._view_mode == "grid":
             self._schedule_grid_redraw()
             return
+        if self._uses_details_canvas():
+            self._draw_details_canvas()
+            return
         for value_id in {old, track_id}:
             if value_id is None:
                 continue
@@ -1503,6 +1821,12 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._search_after = None
+        if self._details_layout_after is not None:
+            try:
+                self.after_cancel(self._details_layout_after)
+            except tk.TclError:
+                pass
+            self._details_layout_after = None
         if self._grid_redraw_after is not None:
             try:
                 self.after_cancel(self._grid_redraw_after)
