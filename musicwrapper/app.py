@@ -69,7 +69,16 @@ class MusicWrapperApp:
         self.root = tk.Tk()
         self.root.title(config.APP_NAME)
         self.root.minsize(980, 620)
-        theme.init(self.root)
+        saved_font_choice = self.db.get_setting("font_choice", "atkinson") or "atkinson"
+        theme.init(
+            self.root,
+            saved_font_choice,
+            self.db.get_setting("font_family", "") or "",
+            self.db.get_setting("font_scale", "100") or "100",
+        )
+        if theme.FONT_CHOICE != saved_font_choice:
+            self.db.set_setting("font_choice", theme.FONT_CHOICE)
+            self.db.set_setting("font_family", theme.EXTRA_FONT_FAMILY)
         self.root.configure(bg=theme.BG)
         theme.apply_ttk(self.root)
 
@@ -766,6 +775,66 @@ class MusicWrapperApp:
             except tk.TclError:
                 pass
         self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def set_font_choice(self, choice: str) -> None:
+        choice = theme.set_font_choice(choice)
+        self.db.set_setting("font_choice", choice)
+        self.db.set_setting("font_family", "")
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def set_extra_font(self, family: str, source: str) -> None:
+        choice = theme.set_extra_font(family, source)
+        self.db.set_setting("font_choice", choice)
+        self.db.set_setting("font_family", theme.EXTRA_FONT_FAMILY)
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def set_font_scale(self, scale: int | float) -> None:
+        previous = theme.FONT_SCALE
+        value = theme.set_font_scale(scale)
+        if value == previous:
+            return
+        self.db.set_setting("font_scale", str(value))
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def reset_font_settings(self) -> None:
+        """Restore the original interface font at its default size."""
+        theme.set_font_choice("original")
+        theme.set_font_scale(100)
+        self.db.set_setting("font_choice", "original")
+        self.db.set_setting("font_family", "")
+        self.db.set_setting("font_scale", "100")
+        if self._theme_after is not None:
+            try:
+                self.root.after_cancel(self._theme_after)
+            except tk.TclError:
+                pass
+        self._theme_after = self.root.after_idle(self._rebuild_ui)
+
+    def refresh_font_catalog(self):
+        options = theme.refresh_font_catalog(self.root)
+        if (theme.FONT_CHOICE == "custom"
+                and theme.EXTRA_FONT_FAMILY not in theme.CUSTOM_FONT_FAMILIES):
+            self.set_font_choice("original")
+        return options
+
+    def open_custom_font_folder(self) -> None:
+        config.CUSTOM_FONT_DIR.mkdir(parents=True, exist_ok=True)
+        self.reveal_path(str(config.CUSTOM_FONT_DIR))
 
     def set_accent_color(self, color: str) -> None:
         """Persist and apply a new accent colour, rebuilding resolved widgets."""
@@ -1527,7 +1596,8 @@ class MusicWrapperApp:
     def reset_settings(self) -> None:
         """Reset all user preferences to defaults, leaving library data untouched."""
         _SETTINGS_KEYS = [
-            "theme", "accent_color", "button_color",
+            "theme", "font_choice", "font_family", "font_scale",
+            "accent_color", "button_color",
             "square_artwork", "square_buttons",
             "open_maximized", "taskbar_controls", "single_instance",
             "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
@@ -1535,7 +1605,7 @@ class MusicWrapperApp:
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
             "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
-            "viz_two_tone", "viz_rounded_bars",
+            "viz_two_tone", "viz_high_level_highlight", "viz_rounded_bars",
         ]
         try:
             for key in _SETTINGS_KEYS:
@@ -1545,6 +1615,8 @@ class MusicWrapperApp:
             self.toast(f"Could not reset settings: {exc}")
             return
         theme.set_mode(LIGHT_THEME)
+        theme.set_font_choice("atkinson")
+        theme.set_font_scale(100)
         theme.set_accent(theme.DEFAULT_ACCENT)
         theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(False)
@@ -1595,6 +1667,8 @@ class MusicWrapperApp:
             pass
         artwork.clear_caches()
         theme.set_mode(LIGHT_THEME)
+        theme.set_font_choice("atkinson")
+        theme.set_font_scale(100)
         theme.set_accent(theme.DEFAULT_ACCENT)
         theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(False)

@@ -576,19 +576,39 @@ class PlayerScreen(ttk.Frame):
         cfg = self._viz_config
         gap = 3
         bar_width = max(2, (width - gap * (count + 1)) / count)
-        floor = height - 1
+        floor = height - 3
         max_usable = max(8.0, height - 6)
         usable = max(4.0, min(max_usable, max_usable * (cfg.max_height / 100.0)))
         low = theme.mix(theme.ACCENT, theme.PANEL, 0.42)
         mid = theme.ACCENT
         high = theme.ACCENT_HOVER
         peak_fill = theme.mix(theme.ACCENT_HOVER, theme.TEXT, 0.25)
-        if cfg.show_baseline:
+
+        def draw_baseline() -> None:
             canvas.create_line(
-                0, floor, width, floor,
-                fill=theme.mix(theme.ACCENT, theme.PANEL, 0.72), width=1,
+                1, floor, width - 1, floor,
+                fill=theme.MUTED, width=1,
             )
+
+        def draw_highlight_gradient(
+            left: float, right: float, top: float, bottom: float,
+        ) -> None:
+            """Draw a light-to-accent vertical gradient using narrow bands."""
+            band_count = max(2, min(16, int((bottom - top) / 2)))
+            band_height = (bottom - top) / band_count
+            for band in range(band_count):
+                blend = band / max(1, band_count - 1)
+                fill = theme.mix(high, mid, blend)
+                band_top = top + band * band_height
+                band_bottom = top + (band + 1) * band_height
+                canvas.create_rectangle(
+                    left, band_top, right, band_bottom + 0.5,
+                    fill=fill, outline="",
+                )
+
         if not cfg.show_bars and not cfg.show_peaks:
+            if cfg.show_baseline:
+                draw_baseline()
             return
         for index in range(count):
             level = max(0.0, min(1.0, self._viz_levels[index]))
@@ -599,29 +619,34 @@ class PlayerScreen(ttk.Frame):
                 bar_h = max(2.0, usable * level)
                 top = floor - bar_h
                 r = min(bar_width / 2.0, bar_h / 2.0) if cfg.rounded_bars else 0.0
+                use_gradient = cfg.high_level_highlight and level >= 0.82
                 if cfg.two_tone:
                     split = top + bar_h * 0.45
                     canvas.create_rectangle(
                         left, split, right, floor, fill=low, outline="",
                     )
-                    cap_fill = mid if level < 0.82 else high
-                    canvas.create_rectangle(
-                        left, top + r, right, split,
-                        fill=cap_fill, outline="",
-                    )
+                    if use_gradient:
+                        draw_highlight_gradient(left, right, top + r, split)
+                    else:
+                        canvas.create_rectangle(
+                            left, top + r, right, split, fill=mid, outline="",
+                        )
                     if r > 0:
                         canvas.create_oval(
                             left, top, right, top + r * 2,
-                            fill=cap_fill, outline="",
+                            fill=high if use_gradient else mid, outline="",
                         )
                 else:
-                    canvas.create_rectangle(
-                        left, top + r, right, floor, fill=mid, outline="",
-                    )
+                    if use_gradient:
+                        draw_highlight_gradient(left, right, top + r, floor)
+                    else:
+                        canvas.create_rectangle(
+                            left, top + r, right, floor, fill=mid, outline="",
+                        )
                     if r > 0:
                         canvas.create_oval(
                             left, top, right, top + r * 2,
-                            fill=mid, outline="",
+                            fill=high if use_gradient else mid, outline="",
                         )
             if cfg.show_peaks:
                 peak_y = floor - usable * peak
@@ -629,6 +654,8 @@ class PlayerScreen(ttk.Frame):
                     left, peak_y - 2, right, peak_y,
                     fill=peak_fill, outline="",
                 )
+        if cfg.show_baseline:
+            draw_baseline()
 
     def set_error(self, message: str) -> None:
         self.title_label.configure(text="Playback unavailable")

@@ -156,7 +156,7 @@ def row_cover_photo(art_key: str | None, size: int, parent: Any,
     canvas = Image.new("RGBA", (size + gutter + gap, size), (0, 0, 0, 0))
     canvas.alpha_composite(cover, (gutter, 0))
     if playing:
-        diameter = max(12, min(max(12, gutter), round(size * 0.48)))
+        diameter = max(12, min(16, gutter, round(size * 0.40)))
         left = max(0, (gutter - diameter) // 2)
         top = (size - diameter) // 2
         overlay = Image.new("RGBA", (size + gutter + gap, size), (0, 0, 0, 0))

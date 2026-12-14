@@ -8,6 +8,8 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
+from . import config
+
 # Palettes are applied to module globals by set_mode(), so every widget created
 # after a mode switch picks up the new colours.
 LIGHT = {
@@ -141,55 +143,228 @@ for _key, _value in LIGHT.items():
 FAMILY = "Segoe UI"
 DISPLAY = "Segoe UI"
 MONO = "Consolas"
+ORIGINAL_FAMILY = "Segoe UI"
+ORIGINAL_DISPLAY = "Segoe UI"
+FONT_CHOICE = "atkinson"
 _BUNDLED_FONT_FAMILY = "Atkinson Hyperlegible Next"
 _BUNDLED_FONT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Fonts"
 _PRIVATE_FONTS_REGISTERED = False
+_REGISTERED_FONT_PATHS: set[str] = set()
+FONT_SCALE = 100
+EXTRA_FONT_FAMILY = ""
+CUSTOM_FONT_FAMILIES: tuple[str, ...] = ()
+SYSTEM_FONT_FAMILIES: tuple[str, ...] = ()
+EXTRA_FONT_OPTIONS: tuple[tuple[str, str, str], ...] = ()
+_BUILTIN_FONTS = {
+    "atkinson": _BUNDLED_FONT_FAMILY,
+    "open_sans": "Open Sans",
+    "source_sans": "Source Sans 3",
+    "inter": "Inter Variable",
+}
+_BUNDLED_FAMILY_NAMES = set(_BUILTIN_FONTS.values())
 
 
-def _register_bundled_fonts() -> bool:
-    """Register bundled TTFs privately on Windows without installing them."""
-    global _PRIVATE_FONTS_REGISTERED
-    if _PRIVATE_FONTS_REGISTERED:
+def _register_font_file(font_path: Path) -> bool:
+    """Register one TTF/OTF privately on Windows, without system installation."""
+    resolved = str(font_path.resolve())
+    if resolved in _REGISTERED_FONT_PATHS:
         return True
     if os.name != "nt":
         return False
-    files = (
-        "AtkinsonHyperlegibleNext-Regular.ttf",
-        "AtkinsonHyperlegibleNext-SemiBold.ttf",
-        "AtkinsonHyperlegibleNext-Bold.ttf",
-    )
     try:
         gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         add_font = gdi32.AddFontResourceExW
         add_font.argtypes = (ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p)
         add_font.restype = ctypes.c_int
-        registered = 0
-        for filename in files:
-            font_path = _BUNDLED_FONT_DIR / filename
-            if font_path.is_file():
-                registered += bool(add_font(str(font_path), 0x10, None))
-        _PRIVATE_FONTS_REGISTERED = registered == len(files)
+        if add_font(resolved, 0x10, None):
+            _REGISTERED_FONT_PATHS.add(resolved)
+            return True
     except (AttributeError, OSError):
-        _PRIVATE_FONTS_REGISTERED = False
+        pass
+    return False
+
+
+def _register_bundled_fonts() -> bool:
+    """Register bundled font files privately on Windows."""
+    global _PRIVATE_FONTS_REGISTERED
+    if _PRIVATE_FONTS_REGISTERED:
+        return True
+    if os.name != "nt":
+        return False
+    files = [
+        path for path in _BUNDLED_FONT_DIR.rglob("*")
+        if path.is_file() and path.suffix.lower() in {".ttf", ".otf", ".ttc"}
+    ]
+    registered = [_register_font_file(path) for path in files]
+    _PRIVATE_FONTS_REGISTERED = bool(files) and all(registered)
     return _PRIVATE_FONTS_REGISTERED
 
 
-def init(root: tk.Misc) -> None:
-    global FAMILY, DISPLAY, MONO
-    _register_bundled_fonts()
+def _font_file_family(path: Path) -> str | None:
+    try:
+        from PIL import ImageFont
+
+        return str(ImageFont.truetype(str(path), 12).getname()[0]).strip() or None
+    except Exception:
+        return None
+
+
+def refresh_font_catalog(root: tk.Misc) -> tuple[tuple[str, str, str], ...]:
+    """Register new custom fonts and list custom families before system fonts."""
+    global CUSTOM_FONT_FAMILIES, SYSTEM_FONT_FAMILIES, EXTRA_FONT_OPTIONS
+    config.CUSTOM_FONT_DIR.mkdir(parents=True, exist_ok=True)
+    imported: set[str] = set()
+    if os.name == "nt":
+        for path in sorted(config.CUSTOM_FONT_DIR.iterdir(), key=lambda p: p.name.casefold()):
+            if not path.is_file() or path.suffix.lower() not in {".ttf", ".otf", ".ttc"}:
+                continue
+            _register_font_file(path)
+            family = _font_file_family(path)
+            if family:
+                imported.add(family)
     families = set(tkfont.families(root))
-    for name in (_BUNDLED_FONT_FAMILY, "Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+    imported &= families
+    system = {
+        name for name in families
+        if (not name.startswith("Tk") and name not in _BUNDLED_FAMILY_NAMES
+            and name not in imported)
+    }
+    CUSTOM_FONT_FAMILIES = tuple(sorted(imported, key=str.casefold))
+    SYSTEM_FONT_FAMILIES = tuple(sorted(system, key=str.casefold))
+    options = [
+        (f"{name} (custom)", name, "custom")
+        for name in CUSTOM_FONT_FAMILIES
+    ]
+    options.extend(
+        (f"{name} (system)", name, "system")
+        for name in SYSTEM_FONT_FAMILIES
+    )
+    EXTRA_FONT_OPTIONS = tuple(options)
+    return EXTRA_FONT_OPTIONS
+
+
+def init(
+    root: tk.Misc,
+    font_choice: str = "atkinson",
+    extra_font_family: str = "",
+    font_scale: int = 100,
+) -> None:
+    global FAMILY, DISPLAY, MONO, ORIGINAL_FAMILY, ORIGINAL_DISPLAY, FONT_SCALE
+    _register_bundled_fonts()
+    for path in config.CUSTOM_FONT_DIR.glob("*"):
+        if path.is_file() and path.suffix.lower() in {".ttf", ".otf", ".ttc"}:
+            _register_font_file(path)
+    families = set(tkfont.families(root))
+    for name in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
         if name in families:
-            FAMILY = name
+            ORIGINAL_FAMILY = name
             break
-    for name in (_BUNDLED_FONT_FAMILY, "Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+    for name in ("Segoe UI Semibold", ORIGINAL_FAMILY, "Tahoma", "Arial", "DejaVu Sans"):
         if name in families:
-            DISPLAY = name
+            ORIGINAL_DISPLAY = name
             break
     for name in ("Consolas", "Cascadia Mono", "Courier New", "DejaVu Sans Mono"):
         if name in families:
             MONO = name
             break
+    refresh_font_catalog(root)
+    set_font_scale(font_scale)
+    if font_choice in {"custom", "system"} and extra_font_family:
+        set_extra_font(extra_font_family, font_choice)
+    else:
+        set_font_choice(font_choice)
+
+
+def set_font_choice(choice: str) -> str:
+    """Select a bundled family or the system font detected at startup."""
+    global FONT_CHOICE, FAMILY, DISPLAY, EXTRA_FONT_FAMILY
+    key = str(choice).strip().lower()
+    if key == "original":
+        FONT_CHOICE = "original"
+        FAMILY, DISPLAY = ORIGINAL_FAMILY, ORIGINAL_DISPLAY
+    else:
+        if key == "atkinson hyperlegible next":
+            key = "atkinson"
+        elif key == "open sans":
+            key = "open_sans"
+        elif key == "source sans 3":
+            key = "source_sans"
+        elif key == "inter variable" or key == "inter":
+            key = "inter"
+        if key not in _BUILTIN_FONTS:
+            key = "atkinson"
+        FONT_CHOICE = key
+        FAMILY = DISPLAY = _BUILTIN_FONTS[key]
+    EXTRA_FONT_FAMILY = ""
+    return FONT_CHOICE
+
+
+def set_extra_font(family: str, source: str) -> str:
+    """Use an imported or installed font family across the entire UI."""
+    global FONT_CHOICE, FAMILY, DISPLAY, EXTRA_FONT_FAMILY
+    source = "custom" if source == "custom" else "system"
+    family = str(family).strip()
+    available = CUSTOM_FONT_FAMILIES if source == "custom" else SYSTEM_FONT_FAMILIES
+    if family not in available:
+        return set_font_choice("original")
+    FONT_CHOICE = source
+    EXTRA_FONT_FAMILY = family
+    FAMILY = DISPLAY = family
+    return FONT_CHOICE
+
+
+def font_choice_label(choice: str | None = None) -> str:
+    selected = FONT_CHOICE if choice is None else choice
+    if selected == "custom" or selected == "system":
+        return ""
+    if str(selected).lower() == "original":
+        return f"{ORIGINAL_FAMILY} (original)"
+    key = str(selected).lower()
+    return _BUILTIN_FONTS.get(key, str(selected))
+
+
+def font_choices() -> tuple[str, ...]:
+    return (*_BUILTIN_FONTS.values(), font_choice_label("original"))
+
+
+def font_choice_for_label(label: str) -> str | None:
+    if label == font_choice_label("original"):
+        return "original"
+    for key, family in _BUILTIN_FONTS.items():
+        if label == family:
+            return key
+    return None
+
+
+def extra_font_for_label(label: str) -> tuple[str, str] | None:
+    for option_label, family, source in EXTRA_FONT_OPTIONS:
+        if option_label == label:
+            return family, source
+    return None
+
+
+def extra_font_label() -> str:
+    if FONT_CHOICE not in {"custom", "system"} or not EXTRA_FONT_FAMILY:
+        return ""
+    suffix = "custom" if FONT_CHOICE == "custom" else "system"
+    return f"{EXTRA_FONT_FAMILY} ({suffix})"
+
+
+def _sized(size: int) -> int:
+    # Atkinson's clearer, open letterforms have a slightly shorter visual
+    # height; a one point bump keeps compact controls from looking shrunken.
+    base = size + 1 if FONT_CHOICE == "atkinson" and size <= 11 else size
+    return max(1, round(base * FONT_SCALE / 100))
+
+
+def set_font_scale(value: int | float) -> int:
+    global FONT_SCALE
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError):
+        parsed = 100
+    FONT_SCALE = max(70, min(160, parsed))
+    return FONT_SCALE
 
 
 def set_mode(mode: str) -> str:
@@ -203,14 +378,14 @@ def set_mode(mode: str) -> str:
 
 
 def font(size: int, weight: str = "normal", display: bool = False) -> tuple[str, int, str]:
-    return (DISPLAY if display else FAMILY, size, weight)
+    return (DISPLAY if display else FAMILY, _sized(size), weight)
 
 
 def mono(size: int, weight: str = "normal") -> tuple[str, int, str]:
-    # At tiny sizes the bundled hyperlegible face is easier to scan than a
-    # conventional mono face; retain monospaced styling for larger text.
-    family = FAMILY if size <= 9 else MONO
-    return (family, size, weight)
+    # Keep the chosen family consistent across the complete interface. The
+    # original option retains its familiar monospaced face for larger values.
+    family = MONO if FONT_CHOICE == "original" and size > 9 else FAMILY
+    return (family, _sized(size), weight)
 
 
 def mix(c1: str, c2: str, t: float) -> str:

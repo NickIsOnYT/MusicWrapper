@@ -77,6 +77,7 @@ class SettingsView(ttk.Frame):
         self._suppress_save = False
         self._suppress_viz_save = False
         self._viz_save_after: str | None = None
+        self._font_scale_after: str | None = None
         self._picker: tk.Toplevel | None = None
         self._tab_scrolls: list[ScrollFrame] = []
         self._tab_buttons: list[tk.Button] = []
@@ -84,6 +85,9 @@ class SettingsView(ttk.Frame):
         settings = wrapped_config.load(app.db)
         viz = visualizer_config.load(app.db)
         self.dark_var = tk.BooleanVar(value=theme.MODE == "dark")
+        self.font_var = tk.StringVar(value=theme.font_choice_label())
+        self.extra_font_var = tk.StringVar(value=theme.extra_font_label())
+        self.font_scale_var = tk.StringVar(value=str(theme.FONT_SCALE))
         self.open_maximized = tk.BooleanVar(value=self._open_maximized_enabled())
         self.taskbar_controls = tk.BooleanVar(
             value=self._taskbar_controls_enabled()
@@ -108,6 +112,9 @@ class SettingsView(ttk.Frame):
         self.viz_show_peaks = tk.BooleanVar(value=viz.show_peaks)
         self.viz_show_baseline = tk.BooleanVar(value=viz.show_baseline)
         self.viz_two_tone = tk.BooleanVar(value=viz.two_tone)
+        self.viz_high_level_highlight = tk.BooleanVar(
+            value=viz.high_level_highlight
+        )
         self.viz_rounded_bars = tk.BooleanVar(value=viz.rounded_bars)
         self.single_instance = tk.BooleanVar(
             value=self._single_instance_enabled()
@@ -261,6 +268,70 @@ class SettingsView(ttk.Frame):
             kind="normal", surface=theme.PANEL, radius=8,
         ).pack(side="left")
 
+        font_card = self._card(tab, "Font")
+        ttk.Label(
+            font_card,
+            text="Choose a built-in font or a custom or installed font for the whole interface.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(0, 7))
+        ttk.Label(font_card, text="Built-in fonts", style="Card.TLabel",
+                  font=theme.font(9, "bold")).pack(anchor="w", pady=(0, 4))
+        self.font_box = ttk.Combobox(
+            font_card, textvariable=self.font_var,
+            values=theme.font_choices(), state="readonly", width=32,
+        )
+        self.font_box.pack(anchor="w")
+        self.font_box.bind("<<ComboboxSelected>>", self._font_selected)
+        ttk.Label(font_card, text="Custom fonts", style="Card.TLabel",
+                  font=theme.font(9, "bold")).pack(anchor="w", pady=(10, 4))
+        ttk.Label(
+            font_card,
+            text=("User fonts appear first, followed by installed system fonts. "
+                  "Copy .ttf, .otf, or .ttc files into this folder, then refresh: "
+                  f"{config.CUSTOM_FONT_DIR}"),
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
+        self.extra_font_box = ttk.Combobox(
+            font_card, textvariable=self.extra_font_var,
+            values=[label for label, _family, _source in theme.EXTRA_FONT_OPTIONS],
+            state="readonly", width=40,
+        )
+        self.extra_font_box.pack(anchor="w")
+        self.extra_font_box.bind("<<ComboboxSelected>>", self._extra_font_selected)
+        font_actions = ttk.Frame(font_card, style="Card.TFrame")
+        font_actions.pack(anchor="w", pady=(6, 0))
+        RoundButton(
+            font_actions, text="Open font folder",
+            command=self.app.open_custom_font_folder,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+        RoundButton(
+            font_actions, text="Refresh fonts", command=self._refresh_fonts,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(6, 0))
+        RoundButton(
+            font_actions, text="Reset font", command=self._reset_font_settings,
+            kind="normal", surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(6, 0))
+        size_row = ttk.Frame(font_card, style="Card.TFrame")
+        size_row.pack(anchor="w", pady=(10, 0))
+        ttk.Label(size_row, text="Font size", style="Card.TLabel",
+                  font=theme.font(9, "bold")).pack(side="left", padx=(0, 8))
+        self.font_scale_box = ttk.Spinbox(
+            size_row, from_=70, to=160, increment=5, width=6,
+            textvariable=self.font_scale_var,
+            command=self._schedule_font_scale_apply,
+        )
+        self.font_scale_box.pack(side="left")
+        ttk.Label(size_row, text="%", style="CardMuted.TLabel").pack(
+            side="left", padx=(4, 0)
+        )
+        self.font_scale_box.bind("<Return>", self._font_scale_changed)
+        self.font_scale_box.bind("<FocusOut>", self._font_scale_changed)
+        self.font_scale_box.bind(
+            "<KeyRelease>", self._schedule_font_scale_apply, add="+"
+        )
+
         button = ttk.Frame(body, style="Card.TFrame")
         button.pack(anchor="w", fill="x", pady=(14, 0))
         ttk.Label(button, text="Button colour", style="Card.TLabel",
@@ -390,6 +461,7 @@ class SettingsView(ttk.Frame):
             ("Peak caps", self.viz_show_peaks),
             ("Baseline", self.viz_show_baseline),
             ("Two-tone bar shading", self.viz_two_tone),
+            ("High-level highlight", self.viz_high_level_highlight),
             ("Rounded bars", self.viz_rounded_bars),
         )
         for idx, (text, var) in enumerate(element_checks):
@@ -885,6 +957,56 @@ class SettingsView(ttk.Frame):
     def _toggle_dark(self) -> None:
         self.app.set_theme_mode("dark" if self.dark_var.get() else "light")
 
+    def _font_selected(self, _event=None) -> None:
+        choice = theme.font_choice_for_label(self.font_var.get())
+        if choice is not None:
+            self.app.set_font_choice(choice)
+
+    def _extra_font_selected(self, _event=None) -> None:
+        choice = theme.extra_font_for_label(self.extra_font_var.get())
+        if choice is not None:
+            self.app.set_extra_font(*choice)
+
+    def _refresh_fonts(self) -> None:
+        options = self.app.refresh_font_catalog()
+        self.extra_font_box.configure(values=[label for label, _family, _source in options])
+        self.extra_font_var.set(theme.extra_font_label())
+
+    def _font_scale_changed(self, _event=None) -> None:
+        if self._font_scale_after is not None:
+            try:
+                self.after_cancel(self._font_scale_after)
+            except tk.TclError:
+                pass
+            self._font_scale_after = None
+        try:
+            value = int(round(float(self.font_scale_var.get().strip().rstrip("%"))))
+        except (TypeError, ValueError):
+            self.font_scale_var.set(str(theme.FONT_SCALE))
+            return
+        value = max(70, min(160, int(round(value / 5) * 5)))
+        self.font_scale_var.set(str(value))
+        if value == theme.FONT_SCALE:
+            return
+        self.app.set_font_scale(value)
+
+    def _schedule_font_scale_apply(self, _event=None) -> None:
+        if self._font_scale_after is not None:
+            try:
+                self.after_cancel(self._font_scale_after)
+            except tk.TclError:
+                pass
+        try:
+            self._font_scale_after = self.after(350, self._font_scale_changed)
+        except tk.TclError:
+            self._font_scale_after = None
+
+    def _reset_font_settings(self) -> None:
+        self.font_var.set(theme.font_choice_label("original"))
+        self.extra_font_var.set("")
+        self.font_scale_var.set("100")
+        self.app.reset_font_settings()
+
     def _open_maximized_enabled(self) -> bool:
         try:
             return (self.app.db.get_setting("open_maximized", "0") or "0") == "1"
@@ -996,6 +1118,7 @@ class SettingsView(ttk.Frame):
             show_peaks=bool(self.viz_show_peaks.get()),
             show_baseline=bool(self.viz_show_baseline.get()),
             two_tone=bool(self.viz_two_tone.get()),
+            high_level_highlight=bool(self.viz_high_level_highlight.get()),
             rounded_bars=bool(self.viz_rounded_bars.get()),
         ).normalized()
 
@@ -1143,12 +1266,19 @@ class SettingsView(ttk.Frame):
             self.viz_show_peaks.set(defaults.show_peaks)
             self.viz_show_baseline.set(defaults.show_baseline)
             self.viz_two_tone.set(defaults.two_tone)
+            self.viz_high_level_highlight.set(defaults.high_level_highlight)
             self.viz_rounded_bars.set(defaults.rounded_bars)
         finally:
             self._suppress_viz_save = False
         self._flush_visualizer_save()
 
     def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self and self._font_scale_after is not None:
+            try:
+                self.after_cancel(self._font_scale_after)
+            except tk.TclError:
+                pass
+            self._font_scale_after = None
         if event.widget is self and self._viz_save_after is not None:
             try:
                 self.after_cancel(self._viz_save_after)

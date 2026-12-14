@@ -53,6 +53,7 @@ class VisualizerConfig:
     show_peaks: bool = True
     show_baseline: bool = True
     two_tone: bool = True
+    high_level_highlight: bool = True
     rounded_bars: bool = False
 
     def normalized(self) -> VisualizerConfig:
@@ -81,6 +82,7 @@ class VisualizerConfig:
             show_peaks=bool(self.show_peaks),
             show_baseline=bool(self.show_baseline),
             two_tone=bool(self.two_tone),
+            high_level_highlight=bool(self.high_level_highlight),
             rounded_bars=bool(self.rounded_bars),
         )
 
@@ -118,6 +120,9 @@ def load(db: Any) -> VisualizerConfig:
         show_peaks=_truthy(db.get_setting("viz_show_peaks"), True),
         show_baseline=_truthy(db.get_setting("viz_show_baseline"), True),
         two_tone=_truthy(db.get_setting("viz_two_tone"), True),
+        high_level_highlight=_truthy(
+            db.get_setting("viz_high_level_highlight"), True
+        ),
         rounded_bars=_truthy(db.get_setting("viz_rounded_bars"), False),
     ).normalized()
 
@@ -136,6 +141,7 @@ def save(db: Any, config: VisualizerConfig) -> VisualizerConfig:
         "viz_show_peaks": "1" if cfg.show_peaks else "0",
         "viz_show_baseline": "1" if cfg.show_baseline else "0",
         "viz_two_tone": "1" if cfg.two_tone else "0",
+        "viz_high_level_highlight": "1" if cfg.high_level_highlight else "0",
         "viz_rounded_bars": "1" if cfg.rounded_bars else "0",
     }
     for key, value in values.items():

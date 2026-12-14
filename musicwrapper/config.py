@@ -33,6 +33,8 @@ DATA_DIR = _data_dir()
 DB_PATH = DATA_DIR / "musicwrapper.db"
 ART_CACHE_DIR = DATA_DIR / "artwork"
 ART_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+CUSTOM_FONT_DIR = DATA_DIR / "fonts"
+CUSTOM_FONT_DIR.mkdir(parents=True, exist_ok=True)
 LOG_PATH = DATA_DIR / "musicwrapper.log"
 
 AUDIO_EXTENSIONS = {

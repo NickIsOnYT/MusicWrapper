@@ -59,7 +59,7 @@ GRID_TILE_W = 158
 GRID_TILE_H = 200
 GRID_GAP = 14
 GRID_PAD = 14
-ROW_BADGE_GUTTER = 18
+ROW_BADGE_GUTTER = 28
 ROW_TITLE_GAP = 10
 
 
@@ -86,7 +86,6 @@ class LibraryView(ttk.Frame):
             saved_view = "details"
         self._view_mode = saved_view if saved_view in VIEW_LABELS else "details"
         self._columns = self._load_columns()
-        self._column_menu_vars: list[tk.BooleanVar] = []
         self._search = ""
         self._search_after: str | None = None
         self._playing_id: int | None = None
@@ -363,16 +362,15 @@ class LibraryView(ttk.Frame):
         menu = tk.Menu(
             self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
             activebackground=theme.SELECT, activeforeground=theme.TEXT,
+            disabledforeground=theme.MUTED,
             bd=1, relief="solid", font=theme.font(9),
         )
         menu.add_command(label="Choose columns", state="disabled")
         menu.add_separator()
-        self._column_menu_vars = []
         for column in COLUMN_ORDER:
-            variable = tk.BooleanVar(value=column in self._columns)
-            self._column_menu_vars.append(variable)
-            menu.add_checkbutton(
-                label=HEADINGS[column], variable=variable,
+            marker = "\u2713" if column in self._columns else " "
+            menu.add_command(
+                label=f"{marker}  {HEADINGS[column]}",
                 command=lambda c=column: self._toggle_column(c),
                 state="disabled" if column == "title" else "normal",
             )
