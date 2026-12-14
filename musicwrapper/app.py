@@ -158,6 +158,19 @@ class MusicWrapperApp:
         self.root.after(250, self._restore_log_window)
         self.root.after(200, self._init_thumbar)
         self.root.after(200, self._start_tray_if_enabled)
+        self.root.after(500, self._scan_on_startup)
+
+    def _scan_on_startup(self) -> None:
+        if self._closing:
+            return
+        enabled = self.db.get_setting("scan_on_startup", "1") or "1"
+        if enabled == "1":
+            folders = [
+                folder["path"] for folder in self.db.folders()
+                if os.path.isdir(folder["path"])
+            ]
+            if folders:
+                self.start_scan(folders)
 
     # ------------------------------------------------------------------ window
     def _setup_window(self) -> None:

@@ -108,6 +108,9 @@ class SettingsView(ttk.Frame):
         self.favorites_enabled = tk.BooleanVar(
             value=app.favorites_enabled
         )
+        self.scan_on_startup = tk.BooleanVar(
+            value=(app.db.get_setting("scan_on_startup", "1") or "1") == "1"
+        )
         self.viz_min_freq = tk.IntVar(value=viz.min_freq)
         self.viz_max_freq = tk.IntVar(value=viz.max_freq)
         self.viz_max_height = tk.IntVar(value=viz.max_height)
@@ -492,6 +495,13 @@ class SettingsView(ttk.Frame):
             command=self.app.open_data_folder, kind="normal",
             surface=theme.PANEL, radius=8,
         ).pack(side="left", padx=(6, 0))
+        ttk.Checkbutton(
+            body,
+            text="Scan music folders automatically when the program starts",
+            variable=self.scan_on_startup,
+            command=self._save_scan_on_startup,
+            style="Settings.TCheckbutton",
+        ).pack(anchor="w", pady=(10, 0))
 
         reset = self._card(
             tab, "Factory reset",
@@ -551,6 +561,11 @@ class SettingsView(ttk.Frame):
             command=self._purge_orphan_wav_metadata, kind="normal",
             surface=theme.PANEL, radius=8,
         ).pack(side="left", padx=(8, 0))
+
+    def _save_scan_on_startup(self) -> None:
+        self.app.db.set_setting(
+            "scan_on_startup", "1" if self.scan_on_startup.get() else "0"
+        )
 
     def _playback_tab(self) -> None:
         tab = self._tab("Playback")
