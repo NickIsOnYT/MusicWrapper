@@ -28,7 +28,7 @@ from .views.player_bar import PlayerBar
 from .views.player_screen import PlayerScreen
 from .views.sidebar import Sidebar
 from .wav_meta import WavMetaStore
-from .windows import SettingsWindow, WrappedWindow, fit_geometry
+from .windows import SettingsWindow, WrappedWindow, center_geometry, fit_geometry
 
 log = logging.getLogger("musicwrapper")
 
@@ -72,7 +72,10 @@ class MusicWrapperApp:
         screen_h = int(self.root.winfo_screenheight())
         self.root.minsize(min(980, max(600, screen_w - 32)),
                           min(620, max(420, screen_h - 80)))
-        self.root.maxsize(max(320, screen_w - 32), max(240, screen_h - 80))
+        # Leave maximization to the window manager's work-area calculation.
+        # Applying our normal-window margins here leaves visible gaps when
+        # Tk requests the maximized state.
+        self.root.maxsize(screen_w, screen_h)
         saved_font_choice = self.db.get_setting("font_choice", "atkinson") or "atkinson"
         theme.init(
             self.root,
@@ -172,7 +175,7 @@ class MusicWrapperApp:
         )
         if saved and "x" in saved:
             try:
-                geometry = fit_geometry(self.root, saved)
+                geometry = center_geometry(self.root, saved)
                 self.root.geometry(geometry)
             except tk.TclError:
                 self.root.geometry(geometry)

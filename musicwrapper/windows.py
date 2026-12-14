@@ -31,6 +31,18 @@ def fit_geometry(window: tk.Misc, geometry: str) -> str:
     return f"{width}x{height}+{x}+{y}"
 
 
+def center_geometry(window: tk.Misc, geometry: str) -> str:
+    """Fit a geometry string and center its size on the current screen."""
+    fitted = fit_geometry(window, geometry)
+    match = re.fullmatch(r"(\d+)x(\d+)[+-]\d+[+-]\d+", fitted)
+    if not match:
+        return fitted
+    width, height = int(match.group(1)), int(match.group(2))
+    x = max(0, (int(window.winfo_screenwidth()) - width) // 2)
+    y = max(0, (int(window.winfo_screenheight()) - height) // 2)
+    return f"{width}x{height}+{x}+{y}"
+
+
 class BaseWindow(tk.Toplevel):
     """A themed, resizable window hosting one of the app views."""
 
@@ -50,8 +62,8 @@ class BaseWindow(tk.Toplevel):
         max_w = max(320, screen_w - 32)
         max_h = max(240, screen_h - 80)
         self.minsize(min(minsize[0], max_w), min(minsize[1], max_h))
-        self.maxsize(max_w, max_h)
-        self.geometry(fit_geometry(self, geometry or size))
+        self.maxsize(screen_w, screen_h)
+        self.geometry(center_geometry(self, geometry or size))
         try:
             self.transient(app.root)
         except tk.TclError:
