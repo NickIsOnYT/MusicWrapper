@@ -141,8 +141,21 @@ class Database:
             meta.get("mtime"),
         )
         with self._lock:
-            row = self._conn.execute("SELECT id FROM tracks WHERE path = ?", (path,)).fetchone()
+            row = self._conn.execute(
+                "SELECT id, mtime FROM tracks WHERE path = ?", (path,)
+            ).fetchone()
             if row:
+                incoming_mtime = meta.get("mtime")
+                stored_mtime = row["mtime"]
+                # A scan may have read tags just before an edit and reach the
+                # database after the editor's newer row update. Ignore that
+                # stale snapshot instead of restoring the old tags.
+                if incoming_mtime is not None and stored_mtime is not None:
+                    try:
+                        if float(incoming_mtime) < float(stored_mtime):
+                            return int(row["id"])
+                    except (TypeError, ValueError):
+                        pass
                 self._conn.execute(
                     """UPDATE tracks SET title=?, artist=?, album=?, genre=?, duration=?,
                            track_number=?, disc_number=?, year=?, art_key=?, size=?,
@@ -320,11 +333,19 @@ class Database:
     def albums(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                """SELECT album, MIN(artist) AS artist, COUNT(*) AS track_count,
+                """SELECT CASE
+                              WHEN TRIM(COALESCE(album, ''))=''
+                                OR LOWER(TRIM(album))='unknown album'
+                              THEN 'Unknown Album' ELSE TRIM(album)
+                          END AS album,
+                          MIN(artist) AS artist, COUNT(*) AS track_count,
                           MAX(art_key) AS art_key
                    FROM tracks
-                   WHERE album NOT IN ('', 'Unknown Album')
-                   GROUP BY album COLLATE NOCASE
+                   GROUP BY CASE
+                                WHEN TRIM(COALESCE(album, ''))=''
+                                  OR LOWER(TRIM(album))='unknown album'
+                                THEN 'Unknown Album' ELSE TRIM(album)
+                            END COLLATE NOCASE
                    ORDER BY album COLLATE NOCASE"""
             ).fetchall()
         return [dict(r) for r in rows]
@@ -332,24 +353,40 @@ class Database:
     def artists(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                """SELECT artist AS name, COUNT(*) AS track_count,
+                """SELECT CASE
+                              WHEN TRIM(COALESCE(artist, ''))=''
+                                OR LOWER(TRIM(artist))='unknown artist'
+                              THEN 'Unknown Artist' ELSE TRIM(artist)
+                          END AS name,
+                          COUNT(*) AS track_count,
                           COUNT(DISTINCT album) AS albums,
                           MAX(art_key) AS art_key
                    FROM tracks
-                   WHERE artist NOT IN ('', 'Unknown Artist')
-                   GROUP BY artist COLLATE NOCASE
-                   ORDER BY artist COLLATE NOCASE"""
+                   GROUP BY CASE
+                                WHEN TRIM(COALESCE(artist, ''))=''
+                                  OR LOWER(TRIM(artist))='unknown artist'
+                                THEN 'Unknown Artist' ELSE TRIM(artist)
+                            END COLLATE NOCASE
+                   ORDER BY name COLLATE NOCASE"""
             ).fetchall()
         return [dict(r) for r in rows]
 
     def genres(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
-                """SELECT genre AS name, COUNT(*) AS track_count
+                """SELECT CASE
+                              WHEN TRIM(COALESCE(genre, ''))=''
+                                OR LOWER(TRIM(genre))='unknown genre'
+                              THEN 'Unknown Genre' ELSE TRIM(genre)
+                          END AS name,
+                          COUNT(*) AS track_count
                    FROM tracks
-                   WHERE genre NOT IN ('', 'Unknown Genre')
-                   GROUP BY genre COLLATE NOCASE
-                   ORDER BY genre COLLATE NOCASE"""
+                   GROUP BY CASE
+                                WHEN TRIM(COALESCE(genre, ''))=''
+                                  OR LOWER(TRIM(genre))='unknown genre'
+                                THEN 'Unknown Genre' ELSE TRIM(genre)
+                            END COLLATE NOCASE
+                   ORDER BY name COLLATE NOCASE"""
             ).fetchall()
         return [dict(r) for r in rows]
 

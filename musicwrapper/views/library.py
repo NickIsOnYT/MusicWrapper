@@ -35,13 +35,14 @@ DETAIL_PLUS_DEFAULT = ("artist", "album", "genre", "time")
 DETAIL_PLUS_COLUMNS = DETAIL_PLUS_DEFAULT
 TIME_SPACER = "space"
 SPACER_WIDTH = 18
-SORTABLE_COLUMNS = {"title", "artist", "album", "genre", "year", "added", "time"}
+SORTABLE_COLUMNS = {"title", "artist", "album", "genre", "year", "track", "added", "time"}
 SORT_OPTIONS = (
     ("artist", "Artist"),
     ("title", "Title"),
     ("album", "Album"),
     ("genre", "Genre"),
     ("year", "Year"),
+    ("track", "Track number"),
     ("added", "Date added"),
     ("time", "Length"),
 )
@@ -57,6 +58,7 @@ VIEW_KEYS = tuple(key for key, _label in VIEW_OPTIONS)
 GRID_COVER = 128
 GRID_TILE_W = 158
 GRID_TILE_H = 200
+GRID_SECTION_H = 24
 GRID_GAP = 14
 GRID_PAD = 14
 ROW_BADGE_GUTTER = 28
@@ -156,7 +158,7 @@ class LibraryView(ttk.Frame):
 
         self.sort_var = tk.StringVar(value=SORT_LABELS.get(self._sort_key, "Artist"))
         self.sort_box = ttk.Combobox(
-            toolbar, textvariable=self.sort_var, state="readonly", width=11,
+            toolbar, textvariable=self.sort_var, state="readonly", width=14,
             values=[label for _key, label in SORT_OPTIONS],
         )
         self.sort_box.pack(side="right")
@@ -203,6 +205,10 @@ class LibraryView(ttk.Frame):
         self.tree.tag_configure(
             "playing", background=theme.ACCENT_SOFT, foreground=theme.ACCENT_HOVER,
             font=theme.font(9, "bold"),
+        )
+        self.tree.tag_configure(
+            "disc_separator", background=theme.SURFACE_3,
+            foreground=theme.MUTED, font=theme.font(8, "bold"),
         )
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
@@ -299,6 +305,7 @@ class LibraryView(ttk.Frame):
     def _configure_tree(self) -> None:
         style = "LibraryLarge.Treeview" if self._view_mode == "details_plus" else "Library.Treeview"
         if self._view_mode == "details_plus":
+            ttk.Style(self).configure(style, rowheight=58)
             columns = self._display_columns()
             self.tree.configure(columns=columns, show=("tree", "headings"),
                                 style=style)
@@ -452,6 +459,34 @@ class LibraryView(ttk.Frame):
             return
         self._grid_redraw_after = self.after_idle(self._render_grid)
 
+    def _grid_layout(self, columns: int) -> list[tuple[str, Any]]:
+        rows: list[tuple[str, Any]] = []
+        current: list[tuple[int, dict[str, Any]]] = []
+        previous_group = None
+        for index, track in enumerate(self._visible):
+            if self._sort_key == "track":
+                artist = str(track.get("artist") or "Unknown Artist").strip()
+                album = str(track.get("album") or "Unknown Album").strip()
+                try:
+                    disc = max(1, int(track.get("disc_number") or 1))
+                except (TypeError, ValueError):
+                    disc = 1
+                group = (artist.casefold(), album.casefold(), disc)
+                if group != previous_group:
+                    if current:
+                        rows.append(("tracks", current))
+                        current = []
+                    name = " — ".join(part for part in (artist, album) if part)
+                    rows.append(("separator", f"{name or 'Unknown album'} · Disc {disc}"))
+                    previous_group = group
+            current.append((index, track))
+            if len(current) == columns:
+                rows.append(("tracks", current))
+                current = []
+        if current:
+            rows.append(("tracks", current))
+        return rows
+
     def _grid_metrics(self) -> tuple[int, int, int, int, int]:
         width = max(self.grid_canvas.winfo_width(), GRID_TILE_W + GRID_PAD * 2)
         columns = max(
@@ -459,9 +494,13 @@ class LibraryView(ttk.Frame):
         )
         total_width = columns * GRID_TILE_W + (columns - 1) * GRID_GAP
         left = max(GRID_PAD, (width - total_width) // 2)
-        rows = (len(self._visible) + columns - 1) // columns
+        layout = self._grid_layout(columns)
+        rows = len(layout)
         total_height = (
-            GRID_PAD * 2 + rows * GRID_TILE_H + max(0, rows - 1) * GRID_GAP
+            GRID_PAD * 2
+            + sum(GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+                  for kind, _items in layout)
+            + max(0, rows - 1) * GRID_GAP
         )
         return width, columns, left, rows, total_height
 
@@ -490,73 +529,66 @@ class LibraryView(ttk.Frame):
         canvas.configure(scrollregion=(0, 0, width, max(1, total_height)))
         view_top = canvas.canvasy(0)
         view_bottom = view_top + max(1, canvas.winfo_height())
-        first_row = max(
-            0, int((view_top - GRID_PAD) // (GRID_TILE_H + GRID_GAP)) - 1
-        )
-        last_row = min(
-            rows - 1,
-            int((view_bottom - GRID_PAD) // (GRID_TILE_H + GRID_GAP)) + 1,
-        )
-        for row in range(first_row, last_row + 1):
-            for column in range(columns):
-                index = row * columns + column
-                if index >= len(self._visible):
-                    break
-                track = self._visible[index]
-                x = left + column * (GRID_TILE_W + GRID_GAP)
-                y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
-                selected = track.get("id") == self._selected_id
-                playing = track.get("id") == self._playing_id
-                if playing and selected:
-                    fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
-                    outline = theme.ACCENT_HOVER
-                    border_width = 3
-                elif playing:
-                    fill = theme.ACCENT_SOFT
-                    outline = theme.ACCENT
-                    border_width = 2
-                elif selected:
-                    fill = theme.SELECT
-                    outline = theme.ACCENT
-                    border_width = 2
-                else:
-                    fill = theme.PANEL
-                    outline = theme.BORDER
-                    border_width = 1
-                canvas.create_rectangle(
-                    x, y, x + GRID_TILE_W, y + GRID_TILE_H,
-                    fill=fill, outline=outline, width=border_width,
-                )
-                cover = self._art_photo(track.get("art_key"), GRID_COVER, canvas)
-                self._grid_photos.append(cover)
-                canvas.create_image(
-                    x + (GRID_TILE_W - GRID_COVER) // 2, y + 8,
-                    image=cover, anchor="nw",
-                )
-                if playing:
-                    # A small arrow badge in the top-left corner of the tile,
-                    # left of the cover art rather than in the title text.
-                    canvas.create_polygon(
-                        x + 7, y + 7, x + 19, y + 13, x + 7, y + 19,
-                        fill=theme.ACCENT, outline=theme.ACCENT,
+        layout = self._grid_layout(columns)
+        y = GRID_PAD
+        for kind, payload in layout:
+            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+            if y + row_height >= view_top - GRID_GAP and y <= view_bottom:
+                if kind == "separator":
+                    canvas.create_line(left, y + 4, width - left, y + 4,
+                                       fill=theme.BORDER, width=1)
+                    canvas.create_text(
+                        left, y + 7, text=payload, anchor="nw",
+                        fill=theme.MUTED, font=theme.font(8, "bold"),
                     )
-                title = self._shorten(
-                    str(track.get("title") or "Unknown title"), 40,
-                )
-                artist = self._shorten(
-                    str(track.get("artist") or "Unknown artist"), 34,
-                )
-                canvas.create_text(
-                    x + GRID_TILE_W // 2, y + GRID_COVER + 14,
-                    text=title, width=GRID_TILE_W - 20, justify="center",
-                    anchor="n", fill=(theme.ACCENT_HOVER if playing else theme.TEXT),
-                    font=theme.font(9, "bold"),
-                )
-                canvas.create_text(
-                    x + GRID_TILE_W // 2, y + GRID_COVER + 44,
-                    text=artist, width=GRID_TILE_W - 20, justify="center",
-                    anchor="n", fill=theme.MUTED, font=theme.font(8),
-                )
+                else:
+                    for column, (index, track) in enumerate(payload):
+                        x = left + column * (GRID_TILE_W + GRID_GAP)
+                        self._draw_grid_tile(canvas, x, y, index, track)
+            y += row_height + GRID_GAP
+
+    def _draw_grid_tile(self, canvas: tk.Canvas, x: int, y: int,
+                        index: int, track: dict[str, Any]) -> None:
+        selected = track.get("id") == self._selected_id
+        playing = track.get("id") == self._playing_id
+        if playing and selected:
+            fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
+            outline = theme.ACCENT_HOVER
+            border_width = 3
+        elif playing:
+            fill, outline, border_width = theme.ACCENT_SOFT, theme.ACCENT, 2
+        elif selected:
+            fill, outline, border_width = theme.SELECT, theme.ACCENT, 2
+        else:
+            fill, outline, border_width = theme.PANEL, theme.BORDER, 1
+        canvas.create_rectangle(
+            x, y, x + GRID_TILE_W, y + GRID_TILE_H,
+            fill=fill, outline=outline, width=border_width,
+        )
+        cover = self._art_photo(track.get("art_key"), GRID_COVER, canvas)
+        self._grid_photos.append(cover)
+        canvas.create_image(
+            x + (GRID_TILE_W - GRID_COVER) // 2, y + 8,
+            image=cover, anchor="nw",
+        )
+        if playing:
+            canvas.create_polygon(
+                x + 7, y + 7, x + 19, y + 13, x + 7, y + 19,
+                fill=theme.ACCENT, outline=theme.ACCENT,
+            )
+        title = self._shorten(str(track.get("title") or "Unknown title"), 40)
+        artist = self._shorten(str(track.get("artist") or "Unknown artist"), 34)
+        canvas.create_text(
+            x + GRID_TILE_W // 2, y + GRID_COVER + 14,
+            text=title, width=GRID_TILE_W - 20, justify="center",
+            anchor="n", fill=(theme.ACCENT_HOVER if playing else theme.TEXT),
+            font=theme.font(9, "bold"),
+        )
+        canvas.create_text(
+            x + GRID_TILE_W // 2, y + GRID_COVER + 44,
+            text=artist, width=GRID_TILE_W - 20, justify="center",
+            anchor="n", fill=theme.MUTED, font=theme.font(8),
+        )
 
     def _art_photo(self, art_key: str | None, size: int,
                    parent: tk.Misc) -> ImageTk.PhotoImage:
@@ -574,7 +606,7 @@ class LibraryView(ttk.Frame):
     def _grid_index_at(self, x: int, y: int) -> int | None:
         if not self._visible:
             return None
-        _width, columns, left, rows, _height = self._grid_metrics()
+        _width, columns, left, _rows, _height = self._grid_metrics()
         if x < left:
             return None
         column = int((x - left) // (GRID_TILE_W + GRID_GAP))
@@ -584,14 +616,17 @@ class LibraryView(ttk.Frame):
         if x > cell_x + GRID_TILE_W:
             return None
         content_y = self.grid_canvas.canvasy(y)
-        row = int((content_y - GRID_PAD) // (GRID_TILE_H + GRID_GAP))
-        if row < 0 or row >= rows:
-            return None
-        cell_y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
-        if content_y > cell_y + GRID_TILE_H:
-            return None
-        index = row * columns + column
-        return index if index < len(self._visible) else None
+        top = GRID_PAD
+        for kind, payload in self._grid_layout(columns):
+            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+            if top <= content_y <= top + row_height:
+                if kind != "tracks":
+                    return None
+                if column >= len(payload):
+                    return None
+                return payload[column][0]
+            top += row_height + GRID_GAP
+        return None
 
     def _grid_click(self, event) -> None:
         self.grid_canvas.focus_set()
@@ -706,19 +741,22 @@ class LibraryView(ttk.Frame):
             key = str(album).casefold()
             tracks = [
                 t for t in tracks
-                if str(t.get("album", "")).casefold() == key
+                if (str(t.get("album") or "Unknown Album").strip()
+                    or "Unknown Album").casefold() == key
             ]
         if artist:
             key = str(artist).casefold()
             tracks = [
                 t for t in tracks
-                if str(t.get("artist", "")).casefold() == key
+                if (str(t.get("artist") or "Unknown Artist").strip()
+                    or "Unknown Artist").casefold() == key
             ]
         if genre:
             key = str(genre).casefold()
             tracks = [
                 t for t in tracks
-                if str(t.get("genre", "")).casefold() == key
+                if (str(t.get("genre") or "Unknown Genre").strip()
+                    or "Unknown Genre").casefold() == key
             ]
         if year is not None:
             tracks = [
@@ -751,6 +789,16 @@ class LibraryView(ttk.Frame):
                 return (artist, album, disc, number, title)
             if self._sort_key == "album":
                 return (album, disc, number, title)
+            if self._sort_key == "track":
+                try:
+                    disc_number = max(1, int(disc or 1))
+                except (TypeError, ValueError):
+                    disc_number = 1
+                try:
+                    track_number = int(number or 0)
+                except (TypeError, ValueError):
+                    track_number = 0
+                return (artist, album, disc_number, track_number, title)
             if self._sort_key == "genre":
                 return (str(track.get("genre", "")).casefold(), artist, title)
             if self._sort_key == "year":
@@ -868,7 +916,33 @@ class LibraryView(ttk.Frame):
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         detail_plus = self._view_mode == "details_plus"
+        previous_group = None
+        separator_index = 0
         for index, track in enumerate(self._visible):
+            if self._sort_key == "track":
+                artist = str(track.get("artist") or "Unknown Artist").strip()
+                album = str(track.get("album") or "Unknown Album").strip()
+                try:
+                    disc = max(1, int(track.get("disc_number") or 1))
+                except (TypeError, ValueError):
+                    disc = 1
+                group = (artist.casefold(), album.casefold(), disc)
+                if group != previous_group:
+                    group_label = " — ".join(
+                        value for value in (artist, album) if value
+                    ) or "Unknown album"
+                    label = f"{group_label} · Disc {disc}"
+                    separator_values = tuple(
+                        label if column == "title" else ""
+                        for column in self._display_columns()
+                    )
+                    self.tree.insert(
+                        "", "end", iid=f"disc-separator-{separator_index}",
+                        text=label if detail_plus else "",
+                        values=separator_values, tags=("disc_separator",),
+                    )
+                    separator_index += 1
+                    previous_group = group
             is_playing = track.get("id") == self._playing_id
             if is_playing:
                 tags = ["playing"]
@@ -962,6 +1036,8 @@ class LibraryView(ttk.Frame):
             direction = "shortest" if self._ascending else "longest"
         elif self._sort_key in {"year", "added"}:
             direction = "oldest" if self._ascending else "newest"
+        elif self._sort_key == "track":
+            direction = "lowest" if self._ascending else "highest"
         else:
             direction = "A-Z" if self._ascending else "Z-A"
         self.sort_label.configure(
@@ -1066,6 +1142,7 @@ class LibraryView(ttk.Frame):
             self._ascending = True
         self._persist_sort()
         self._sync_sort_controls()
+        self._configure_tree()
         self._apply(preserve_scroll=False)
 
     def _sort_choice_changed(self, _event=None) -> None:
@@ -1078,6 +1155,7 @@ class LibraryView(ttk.Frame):
             self._ascending = True
         self._persist_sort()
         self._sync_sort_controls()
+        self._configure_tree()
         self._apply(preserve_scroll=False)
 
     def _toggle_direction(self) -> None:
@@ -1116,7 +1194,8 @@ class LibraryView(ttk.Frame):
         try:
             self._selected_id = int(selection[0])
         except (TypeError, ValueError):
-            pass
+            self._selected_id = None
+            self.tree.selection_remove(*selection)
         self._apply_selection_style()
 
     def _clear_selection(self) -> None:
@@ -1219,15 +1298,24 @@ class LibraryView(ttk.Frame):
         _width, columns, _left, _rows, total_height = self._grid_metrics()
         if total_height <= 0:
             return
-        row = index // max(1, columns)
-        top = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
+        top = GRID_PAD
+        tile_top = None
+        for kind, payload in self._grid_layout(columns):
+            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+            if kind == "tracks" and any(track_index == index
+                                        for track_index, _track in payload):
+                tile_top = top
+                break
+            top += row_height + GRID_GAP
+        if tile_top is None:
+            return
         view_top = self.grid_canvas.canvasy(0)
         view_height = max(1, self.grid_canvas.winfo_height())
-        if top < view_top:
-            self.grid_canvas.yview_moveto(top / total_height)
-        elif top + GRID_TILE_H > view_top + view_height:
+        if tile_top < view_top:
+            self.grid_canvas.yview_moveto(tile_top / total_height)
+        elif tile_top + GRID_TILE_H > view_top + view_height:
             self.grid_canvas.yview_moveto(
-                max(0.0, (top + GRID_TILE_H - view_height) / total_height)
+                max(0.0, (tile_top + GRID_TILE_H - view_height) / total_height)
             )
 
     # ------------------------------------------------------------------ actions
@@ -1235,7 +1323,10 @@ class LibraryView(ttk.Frame):
     def _double_click(self, event) -> None:
         iid = self.tree.identify_row(event.y)
         if iid:
-            self._play_id(int(iid))
+            try:
+                self._play_id(int(iid))
+            except ValueError:
+                return
 
     def _play_selected(self) -> None:
         track = self.selected_track()
@@ -1276,7 +1367,8 @@ class LibraryView(ttk.Frame):
         try:
             track_id = int(iid)
         except (TypeError, ValueError):
-            return None
+            self.tree.selection_remove(iid)
+            return "break"
         track = next((t for t in self._visible if t["id"] == track_id), None)
         if track:
             self._open_track_menu(track, event.x_root, event.y_root)

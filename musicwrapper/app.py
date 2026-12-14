@@ -719,10 +719,21 @@ class MusicWrapperApp:
             dialog.lift()
             dialog.focus_force()
             return
+        path = str(track.get("path") or "")
+        try:
+            editable_track = metadata.read_track(
+                path, use_filename_fallback=False
+            )
+            editable_track["id"] = track.get("id")
+            if path.lower().endswith(".wav"):
+                editable_track = self.wav_meta.apply_to_track(editable_track)
+        except Exception:
+            log.exception("Could not read editable metadata for %s", path)
+            editable_track = dict(track)
         self.metadata_dialog = MetadataDialog(
-            self.root, track,
+            self.root, editable_track,
             lambda values, art, remove: self._save_metadata(
-                track, values, art, remove
+                editable_track, values, art, remove
             ),
         )
 
@@ -1649,7 +1660,15 @@ class MusicWrapperApp:
 
     def apply_wav_overrides(self, tracks: list[dict]) -> list[dict]:
         """Stamp WAV sidecar metadata onto a list of tracks in-place."""
-        return self.wav_meta.apply_to_tracks(tracks)
+        result = self.wav_meta.apply_to_tracks(tracks)
+        for track in result:
+            if not str(track.get("artist") or "").strip():
+                track["artist"] = "Unknown Artist"
+            if not str(track.get("album") or "").strip():
+                track["album"] = "Unknown Album"
+            if not str(track.get("genre") or "").strip():
+                track["genre"] = "Unknown Genre"
+        return result
 
     def clear_wav_metadata(self) -> None:
         """Delete every WAV sidecar entry."""

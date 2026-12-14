@@ -233,7 +233,8 @@ def _filename_parts(path: str) -> tuple[str, str, int | None]:
     return artist, (title or stem), track_no
 
 
-def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
+def read_track(path: str | os.PathLike[str], *,
+               use_filename_fallback: bool = True) -> dict[str, Any]:
     """Read tags and artwork for one file. Never raises for bad metadata."""
     path = os.path.normpath(os.path.abspath(str(path)))
     filename_artist, filename_title, filename_track = _filename_parts(path)
@@ -268,9 +269,9 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
     track_tag = track_tag or _raw_tag(audio, ("TRCK", "TRK"))
     disc_tag = disc_tag or _raw_tag(audio, ("TPOS", "TPA"))
 
-    if not title:
+    if use_filename_fallback and not title:
         title = filename_title
-    if not artist:
+    if use_filename_fallback and not artist:
         artist = filename_artist
 
     year: int | None = None
@@ -285,7 +286,7 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
     track_match = re.search(r"\d+", track_tag)
     if track_match:
         track_number = int(track_match.group(0))
-    elif filename_track:
+    elif filename_track and use_filename_fallback:
         track_number = filename_track
 
     disc_number: int | None = None
@@ -314,10 +315,10 @@ def read_track(path: str | os.PathLike[str]) -> dict[str, Any]:
 
     return {
         "path": path,
-        "title": clean(title) or Path(path).stem,
-        "artist": clean(artist) or "Unknown Artist",
-        "album": clean(album) or "Unknown Album",
-        "genre": clean(genre) or "Unknown Genre",
+        "title": clean(title) or (Path(path).stem if use_filename_fallback else ""),
+        "artist": clean(artist) or ("Unknown Artist" if use_filename_fallback else ""),
+        "album": clean(album) or ("Unknown Album" if use_filename_fallback else ""),
+        "genre": clean(genre) or ("Unknown Genre" if use_filename_fallback else ""),
         "duration": round(duration, 3),
         "track_number": track_number,
         "disc_number": disc_number,
@@ -493,6 +494,11 @@ def write_track(path: str | os.PathLike[str], values: dict[str, Any],
             tags.delall(frame_id)
             if field == "year":
                 tags.delall("TYER")
+            elif field == "track_number":
+                # Remove the ID3v2.2 alias as well as the current frame name.
+                tags.delall("TRK")
+            elif field == "disc_number":
+                tags.delall("TPA")
             if raw and frame_class is not None:
                 tags.add(frame_class(encoding=3, text=[raw]))
             continue
@@ -510,7 +516,20 @@ def write_track(path: str | os.PathLike[str], values: dict[str, Any],
                     pass
     audio.save()
 
-    return read_track(path)
+    refreshed = read_track(path)
+    # A deliberately cleared artist tag must not be repopulated from a
+    # "artist - title" filename in the library's cached metadata.
+    if not str(values.get("artist") or "").strip():
+        refreshed["artist"] = "Unknown Artist"
+    if not str(values.get("album") or "").strip():
+        refreshed["album"] = "Unknown Album"
+    if not str(values.get("genre") or "").strip():
+        refreshed["genre"] = "Unknown Genre"
+    if "track_number" in values and values.get("track_number") is None:
+        refreshed["track_number"] = None
+    if "disc_number" in values and values.get("disc_number") is None:
+        refreshed["disc_number"] = None
+    return refreshed
 
 
 def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:
