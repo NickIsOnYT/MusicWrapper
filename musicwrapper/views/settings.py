@@ -104,6 +104,9 @@ class SettingsView(ttk.Frame):
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
         )
+        self.favorites_enabled = tk.BooleanVar(
+            value=app.favorites_enabled
+        )
         self.viz_min_freq = tk.IntVar(value=viz.min_freq)
         self.viz_max_freq = tk.IntVar(value=viz.max_freq)
         self.viz_max_height = tk.IntVar(value=viz.max_height)
@@ -372,111 +375,6 @@ class SettingsView(ttk.Frame):
             command=self._toggle_square_buttons,
         ).pack(anchor="w", pady=(8, 0))
 
-        visualizer = self._card(tab, "Visualizer")
-        ttk.Checkbutton(
-            visualizer,
-            text="Enable the visualizer in the fullscreen player",
-            variable=self.visualizer_enabled, style="Settings.TCheckbutton",
-            command=self._toggle_visualizer,
-        ).pack(anchor="w")
-        ttk.Label(
-            visualizer,
-            text="Use the fullscreen player's top-right button to show or hide it.",
-            style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w", pady=(2, 10))
-
-        viz_options = ttk.Frame(visualizer, style="Card.TFrame")
-        viz_options.pack(fill="x", padx=(22, 0))
-        viz_options.grid_columnconfigure(1, weight=1)
-
-        self._viz_value_labels: dict[str, ttk.Label] = {}
-        slider_specs = (
-            ("min_freq", "Min frequency", self.viz_min_freq,
-             visualizer_config.MIN_FREQ_BOUNDS, self._format_hz),
-            ("max_freq", "Max frequency", self.viz_max_freq,
-             visualizer_config.MAX_FREQ_BOUNDS, self._format_hz),
-            ("max_height", "Max height", self.viz_max_height,
-             visualizer_config.MAX_HEIGHT_BOUNDS, self._format_pct),
-            ("fade_speed", "Fade speed", self.viz_fade_speed,
-             visualizer_config.FADE_SPEED_BOUNDS, self._format_pct),
-            ("sensitivity", "Sensitivity", self.viz_sensitivity,
-             visualizer_config.SENSITIVITY_BOUNDS, self._format_pct),
-            ("bar_density", "Bar density", self.viz_bar_density,
-             visualizer_config.BAR_DENSITY_BOUNDS, self._format_pct),
-        )
-        for row_idx, (key, label_text, var, bounds, fmt) in enumerate(slider_specs):
-            name_label = ttk.Label(
-                viz_options, text=label_text, style="Card.TLabel",
-            )
-            name_label.grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=3)
-            scale = ttk.Scale(
-                viz_options, from_=bounds[0], to=bounds[1], orient="horizontal",
-                variable=var,
-                command=lambda val, k=key: self._on_viz_slider(k, val),
-            )
-            scale.grid(row=row_idx, column=1, sticky="ew", pady=3)
-            scale.bind("<ButtonRelease-1>",
-                       lambda _e: self._flush_visualizer_save(), add="+")
-            value_label = ttk.Label(
-                viz_options, text=fmt(var.get()), style="CardMuted.TLabel",
-                font=theme.mono(9), width=10, anchor="e",
-            )
-            value_label.grid(row=row_idx, column=2, sticky="e",
-                             padx=(10, 0), pady=3)
-            for widget in (name_label, scale, value_label):
-                widget.bind(
-                    "<Button-3>",
-                    lambda _e, k=key: self._reset_viz_slider(k),
-                    add="+",
-                )
-                widget.bind(
-                    "<Button-2>",
-                    lambda _e, k=key: self._reset_viz_slider(k),
-                    add="+",
-                )
-            self._viz_value_labels[key] = value_label
-            self._viz_controls.append(scale)
-
-        elements_row = ttk.Frame(viz_options, style="Card.TFrame")
-        elements_row.grid(row=len(slider_specs), column=0, columnspan=3,
-                          sticky="ew")
-        elements_row.grid_columnconfigure(0, weight=1)
-        elements_row.grid_columnconfigure(1, weight=1)
-        ttk.Label(
-            elements_row, text="Visible elements", style="Card.TLabel",
-            font=theme.font(9, "bold"),
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
-
-        element_checks = (
-            ("Frequency bars", self.viz_show_bars),
-            ("Peak caps", self.viz_show_peaks),
-            ("Baseline", self.viz_show_baseline),
-            ("Two-tone bar shading", self.viz_two_tone),
-            ("High-level highlight", self.viz_high_level_highlight),
-            ("Rounded bars", self.viz_rounded_bars),
-        )
-        for idx, (text, var) in enumerate(element_checks):
-            check = ttk.Checkbutton(
-                elements_row, text=text, variable=var,
-                style="Settings.TCheckbutton",
-                command=self._on_viz_option_changed,
-            )
-            check.grid(
-                row=1 + idx // 2, column=idx % 2, sticky="w",
-                padx=(0, 16), pady=2,
-            )
-            self._viz_controls.append(check)
-
-        reset_viz = RoundButton(
-            viz_options, text="Reset visualizer defaults",
-            icon=icons.photo(viz_options, "repeat", 14, theme.ICON),
-            command=self._reset_visualizer_defaults, kind="normal",
-            surface=theme.PANEL, radius=8,
-        )
-        reset_viz.grid(row=len(slider_specs) + 1, column=0, columnspan=3,
-                       sticky="w", pady=(10, 0))
-        self._viz_controls.append(reset_viz)
-
         window = self._card(tab, "Window")
         ttk.Checkbutton(
             window, text="Always open the main window maximized",
@@ -555,6 +453,17 @@ class SettingsView(ttk.Frame):
 
     def _library_tab(self) -> None:
         tab = self._tab("Library")
+        favorites = self._card(
+            tab, "Favourites",
+            "Keep folders, albums and songs in a separate sidebar list. Turning this off hides favourite controls; saved favourites remain available if you turn it back on.",
+        )
+        ttk.Checkbutton(
+            favorites, text="Enable favourites",
+            variable=self.favorites_enabled,
+            command=lambda: self.app.set_favorites_enabled(
+                self.favorites_enabled.get()
+            ), style="Settings.TCheckbutton",
+        ).pack(anchor="w")
         body = self._card(tab, "Music folders")
         ttk.Label(body, text="Data folder", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
@@ -680,6 +589,111 @@ class SettingsView(ttk.Frame):
             style="Settings.TCheckbutton",
             command=self._toggle_speed_controls,
         ).pack(anchor="w")
+
+        visualizer = self._card(tab, "Visualizer")
+        ttk.Checkbutton(
+            visualizer,
+            text="Enable the visualizer in the fullscreen player",
+            variable=self.visualizer_enabled, style="Settings.TCheckbutton",
+            command=self._toggle_visualizer,
+        ).pack(anchor="w")
+        ttk.Label(
+            visualizer,
+            text="Use the fullscreen player's top-right button to show or hide it.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+
+        viz_options = ttk.Frame(visualizer, style="Card.TFrame")
+        viz_options.pack(fill="x", padx=(22, 0))
+        viz_options.grid_columnconfigure(1, weight=1)
+
+        self._viz_value_labels: dict[str, ttk.Label] = {}
+        slider_specs = (
+            ("min_freq", "Min frequency", self.viz_min_freq,
+             visualizer_config.MIN_FREQ_BOUNDS, self._format_hz),
+            ("max_freq", "Max frequency", self.viz_max_freq,
+             visualizer_config.MAX_FREQ_BOUNDS, self._format_hz),
+            ("max_height", "Max height", self.viz_max_height,
+             visualizer_config.MAX_HEIGHT_BOUNDS, self._format_pct),
+            ("fade_speed", "Fade speed", self.viz_fade_speed,
+             visualizer_config.FADE_SPEED_BOUNDS, self._format_pct),
+            ("sensitivity", "Sensitivity", self.viz_sensitivity,
+             visualizer_config.SENSITIVITY_BOUNDS, self._format_pct),
+            ("bar_density", "Bar density", self.viz_bar_density,
+             visualizer_config.BAR_DENSITY_BOUNDS, self._format_pct),
+        )
+        for row_idx, (key, label_text, var, bounds, fmt) in enumerate(slider_specs):
+            name_label = ttk.Label(
+                viz_options, text=label_text, style="Card.TLabel",
+            )
+            name_label.grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=3)
+            scale = ttk.Scale(
+                viz_options, from_=bounds[0], to=bounds[1], orient="horizontal",
+                variable=var,
+                command=lambda val, k=key: self._on_viz_slider(k, val),
+            )
+            scale.grid(row=row_idx, column=1, sticky="ew", pady=3)
+            scale.bind("<ButtonRelease-1>",
+                       lambda _e: self._flush_visualizer_save(), add="+")
+            value_label = ttk.Label(
+                viz_options, text=fmt(var.get()), style="CardMuted.TLabel",
+                font=theme.mono(9), width=10, anchor="e",
+            )
+            value_label.grid(row=row_idx, column=2, sticky="e",
+                             padx=(10, 0), pady=3)
+            for widget in (name_label, scale, value_label):
+                widget.bind(
+                    "<Button-3>",
+                    lambda _e, k=key: self._reset_viz_slider(k),
+                    add="+",
+                )
+                widget.bind(
+                    "<Button-2>",
+                    lambda _e, k=key: self._reset_viz_slider(k),
+                    add="+",
+                )
+            self._viz_value_labels[key] = value_label
+            self._viz_controls.append(scale)
+
+        elements_row = ttk.Frame(viz_options, style="Card.TFrame")
+        elements_row.grid(row=len(slider_specs), column=0, columnspan=3,
+                          sticky="ew")
+        elements_row.grid_columnconfigure(0, weight=1)
+        elements_row.grid_columnconfigure(1, weight=1)
+        ttk.Label(
+            elements_row, text="Visible elements", style="Card.TLabel",
+            font=theme.font(9, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        element_checks = (
+            ("Frequency bars", self.viz_show_bars),
+            ("Peak caps", self.viz_show_peaks),
+            ("Baseline", self.viz_show_baseline),
+            ("Two-tone bar shading", self.viz_two_tone),
+            ("High-level highlight", self.viz_high_level_highlight),
+            ("Rounded bars", self.viz_rounded_bars),
+        )
+        for idx, (text, var) in enumerate(element_checks):
+            check = ttk.Checkbutton(
+                elements_row, text=text, variable=var,
+                style="Settings.TCheckbutton",
+                command=self._on_viz_option_changed,
+            )
+            check.grid(
+                row=1 + idx // 2, column=idx % 2, sticky="w",
+                padx=(0, 16), pady=2,
+            )
+            self._viz_controls.append(check)
+
+        reset_viz = RoundButton(
+            viz_options, text="Reset visualizer defaults",
+            icon=icons.photo(viz_options, "repeat", 14, theme.ICON),
+            command=self._reset_visualizer_defaults, kind="normal",
+            surface=theme.PANEL, radius=8,
+        )
+        reset_viz.grid(row=len(slider_specs) + 1, column=0, columnspan=3,
+                       sticky="w", pady=(10, 0))
+        self._viz_controls.append(reset_viz)
 
     def _wrapped_tab(self) -> None:
         body = self._tab("Wrapped")

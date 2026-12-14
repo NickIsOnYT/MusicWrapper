@@ -199,6 +199,17 @@ class Player:
             self.queue = self.queue[: self.index + 1]
         return removed
 
+    def clear_queue(self) -> int:
+        """Stop playback and remove the current and all queued tracks."""
+        removed = len(self.queue)
+        self.stop()
+        self.queue.clear()
+        self.index = None
+        self.current = None
+        self._history.clear()
+        self.on_track_changed(None)
+        return removed
+
     def clear_previous(self) -> int:
         """Drop every queued track before the one currently playing."""
         if self.index is None:

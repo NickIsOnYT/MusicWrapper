@@ -348,6 +348,11 @@ class PlayerScreen(ttk.Frame):
             kind="normal", surface=theme.PANEL, radius=8,
         )
         self.clear_button.pack(side="right")
+        self.clear_queue_button = RoundButton(
+            footer, text="Clear queue", command=self._clear_queue,
+            kind="normal", surface=theme.PANEL, radius=8,
+        )
+        self.clear_queue_button.pack(side="right", padx=(0, 8))
         self.clear_previous_button = RoundButton(
             footer, text="Clear previous", command=self._clear_previous,
             kind="normal", surface=theme.PANEL, radius=8,
@@ -998,6 +1003,7 @@ class PlayerScreen(ttk.Frame):
         for button, enabled in (
             (self.remove_button, can_remove),
             (self.clear_button, can_clear),
+            (self.clear_queue_button, bool(queue or (player and player.current))),
             (self.clear_previous_button, can_clear_previous),
             (self.save_playlist_button, bool(queue)),
         ):
@@ -1065,6 +1071,18 @@ class PlayerScreen(ttk.Frame):
                            f"{'' if removed == 1 else 's'} from the queue.")
         else:
             self.app.toast("There are no upcoming songs to clear.")
+
+    def _clear_queue(self) -> None:
+        player = self._player()
+        if player is None:
+            return
+        removed = player.clear_queue()
+        self.refresh_queue(force=True)
+        if removed:
+            self.app.toast(f"Cleared all {removed:,} song"
+                           f"{'' if removed == 1 else 's'} from the queue.")
+        else:
+            self.app.toast("The queue is already empty.")
 
     def _show_in_library(self) -> None:
         index = self._selected_index()

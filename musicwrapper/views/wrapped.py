@@ -54,7 +54,6 @@ class WrappedView(ttk.Frame):
             controls, text="Tracking info", command=self._show_tracking_info,
             kind="normal", surface=theme.BG, radius=8,
         )
-        self.tracking_button.pack(side="left", padx=(0, 6))
         self.tracking_button.state(["disabled"])
         self.save_button = RoundButton(
             controls, text="Save poster\u2026",
@@ -63,6 +62,9 @@ class WrappedView(ttk.Frame):
             surface=theme.BG, radius=8,
         )
         self.save_button.pack(side="left")
+        self._sync_tracking_button(
+            wrapped_config.load(self.app.db).show_tracking_note
+        )
 
         self.scroll = ScrollFrame(self, bg=theme.BG)
         self.scroll.pack(fill="both", expand=True)
@@ -207,15 +209,26 @@ class WrappedView(ttk.Frame):
         return card
 
     # ------------------------------------------------------------------ render
+    def _sync_tracking_button(self, visible: bool) -> None:
+        if visible:
+            if self.tracking_button.winfo_manager() != "pack":
+                self.tracking_button.pack(
+                    side="left", before=self.save_button, padx=(0, 6)
+                )
+        elif self.tracking_button.winfo_manager():
+            self.tracking_button.pack_forget()
+
     def _render(self) -> None:
         for child in self.body.winfo_children():
             child.destroy()
         self._art_photos.clear()
+        settings = wrapped_config.load(self.app.db)
+        self._sync_tracking_button(settings.show_tracking_note)
         stats = self._stats
         if stats is None:
-            self.tracking_button.state(["disabled"])
+            if settings.show_tracking_note:
+                self.tracking_button.state(["disabled"])
             return
-        settings = wrapped_config.load(self.app.db)
         note = self._tracking_note(stats) if settings.show_tracking_note else ""
         self.tracking_button.state(
             ["!disabled"] if note else ["disabled"]

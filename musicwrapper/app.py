@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from . import (artwork, config, m3u, media_keys, metadata, single_instance,
@@ -89,6 +89,7 @@ class MusicWrapperApp:
         self.genre_filter: str | None = None
         self.year_filter: int | None = None
         self.sidebar_mode = "folders"
+        self.favorites_enabled = (self.db.get_setting("favorites_enabled", "1") or "1") == "1"
         self.scanning = False
         self._scan_thread: threading.Thread | None = None
         self._scan_cancel: threading.Event | None = None
@@ -294,20 +295,26 @@ class MusicWrapperApp:
         self.stage.grid_rowconfigure(0, weight=1)
         self.stage.grid_columnconfigure(0, weight=1)
 
-        outer = tk.Frame(self.stage, bg=theme.BG)
+        outer = ttk.Panedwindow(self.stage, orient="horizontal")
         outer.grid(row=0, column=0, sticky="nsew")
-        outer.grid_rowconfigure(0, weight=1)
-        outer.grid_columnconfigure(1, weight=1)
 
         self.sidebar = Sidebar(outer, self)
-        self.sidebar.grid(row=0, column=0, sticky="ns")
 
         main = tk.Frame(outer, bg=theme.BG)
-        main.grid(row=0, column=1, sticky="nsew")
         main.grid_rowconfigure(0, weight=1)
         main.grid_columnconfigure(0, weight=1)
         self.library_view = LibraryView(main, self)
         self.library_view.grid(row=0, column=0, sticky="nsew")
+        outer.add(self.sidebar, weight=0)
+        outer.add(main, weight=1)
+        self._main_panes = outer
+        try:
+            initial_width = int(self.db.get_setting("sidebar_width", "220") or "220")
+        except (TypeError, ValueError):
+            initial_width = 220
+        outer.bind("<ButtonRelease-1>", self._save_sidebar_width, add="+")
+        self.root.after(150, lambda: self._restore_sidebar_width(initial_width))
+        self.sidebar.set_favorites_enabled(self.favorites_enabled)
 
         self.player_bar = PlayerBar(self.stage, self)
         self.player_bar.grid(row=1, column=0, sticky="ew")
@@ -1076,6 +1083,7 @@ class MusicWrapperApp:
         artists = self.db.artists()
         genres = self.db.genres()
         years = self.db.years()
+        favorites = self.db.favorites()
 
         playlist_ids = {int(item["id"]) for item in playlists}
         if self.playlist_filter is not None and int(self.playlist_filter) not in playlist_ids:
@@ -1099,6 +1107,7 @@ class MusicWrapperApp:
         self.sidebar.refresh_artists(artists)
         self.sidebar.refresh_genres(genres)
         self.sidebar.refresh_years(years)
+        self.sidebar.refresh_favorites(favorites)
         self.sidebar.refresh_stats(self.db.library_stats())
 
     def _clear_library_filters(self) -> None:
@@ -1116,12 +1125,52 @@ class MusicWrapperApp:
 
     def set_sidebar_mode(self, mode: str) -> None:
         if mode not in {"folders", "artists", "genres", "years",
-                        "playlists", "albums"}:
+                        "playlists", "albums", "favorites"}:
+            mode = "folders"
+        if mode == "favorites" and not self.favorites_enabled:
             mode = "folders"
         self.sidebar_mode = mode
         self._clear_library_filters()
         self.sidebar.set_mode(mode)
         self.library_view.refresh(preserve_scroll=False)
+
+    def _restore_sidebar_width(self, width: int) -> None:
+        try:
+            pane_width = self._main_panes.winfo_width()
+            if self._main_panes.winfo_exists() and pane_width > 500:
+                self._main_panes.sashpos(
+                    0, max(150, min(int(width), pane_width - 420))
+                )
+        except (tk.TclError, ValueError):
+            pass
+
+    def _save_sidebar_width(self, _event=None) -> None:
+        try:
+            width = int(self._main_panes.sashpos(0))
+            if width >= 150:
+                self.db.set_setting("sidebar_width", str(width))
+        except (tk.TclError, ValueError):
+            pass
+
+    def toggle_favorite(self, kind: str, value: Any) -> None:
+        if not self.favorites_enabled:
+            return
+        if kind == "song":
+            value = int(value)
+        if self.db.is_favorite(kind, value):
+            self.db.remove_favorite(kind, value)
+        else:
+            self.db.add_favorite(kind, value)
+        self.refresh_sidebar()
+
+    def set_favorites_enabled(self, enabled: bool) -> None:
+        self.favorites_enabled = bool(enabled)
+        self.db.set_setting("favorites_enabled", "1" if enabled else "0")
+        self.sidebar.set_favorites_enabled(enabled)
+        if not enabled and self.sidebar_mode == "favorites":
+            self.set_sidebar_mode("folders")
+        else:
+            self.refresh_sidebar()
 
     def set_folder_filter(self, path: str | None) -> None:
         if path is not None and self.folder_filter == path:
@@ -1617,6 +1666,7 @@ class MusicWrapperApp:
             "speed_controls_enabled", "playback_speed", "playback_pitch",
             "speed_pitch_controls_enabled",
             "wrapped_loop_counts_as_play",
+            "favorites_enabled", "sidebar_width",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
             "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
@@ -1636,6 +1686,7 @@ class MusicWrapperApp:
         theme.set_button_color(theme.DEFAULT_BUTTON_COLOR)
         theme.set_square_artwork(False)
         theme.set_square_buttons(False)
+        self.favorites_enabled = True
         if self.player is not None:
             self.player.set_speed(100.0)
         win_theme.prepare_app_mode(theme.MODE)

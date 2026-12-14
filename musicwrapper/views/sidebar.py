@@ -10,7 +10,7 @@ from typing import Any
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
 
-MODE_LABELS = ("Folders", "Artists", "Genres", "Years", "Playlists", "Albums")
+MODE_LABELS = ("Folders", "Artists", "Genres", "Years", "Playlists", "Albums", "Favourites")
 MODE_KEYS = {
     "Folders": "folders",
     "Artists": "artists",
@@ -18,6 +18,7 @@ MODE_KEYS = {
     "Years": "years",
     "Playlists": "playlists",
     "Albums": "albums",
+    "Favourites": "favorites",
 }
 MODE_NAMES = {value: label for label, value in MODE_KEYS.items()}
 
@@ -35,6 +36,7 @@ class Sidebar(tk.Frame):
         self._artists: list[dict[str, Any]] = []
         self._genres: list[dict[str, Any]] = []
         self._years: list[dict[str, Any]] = []
+        self._favorites: list[dict[str, Any]] = []
         self._values: list[Any] = []
         self._row_images: list[Any] = []
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
@@ -88,6 +90,10 @@ class Sidebar(tk.Frame):
             list_row, show="tree", selectmode="browse",
             style="Sidebar.Treeview",
         )
+        self.item_list.tag_configure(
+            "favorite_heading", foreground=theme.TEXT,
+            font=theme.font(9, "bold"),
+        )
         self.item_list.grid(row=0, column=0, sticky="nsew")
         self.item_list.column("#0", width=176, stretch=True)
         scrollbar = ttk.Scrollbar(list_row, orient="vertical",
@@ -119,7 +125,7 @@ class Sidebar(tk.Frame):
 
     # ------------------------------------------------------------------ public
     def set_mode(self, mode: str) -> None:
-        if mode not in MODE_NAMES:
+        if mode not in MODE_NAMES or (mode == "favorites" and not self.app.favorites_enabled):
             mode = "folders"
         self._mode = mode
         self._updating = True
@@ -159,6 +165,17 @@ class Sidebar(tk.Frame):
         self._years = list(years)
         if self._mode == "years":
             self._render_list()
+
+    def refresh_favorites(self, favorites: list[dict[str, Any]]) -> None:
+        self._favorites = list(favorites)
+        if self._mode == "favorites":
+            self._render_list()
+
+    def set_favorites_enabled(self, enabled: bool) -> None:
+        values = [label for label in MODE_LABELS if enabled or label != "Favourites"]
+        self.mode_box.configure(values=values)
+        if not enabled and self._mode == "favorites":
+            self.set_mode("folders")
 
     def refresh_stats(self, stats: dict[str, Any]) -> None:
         tracks = int(stats.get("tracks", 0))
@@ -365,6 +382,9 @@ class Sidebar(tk.Frame):
         )
 
     def _render_list(self) -> None:
+        if self._mode == "favorites":
+            self._render_favorites()
+            return
         if self._mode == "playlists":
             items = self._playlist_items()
         elif self._mode == "albums":
@@ -392,6 +412,53 @@ class Sidebar(tk.Frame):
             self._updating = False
         self.sync_selection()
 
+    def _render_favorites(self) -> None:
+        self._updating = True
+        self._values = []
+        self._row_images = []
+        try:
+            self.item_list.delete(*self.item_list.get_children())
+            groups = (
+                ("folder", "Folders", "folder"),
+                ("album", "Albums", "library"),
+                ("song", "Songs", "music"),
+            )
+            row = 0
+            for kind, title, icon in groups:
+                members = [item for item in self._favorites if item["kind"] == kind]
+                parent = str(row)
+                self._values.append(None)
+                self._row_images.append(None)
+                self.item_list.insert("", "end", iid=parent, text=title,
+                                      open=True, tags=("favorite_heading",))
+                row += 1
+                for item in members:
+                    value = str(item["value"])
+                    if kind == "folder":
+                        label = Path(value).name or value
+                        payload = value
+                    elif kind == "album":
+                        label, payload = value, None
+                    else:
+                        label = str(item.get("title") or Path(str(item.get("path") or "")).stem or "Unknown title")
+                        artist = str(item.get("artist") or "")
+                        if artist:
+                            label += f"  —  {artist}"
+                        payload = int(item["track_id"])
+                    photo = icons.photo(self.item_list, icon, 24, theme.ICON)
+                    self._values.append((kind, payload))
+                    self._row_images.append(photo)
+                    self.item_list.insert(parent, "end", iid=str(row),
+                                          text="  " + label, image=photo)
+                    row += 1
+            if not self._favorites:
+                self._values.append(None)
+                self._row_images.append(None)
+                self.item_list.insert("", "end", iid=str(row),
+                                      text="No favourites yet")
+        finally:
+            self._updating = False
+
     # ------------------------------------------------------------------ events
     def _on_mode_change(self, _event=None) -> None:
         if self._updating:
@@ -413,6 +480,19 @@ class Sidebar(tk.Frame):
         if index >= len(self._values):
             return
         value = self._values[index]
+        if self._mode == "favorites":
+            if not value:
+                return
+            kind, payload = value
+            if kind == "song":
+                self.app.play_track_id(int(payload))
+            elif kind == "folder":
+                self.app.set_folder_filter(str(payload))
+                self.app.show_view("library")
+            elif kind == "album":
+                self.app.set_album_filter(str(payload))
+                self.app.show_view("library")
+            return
         if self._mode == "playlists":
             if value == getattr(self.app, "playlist_filter", None):
                 return
@@ -457,8 +537,15 @@ class Sidebar(tk.Frame):
         if value is None:
             return "break"
         self.item_list.selection_set(iid)
+        if self._mode == "favorites":
+            if value:
+                kind, payload = value
+                return self._favorite_menu(event, kind, payload)
+            return "break"
         if self._mode == "folders":
             return self._folder_menu(event, str(value))
+        if self._mode == "albums":
+            return self._favorite_menu(event, "album", str(value), str(value))
         if self._mode == "playlists":
             return self._playlist_menu(event, int(value))
         return "break"
@@ -472,6 +559,8 @@ class Sidebar(tk.Frame):
         menu.add_command(label="Rescan folder",
                          command=lambda: self.app.rescan_folder(path))
         menu.add_separator()
+        self._add_favorite_command(menu, "folder", path)
+        menu.add_separator()
         menu.add_command(label="Remove folder from library",
                          command=lambda: self.app.remove_folder(path))
         try:
@@ -479,6 +568,29 @@ class Sidebar(tk.Frame):
         finally:
             menu.grab_release()
         return "break"
+
+    def _favorite_menu(self, event, kind: str, value: Any,
+                       label: str | None = None) -> str:
+        menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+                       activebackground=theme.SELECT, activeforeground=theme.TEXT,
+                       bd=1, relief="solid", font=theme.font(9))
+        self._add_favorite_command(menu, kind, value, label)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _add_favorite_command(self, menu: tk.Menu, kind: str, value: Any,
+                              label: str | None = None) -> None:
+        if not self.app.favorites_enabled:
+            return
+        is_favorite = self.app.db.is_favorite(kind, value)
+        text = "Remove from favourites" if is_favorite else "Add to favourites"
+        if label:
+            text += f" ({label})"
+        menu.add_command(label=text,
+                         command=lambda: self.app.toggle_favorite(kind, value))
 
     def _playlist_menu(self, event, playlist_id: int) -> str:
         playlist = next(

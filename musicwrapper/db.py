@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS settings (
     value  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS favorites (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    UNIQUE(kind, value)
+);
+
 CREATE TABLE IF NOT EXISTS playlists (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
@@ -197,6 +205,49 @@ class Database:
         with self._lock:
             row = self._conn.execute("SELECT * FROM tracks WHERE id=?", (track_id,)).fetchone()
         return dict(row) if row else None
+
+    def favorites(self) -> list[dict[str, Any]]:
+        with self._lock:
+            self._conn.execute(
+                """DELETE FROM favorites
+                   WHERE kind='song' AND NOT EXISTS (
+                       SELECT 1 FROM tracks t
+                       WHERE t.id=CAST(favorites.value AS INTEGER)
+                   )"""
+            )
+            self._conn.commit()
+            rows = self._conn.execute(
+                """SELECT f.kind, f.value, f.created_at,
+                          t.id AS track_id, t.title, t.artist, t.album, t.path
+                   FROM favorites f
+                   LEFT JOIN tracks t
+                     ON f.kind='song' AND t.id=CAST(f.value AS INTEGER)
+                   ORDER BY f.created_at, f.id"""
+            ).fetchall()
+        return [dict(row) for row in rows if row["kind"] != "song" or row["track_id"] is not None]
+
+    def is_favorite(self, kind: str, value: Any) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM favorites WHERE kind=? AND value=?",
+                (str(kind), str(value)),
+            ).fetchone() is not None
+
+    def add_favorite(self, kind: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO favorites (kind, value, created_at) VALUES (?, ?, ?)",
+                (str(kind), str(value), time.time()),
+            )
+            self._conn.commit()
+
+    def remove_favorite(self, kind: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM favorites WHERE kind=? AND value=?",
+                (str(kind), str(value)),
+            )
+            self._conn.commit()
 
     def remove_track(self, track_id: int) -> None:
         with self._lock:
@@ -842,6 +893,7 @@ class Database:
         with self._lock:
             for table in (
                 "playlist_tracks", "playlists", "plays", "tracks", "folders",
+                "favorites",
                 "settings",
             ):
                 self._conn.execute(f"DELETE FROM {table}")

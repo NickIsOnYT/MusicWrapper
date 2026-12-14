@@ -1294,6 +1294,14 @@ class LibraryView(ttk.Frame):
             label="Add to queue",
             command=lambda: self.app.enqueue_tracks([track]),
         )
+        if self.app.favorites_enabled:
+            menu.add_separator()
+            is_favorite = self.app.db.is_favorite("song", track_id)
+            menu.add_command(
+                label=("Remove from favourites" if is_favorite
+                       else "Add to favourites"),
+                command=lambda: self.app.toggle_favorite("song", track_id),
+            )
         self._add_playlist_menu(menu, [track])
         if len(self._visible) > 1:
             self._add_playlist_menu(menu, list(self._visible), bulk=True)
