@@ -60,6 +60,7 @@ GRID_TILE_H = 200
 GRID_GAP = 14
 GRID_PAD = 14
 ROW_BADGE_GUTTER = 18
+ROW_TITLE_GAP = 10
 
 
 class LibraryView(ttk.Frame):
@@ -189,9 +190,11 @@ class LibraryView(ttk.Frame):
         self.tree = ttk.Treeview(self.tree_frame, columns=COLUMNS, show="headings",
                                  selectmode="browse")
         self.tree.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(self.tree_frame, orient="vertical", command=self.tree.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree_scrollbar = ttk.Scrollbar(
+            self.tree_frame, orient="vertical", command=self.tree.yview
+        )
+        self.tree_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=self.tree_scrollbar.set)
         self.tree_frame.grid_rowconfigure(0, weight=1)
         self.tree_frame.grid_columnconfigure(0, weight=1)
 
@@ -231,6 +234,9 @@ class LibraryView(ttk.Frame):
         self._toplevel = self.winfo_toplevel()
         self._wheel_binding = self._toplevel.bind(
             "<MouseWheel>", self._grid_wheel, add="+"
+        )
+        self._click_binding = self._toplevel.bind(
+            "<Button-1>", self._toplevel_click, add="+"
         )
 
         self.empty_frame = ttk.Frame(self.body, style="Card.TFrame")
@@ -336,8 +342,12 @@ class LibraryView(ttk.Frame):
             self._selected_id is not None
             and self._selected_id == self._playing_id
         )
-        background = theme.ACCENT_SOFT if playing_selected else theme.SELECT
-        foreground = theme.ACCENT_HOVER if playing_selected else theme.TEXT
+        if playing_selected:
+            background = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
+            foreground = theme.contrast_text(background)
+        else:
+            background = theme.SELECT
+            foreground = theme.TEXT
         try:
             style = ttk.Style(self.tree)
             style.map(
@@ -499,18 +509,25 @@ class LibraryView(ttk.Frame):
                 y = GRID_PAD + row * (GRID_TILE_H + GRID_GAP)
                 selected = track.get("id") == self._selected_id
                 playing = track.get("id") == self._playing_id
-                if playing:
+                if playing and selected:
+                    fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
+                    outline = theme.ACCENT_HOVER
+                    border_width = 3
+                elif playing:
                     fill = theme.ACCENT_SOFT
                     outline = theme.ACCENT
+                    border_width = 2
                 elif selected:
                     fill = theme.SELECT
                     outline = theme.ACCENT
+                    border_width = 2
                 else:
                     fill = theme.PANEL
                     outline = theme.BORDER
+                    border_width = 1
                 canvas.create_rectangle(
                     x, y, x + GRID_TILE_W, y + GRID_TILE_H,
-                    fill=fill, outline=outline, width=2 if playing else 1,
+                    fill=fill, outline=outline, width=border_width,
                 )
                 cover = self._art_photo(track.get("art_key"), GRID_COVER, canvas)
                 self._grid_photos.append(cover)
@@ -779,12 +796,12 @@ class LibraryView(ttk.Frame):
     def _row_photo(self, art_key: str | None, playing: bool,
                    background: str) -> ImageTk.PhotoImage:
         key = ("row", art_key, 40, background, bool(playing),
-               ROW_BADGE_GUTTER)
+               ROW_BADGE_GUTTER, ROW_TITLE_GAP)
         photo = self._art_cache.get(key)
         if photo is None:
             photo = artwork.row_cover_photo(
                 art_key, 40, self.tree, background, playing,
-                gutter=ROW_BADGE_GUTTER,
+                gutter=ROW_BADGE_GUTTER, gap=ROW_TITLE_GAP,
             )
             self._art_cache[key] = photo
         return photo
@@ -1095,6 +1112,8 @@ class LibraryView(ttk.Frame):
     def _on_tree_select(self, _event=None) -> None:
         selection = self.tree.selection()
         if not selection:
+            self._selected_id = None
+            self._apply_selection_style()
             return
         try:
             self._selected_id = int(selection[0])
@@ -1103,14 +1122,54 @@ class LibraryView(ttk.Frame):
         self._apply_selection_style()
 
     def _clear_selection(self) -> None:
-        if self._selected_id is None:
+        selection = self.tree.selection() if self._view_mode != "grid" else ()
+        if self._selected_id is None and not selection:
             return
         self._selected_id = None
         if self._view_mode == "grid":
             self._schedule_grid_redraw()
             return
-        self.tree.selection_remove(*self.tree.selection())
+        if selection:
+            self.tree.selection_remove(*selection)
         self._apply_selection_style()
+
+    @staticmethod
+    def _is_descendant(widget: tk.Misc | None, ancestor: tk.Misc | None) -> bool:
+        while widget is not None and ancestor is not None:
+            if widget is ancestor:
+                return True
+            try:
+                parent_name = widget.winfo_parent()
+            except tk.TclError:
+                break
+            if not parent_name:
+                break
+            try:
+                widget = widget.nametowidget(parent_name)
+            except (KeyError, tk.TclError):
+                break
+        return False
+
+    def _toplevel_click(self, event) -> None:
+        widget = getattr(event, "widget", None)
+        if not isinstance(widget, tk.Misc):
+            return
+        try:
+            if widget.winfo_toplevel() is not self._toplevel:
+                return
+        except tk.TclError:
+            return
+        if widget in (
+            self.tree,
+            self.grid_canvas,
+            self.tree_scrollbar,
+            self.grid_scrollbar,
+        ):
+            return
+        menu_bar = getattr(self.app, "menu_bar", None)
+        if self._is_descendant(widget, menu_bar):
+            return
+        self._clear_selection()
 
     def _tree_click(self, event) -> None:
         # Clicking the blank area below the last row clears the selection.
@@ -1358,6 +1417,12 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._wheel_binding = None
+        if getattr(self, "_click_binding", None):
+            try:
+                self._toplevel.unbind("<Button-1>", self._click_binding)
+            except tk.TclError:
+                pass
+            self._click_binding = None
         super().destroy()
 
     def set_scan_status(self, text: str | None, active: bool) -> None:

@@ -89,6 +89,8 @@ def _tracking_note(stats: dict[str, Any]) -> str:
         when = datetime.fromtimestamp(float(first["started_at"]))
     except (KeyError, TypeError, ValueError, OSError, OverflowError):
         return ""
+    if stats.get("year") == "all":
+        return f"Tracking began {when.strftime('%B')} {when.day}, {when.year}"
     return f"Tracking began {when.strftime('%B')} {when.day}"
 
 
@@ -121,7 +123,8 @@ def _poster_facts(stats: dict[str, Any]) -> list[str]:
 
 
 def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
-                    components: dict[str, bool] | None = None) -> Path:
+                    components: dict[str, bool] | None = None,
+                    show_tracking_note: bool = True) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     width, height = POSTER_SIZE
@@ -149,7 +152,6 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
     muted = palette["MUTED"]
     faint = palette["FAINT"]
     accent = theme.ACCENT
-    accent_ink = theme.mix(theme.ACCENT, "#000000", 0.32)
     border = palette["BORDER"]
     bar_bg = palette["BORDER_SOFT"]
 
@@ -179,10 +181,11 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
     draw.text(
         (u(margin + 74), u(66)), config.APP_NAME, font=fnt(30, "bold"), fill=ink
     )
+    header_title = "ALL-TIME WRAPPED" if year == "all" else f"{year} WRAPPED"
     draw.text(
-        (u(margin), u(156)), f"{year} WRAPPED", font=fnt(76, "bold"), fill=ink
+        (u(margin), u(156)), header_title, font=fnt(76, "bold"), fill=ink
     )
-    note = _tracking_note(stats)
+    note = _tracking_note(stats) if show_tracking_note else ""
     if note:
         draw.text(
             (u(LOGICAL_WIDTH - margin), u(198)), note, font=fnt(15),
@@ -208,7 +211,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
         minute_width = draw.textlength(minute_text, font=fnt(104, "bold"))
         draw.text(
             (u(margin) + minute_width + u(16), u(y + 102)), "MINUTES",
-            font=fnt(26, "bold"), fill=accent_ink,
+            font=fnt(26, "bold"), fill=muted,
         )
         draw.text(
             (u(margin), u(y + 170)),

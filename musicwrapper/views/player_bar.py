@@ -13,7 +13,7 @@ from ..ui_controls import RoundButton
 
 class PlayerBar(ttk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
-        super().__init__(master, style="Panel.TFrame", height=124)
+        super().__init__(master, style="Panel.TFrame", height=96)
         self.app = app
         self.grid_propagate(False)
         self.columnconfigure(0, minsize=280, weight=0)
@@ -44,7 +44,7 @@ class PlayerBar(ttk.Frame):
         )
 
         left = ttk.Frame(self, style="Panel.TFrame")
-        left.grid(row=1, column=0, sticky="nsew", padx=(18, 8), pady=10)
+        left.grid(row=1, column=0, sticky="nsew", padx=(18, 8), pady=6)
         left.columnconfigure(1, weight=1)
         self.art_label = tk.Label(left, bg=theme.PANEL, bd=0)
         self.art_label.grid(row=0, column=0, rowspan=3, sticky="w")

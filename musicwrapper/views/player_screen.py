@@ -1,15 +1,14 @@
 """Full-size now-playing screen with transport controls and the play queue."""
 from __future__ import annotations
 
-import math
-import random
 import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, icons, theme
+from .. import artwork, formatting, icons, theme, visualizer_config
+from ..audio_spectrum import AudioSpectrumAnalyzer
 from ..ui_controls import RoundButton
 
 QUEUE_COLUMNS = ("num", "title", "artist", "time")
@@ -41,12 +40,13 @@ class PlayerScreen(ttk.Frame):
         self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
         self._viz_after: str | None = None
-        self._viz_phase = 0.0
         self._viz_levels: list[float] = []
         self._viz_peaks: list[float] = []
-        self._viz_offsets: list[float] = []
         self._viz_slot_height = 0
+        self._spectrum = AudioSpectrumAnalyzer()
+        self._viz_config = visualizer_config.VisualizerConfig()
         self._build()
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self.refresh_queue(force=True)
         self.set_track(None)
         self.set_volume(80)
@@ -338,6 +338,7 @@ class PlayerScreen(ttk.Frame):
             text=formatting.duration(track.get("duration", 0)) if track else "0:00"
         )
         self._length = int(float(track.get("duration") or 0) * 1000) if track else 0
+        self._spectrum.reset_gain()
         self.refresh_queue(force=True)
 
     def set_playing(self, playing: bool) -> None:
@@ -345,7 +346,9 @@ class PlayerScreen(ttk.Frame):
         self.play_button.set_icon(
             self._icon("pause" if playing else "play", 32)
         )
-        if self._viz_visible:
+        if self._viz_visible and (
+            self._playing or any(self._viz_levels) or any(self._viz_peaks)
+        ):
             self._schedule_visualizer()
 
     def set_volume(self, volume: int, update_player: bool = True) -> None:
@@ -394,9 +397,29 @@ class PlayerScreen(ttk.Frame):
         self.total_label.configure(text=formatting.duration(length / 1000))
 
     # ------------------------------------------------------------------ visualizer
+    def reload_visualizer_config(
+        self, config: visualizer_config.VisualizerConfig | None = None
+    ) -> None:
+        if config is None:
+            try:
+                config = visualizer_config.load(self.app.db)
+            except Exception:
+                config = visualizer_config.VisualizerConfig()
+        else:
+            config = config.normalized()
+        self._viz_config = config
+        self._spectrum.configure(
+            min_freq=config.min_freq,
+            max_freq=config.max_freq,
+            sensitivity=config.sensitivity / 100.0,
+        )
+        if self._viz_visible:
+            self._draw_visualizer(False)
+
     def refresh_visualizer_controls(self) -> None:
         self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
+        self.reload_visualizer_config()
         if not hasattr(self, "viz_frame"):
             return
         if not self._viz_enabled:
@@ -427,6 +450,7 @@ class PlayerScreen(ttk.Frame):
         if self._viz_visible:
             self.viz_canvas.place(relx=0, rely=1, relwidth=1, anchor="sw")
             self._fit_visualizer_canvas()
+            self._spectrum.start()
             self._schedule_visualizer()
         else:
             self.viz_canvas.place_forget()
@@ -440,7 +464,12 @@ class PlayerScreen(ttk.Frame):
 
     def resume_visualizer(self) -> None:
         if self._viz_visible:
+            self._spectrum.start()
             self._schedule_visualizer()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self:
+            self._stop_visualizer()
 
     def _stop_visualizer(self) -> None:
         if self._viz_after is not None:
@@ -449,6 +478,7 @@ class PlayerScreen(ttk.Frame):
             except tk.TclError:
                 pass
             self._viz_after = None
+        self._spectrum.stop()
 
     def _on_viz_slot_configure(self, event) -> None:
         height = max(0, int(event.height))
@@ -484,49 +514,50 @@ class PlayerScreen(ttk.Frame):
         if not self._viz_visible:
             return
         self._draw_visualizer(True)
-        self._schedule_visualizer()
+        if self._playing or any(self._viz_levels) or any(self._viz_peaks):
+            self._schedule_visualizer()
 
     def _bar_count(self, width: int) -> int:
-        return max(18, min(48, width // 14))
+        density = self._viz_config.bar_density / 100.0
+        target = round((width / 14.0) * density)
+        max_fit = max(8, (width - 3) // 5)
+        return max(8, min(72, max_fit, target))
 
     def _update_viz_levels(self, count: int) -> None:
         if len(self._viz_levels) != count:
-            self._viz_levels = [0.04] * count
-            self._viz_peaks = [0.04] * count
-            self._viz_offsets = [random.random() * math.tau for _ in range(count)]
+            self._viz_levels = [0.0] * count
+            self._viz_peaks = [0.0] * count
+        fade = max(0.10, min(1.0, self._viz_config.fade_speed / 100.0))
+        release_alpha = 0.06 + 0.44 * fade
+        pause_decay = 1.0 - (0.06 + 0.40 * fade)
+        peak_drop = 0.003 + 0.025 * fade
         if not self._playing:
             for index in range(count):
-                self._viz_levels[index] *= 0.78
-                self._viz_peaks[index] = max(
+                decayed = self._viz_levels[index] * pause_decay
+                self._viz_levels[index] = 0.0 if decayed < 0.004 else decayed
+                peak = max(
                     self._viz_levels[index],
-                    self._viz_peaks[index] - 0.016,
+                    self._viz_peaks[index] - peak_drop,
                 )
+                self._viz_peaks[index] = 0.0 if peak < 0.004 else peak
             return
-        self._viz_phase += 0.28
-        phase = self._viz_phase
-        pulse = 0.55 + 0.45 * abs(math.sin(phase * 0.53))
+        targets = self._spectrum.sample(count)
         for index in range(count):
-            freq = index / max(1, count - 1)
-            bass = 1.0 - freq
-            offset = self._viz_offsets[index]
-            speed = 0.85 + 2.4 * freq
-            wave = (
-                abs(math.sin(phase * speed + offset)) * (0.55 + 0.35 * bass)
-                + abs(math.sin(phase * (1.7 + freq * 2.2) + offset * 1.9)) * 0.32
-            )
-            target = min(1.0, (0.06 + wave * 0.9) * pulse * (0.62 + 0.5 * bass))
-            if random.random() < 0.06:
-                target = min(1.0, target + 0.18 + 0.4 * random.random() * bass)
+            target = targets[index] if index < len(targets) else 0.0
             current = self._viz_levels[index]
             if target > current:
-                current += (target - current) * 0.62
+                current += (target - current) * 0.72
             else:
-                current += (target - current) * 0.14
-            self._viz_levels[index] = current
-            if current > self._viz_peaks[index]:
-                self._viz_peaks[index] = current
+                current += (target - current) * release_alpha
+            self._viz_levels[index] = 0.0 if current < 0.003 else current
+            if self._viz_levels[index] > self._viz_peaks[index]:
+                self._viz_peaks[index] = self._viz_levels[index]
             else:
-                self._viz_peaks[index] = max(current, self._viz_peaks[index] - 0.012)
+                peak = max(
+                    self._viz_levels[index],
+                    self._viz_peaks[index] - peak_drop,
+                )
+                self._viz_peaks[index] = 0.0 if peak < 0.003 else peak
 
     def _draw_visualizer(self, update: bool = True) -> None:
         if not hasattr(self, "viz_canvas") or not self._viz_visible:
@@ -542,38 +573,50 @@ class PlayerScreen(ttk.Frame):
             self._update_viz_levels(count)
         elif len(self._viz_levels) != count:
             self._update_viz_levels(count)
+        cfg = self._viz_config
         gap = 3
-        bar_width = max(3, (width - gap * (count + 1)) / count)
+        bar_width = max(2, (width - gap * (count + 1)) / count)
         floor = height - 1
-        usable = max(8.0, height - 6)
+        max_usable = max(8.0, height - 6)
+        usable = max(4.0, min(max_usable, max_usable * (cfg.max_height / 100.0)))
         low = theme.mix(theme.ACCENT, theme.PANEL, 0.42)
         mid = theme.ACCENT
         high = theme.ACCENT_HOVER
         peak_fill = theme.mix(theme.ACCENT_HOVER, theme.TEXT, 0.25)
-        canvas.create_line(
-            0, floor, width, floor,
-            fill=theme.mix(theme.ACCENT, theme.PANEL, 0.72), width=1,
-        )
+        if cfg.show_baseline:
+            canvas.create_line(
+                0, floor, width, floor,
+                fill=theme.mix(theme.ACCENT, theme.PANEL, 0.72), width=1,
+            )
+        if not cfg.show_bars and not cfg.show_peaks:
+            return
         for index in range(count):
             level = max(0.0, min(1.0, self._viz_levels[index]))
             peak = max(level, min(1.0, self._viz_peaks[index]))
             left = gap + index * (bar_width + gap)
             right = left + bar_width
-            bar_h = max(2.0, usable * level)
-            top = floor - bar_h
-            split = top + bar_h * 0.45
-            canvas.create_rectangle(
-                left, split, right, floor, fill=low, outline="",
-            )
-            canvas.create_rectangle(
-                left, top, right, split, fill=mid if level < 0.82 else high,
-                outline="",
-            )
-            peak_y = floor - usable * peak
-            canvas.create_rectangle(
-                left, peak_y - 2, right, peak_y,
-                fill=peak_fill, outline="",
-            )
+            if cfg.show_bars:
+                bar_h = max(2.0, usable * level)
+                top = floor - bar_h
+                if cfg.two_tone:
+                    split = top + bar_h * 0.45
+                    canvas.create_rectangle(
+                        left, split, right, floor, fill=low, outline="",
+                    )
+                    canvas.create_rectangle(
+                        left, top, right, split,
+                        fill=mid if level < 0.82 else high, outline="",
+                    )
+                else:
+                    canvas.create_rectangle(
+                        left, top, right, floor, fill=mid, outline="",
+                    )
+            if cfg.show_peaks:
+                peak_y = floor - usable * peak
+                canvas.create_rectangle(
+                    left, peak_y - 2, right, peak_y,
+                    fill=peak_fill, outline="",
+                )
 
     def set_error(self, message: str) -> None:
         self.title_label.configure(text="Playback unavailable")

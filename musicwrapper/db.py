@@ -523,25 +523,42 @@ class Database:
                 years.add(year)
         return sorted(years, reverse=True)
 
-    def wrapped_stats(self, year: int) -> dict[str, Any]:
+    def wrapped_stats(self, year: int | str) -> dict[str, Any]:
         settings = wrapped_config.load(self)
-        start_dt, stop_dt = wrapped_config.bounds(year, settings)
-        start = start_dt.timestamp()
-        end = stop_dt.timestamp()
-        base_params = (start, end)
-
+        all_time = year == "all"
         clauses: list[str] = []
-        extra_params: list[float] = []
-        for excluded_start, excluded_stop in wrapped_config.exclusion_intervals(
-            year, settings
-        ):
-            clauses.append("NOT (p.started_at >= ? AND p.started_at < ?)")
-            extra_params.extend(
-                (excluded_start.timestamp(), excluded_stop.timestamp())
-            )
+        params_list: list[float] = []
+
+        if not all_time:
+            year_int = int(year)
+            start_dt, stop_dt = wrapped_config.bounds(year_int, settings)
+            clauses.append("p.started_at >= ? AND p.started_at < ?")
+            params_list.extend((start_dt.timestamp(), stop_dt.timestamp()))
+            for excluded_start, excluded_stop in wrapped_config.exclusion_intervals(
+                year_int, settings
+            ):
+                clauses.append("NOT (p.started_at >= ? AND p.started_at < ?)")
+                params_list.extend(
+                    (excluded_start.timestamp(), excluded_stop.timestamp())
+                )
 
         with self._lock:
             c = self._conn
+            if all_time and settings.pause_enabled:
+                span = c.execute(
+                    "SELECT MIN(started_at) AS min_ts, MAX(started_at) AS max_ts FROM plays"
+                ).fetchone()
+                if span and span["min_ts"] is not None and span["max_ts"] is not None:
+                    min_yr = datetime.fromtimestamp(float(span["min_ts"])).year
+                    max_yr = datetime.fromtimestamp(float(span["max_ts"])).year
+                    for pause_year in range(min_yr - 1, max_yr + 2):
+                        p_start, p_stop = wrapped_config.pause_bounds(
+                            pause_year, settings
+                        )
+                        clauses.append("NOT (p.started_at >= ? AND p.started_at < ?)")
+                        params_list.extend(
+                            (p_start.timestamp(), p_stop.timestamp())
+                        )
             if settings.ignore_missing:
                 # SQLite cannot inspect the filesystem, so keep the set of
                 # playable tracks in a small temporary table for the joins.
@@ -562,8 +579,8 @@ class Database:
                 clauses.append(
                     "p.track_id IN (SELECT id FROM _wrapped_keep)"
                 )
-            clause = (" AND " + " AND ".join(clauses)) if clauses else ""
-            params = base_params + tuple(extra_params)
+            where = " AND ".join(clauses) if clauses else "1=1"
+            params = tuple(params_list)
 
             totals = c.execute(
                 f"""SELECT COUNT(*) AS plays,
@@ -574,7 +591,7 @@ class Database:
                               WHEN t.album NOT IN ('', 'Unknown Album') THEN t.album
                           END) AS albums
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}""",
+                   WHERE {where}""",
                 params,
             ).fetchone()
             top_artists = c.execute(
@@ -582,7 +599,7 @@ class Database:
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT t.id) AS tracks
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY t.artist COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC, name COLLATE NOCASE
                    LIMIT 10""",
@@ -593,7 +610,7 @@ class Database:
                           t.art_key, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY p.track_id
                    ORDER BY plays DESC, seconds DESC, t.title COLLATE NOCASE
                    LIMIT 10""",
@@ -604,7 +621,7 @@ class Database:
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           MIN(t.art_key) AS art_key
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                      AND t.album NOT IN ('', 'Unknown Album')
                    GROUP BY t.album COLLATE NOCASE, t.artist COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
@@ -615,7 +632,7 @@ class Database:
                 f"""SELECT t.genre AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                      AND t.genre NOT IN ('', 'Unknown Genre')
                    GROUP BY t.genre COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
@@ -627,7 +644,7 @@ class Database:
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY m""",
                 params,
             ).fetchall()
@@ -636,7 +653,7 @@ class Database:
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY h""",
                 params,
             ).fetchall()
@@ -645,7 +662,7 @@ class Database:
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM plays p
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY d ORDER BY d""",
                 params,
             ).fetchall()
@@ -653,7 +670,7 @@ class Database:
                 f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
                           t.title, t.artist, COUNT(*) AS plays
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    GROUP BY d, p.track_id
                    ORDER BY plays DESC, p.track_id
                    LIMIT 1""",
@@ -662,14 +679,14 @@ class Database:
             first_play = c.execute(
                 f"""SELECT p.started_at, t.title, t.artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    ORDER BY p.started_at ASC LIMIT 1""",
                 params,
             ).fetchone()
             last_play = c.execute(
                 f"""SELECT p.started_at, t.title, t.artist
                    FROM plays p JOIN tracks t ON t.id = p.track_id
-                   WHERE p.started_at >= ? AND p.started_at < ?{clause}
+                   WHERE {where}
                    ORDER BY p.started_at DESC LIMIT 1""",
                 params,
             ).fetchone()

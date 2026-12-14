@@ -14,12 +14,17 @@ from ..ui_charts import HourChart, MonthChart
 from ..ui_controls import RoundButton, ScrollFrame
 
 
+ALL_TIME = "all"
+ALL_TIME_LABEL = "All time"
+
+
 class WrappedView(ttk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
         super().__init__(master, style="TFrame")
         self.app = app
         self._stats: dict[str, Any] | None = None
-        self._year = 0
+        self._year: int | str = 0
+        self._played_years: list[int] = []
         self._dirty = True
         self._art_photos: list[ImageTk.PhotoImage] = []
         self._logo_photo: ImageTk.PhotoImage | None = None
@@ -41,7 +46,7 @@ class WrappedView(ttk.Frame):
             side="left", padx=(0, 6)
         )
         self.year_var = tk.StringVar()
-        self.year_box = ttk.Combobox(controls, textvariable=self.year_var, width=7,
+        self.year_box = ttk.Combobox(controls, textvariable=self.year_var, width=9,
                                      state="readonly", justify="center")
         self.year_box.pack(side="left", padx=(0, 8))
         self.year_box.bind("<<ComboboxSelected>>", self._year_selected)
@@ -63,20 +68,23 @@ class WrappedView(ttk.Frame):
         if not force and not self._dirty and self._stats is not None:
             return
         played_years = set(self.app.db.play_years())
+        self._played_years = sorted(played_years)
         settings = wrapped_config.load(self.app.db)
         now = datetime.now()
         current = self.app.now_year()
         active = wrapped_config.year_for(now.timestamp(), settings)
         years = sorted(played_years | {current}, reverse=True)
-        self.year_box.configure(values=[str(y) for y in years])
-        if self._year not in years:
+        self.year_box.configure(values=[ALL_TIME_LABEL] + [str(y) for y in years])
+        if self._year != ALL_TIME and self._year not in years:
             if active is not None and active in played_years:
                 self._year = active
             elif played_years:
                 self._year = max(played_years)
             else:
                 self._year = current
-        self.year_var.set(str(self._year))
+        self.year_var.set(
+            ALL_TIME_LABEL if self._year == ALL_TIME else str(self._year)
+        )
         self._stats = self.app.db.wrapped_stats(self._year)
         self._update_window_label()
         self._render()
@@ -86,16 +94,30 @@ class WrappedView(ttk.Frame):
         self._dirty = True
 
     def _update_window_label(self) -> None:
+        if self._year == ALL_TIME:
+            if len(self._played_years) >= 2:
+                text = (
+                    f"All-time listening "
+                    f"({self._played_years[0]}\u2013{self._played_years[-1]})"
+                )
+            else:
+                text = "All-time listening across all years"
+            self.window_label.configure(text=text)
+            return
         settings = wrapped_config.load(self.app.db)
         self.window_label.configure(
-            text=f"Counting {wrapped_config.describe(self._year, settings)}"
+            text=f"Counting {wrapped_config.describe(int(self._year), settings)}"
         )
 
     def _year_selected(self, _event=None) -> None:
-        try:
-            self._year = int(self.year_var.get())
-        except ValueError:
-            return
+        selected = self.year_var.get()
+        if selected == ALL_TIME_LABEL:
+            self._year = ALL_TIME
+        else:
+            try:
+                self._year = int(selected)
+            except ValueError:
+                return
         self._stats = self.app.db.wrapped_stats(self._year)
         self._update_window_label()
         self._render()
@@ -194,10 +216,10 @@ class WrappedView(ttk.Frame):
         settings = wrapped_config.load(self.app.db)
         components = self._components = settings.components
         self.save_button.state(["!disabled"])
-        note = self._tracking_note(stats)
+        note = self._tracking_note(stats) if settings.show_tracking_note else ""
 
         if components.get("summary", True):
-            self._render_hero(stats, note)
+            self._render_hero(stats)
 
         if components.get("stats", True):
             strip = ttk.Frame(self.body, style="TFrame")
@@ -308,40 +330,35 @@ class WrappedView(ttk.Frame):
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
-    def _render_hero(self, stats: dict[str, Any], note: str = "") -> None:
-        card = ttk.Frame(self.body, style="Outlined.TFrame", padding=(18, 16))
+    def _render_hero(self, stats: dict[str, Any]) -> None:
+        card = ttk.Frame(self.body, style="Outlined.TFrame", padding=(18, 12))
         card.pack(fill="x", pady=(0, 12))
         card.columnconfigure(0, weight=1)
 
         left = ttk.Frame(card, style="Card.TFrame")
-        left.grid(row=0, column=0, sticky="ew")
-        ttk.Label(left, text=f"{stats.get('year', self._year)}",
-                  style="Card.TLabel", font=theme.font(26, "bold", display=True)).pack(
-            anchor="w", pady=(2, 2)
+        left.grid(row=0, column=0, sticky="w")
+        hero_label = (
+            ALL_TIME_LABEL
+            if stats.get("year", self._year) == ALL_TIME
+            else f"{stats.get('year', self._year)}"
         )
-        ttk.Label(
-            left, text=f"{formatting.minutes(stats['seconds'])} minutes listened",
-            style="Card.TLabel", font=theme.font(13, "bold"),
-        ).pack(anchor="w")
+        ttk.Label(left, text=hero_label,
+                  style="Card.TLabel", font=theme.font(22, "bold", display=True)).pack(
+            anchor="w", pady=(0, 2)
+        )
+        track_count = int(stats["tracks"])
         ttk.Label(
             left,
-            text=f"{formatting.number(stats['plays'])} plays  \u00b7  "
-                 f"{formatting.number(stats['tracks'])} tracks  \u00b7  "
-                 f"{formatting.number(stats['artists'])} artists",
+            text=f"{formatting.number(track_count)} track"
+                 f"{'' if track_count == 1 else 's'}",
             style="CardMuted.TLabel",
-        ).pack(anchor="w", pady=(3, 0))
-        if stats.get("top_genre"):
-            ttk.Label(left, text=f"Top genre: {stats['top_genre']}",
-                      style="CardMuted.TLabel").pack(anchor="w", pady=(2, 0))
-        if note:
-            ttk.Label(left, text=note, style="CardMuted.TLabel",
-                      font=theme.font(8)).pack(anchor="w", pady=(4, 0))
+        ).pack(anchor="w")
 
         logo = artwork.logo_photo(64, theme.PANEL)
         if logo is not None:
             self._logo_photo = logo
             tk.Label(card, image=logo, bg=theme.PANEL, bd=0).grid(
-                row=0, column=1, sticky="ne", padx=(16, 0)
+                row=0, column=1, sticky="e", padx=(16, 0)
             )
 
     def _render_artists(self, parent: tk.Misc, note: str = "") -> ttk.Frame:
@@ -441,6 +458,8 @@ class WrappedView(ttk.Frame):
             when = datetime.fromtimestamp(float(first["started_at"]))
         except (KeyError, TypeError, ValueError, OSError, OverflowError):
             return ""
+        if stats.get("year") == ALL_TIME:
+            return f"Tracking began {when.strftime('%B')} {when.day}, {when.year}"
         return f"Tracking began {when.strftime('%B')} {when.day}"
 
     def _facts(self, stats: dict[str, Any]) -> list[str]:
@@ -486,7 +505,11 @@ class WrappedView(ttk.Frame):
         image = artwork.cover_photo(None, 80, card)
         self._art_photos.append(image)
         tk.Label(holder, image=image, bg=theme.PANEL, bd=0).pack(pady=(0, 12))
-        ttk.Label(holder, text=f"No listening history for {year}",
+        empty_heading = (
+            "No listening history yet"
+            if year == ALL_TIME else f"No listening history for {year}"
+        )
+        ttk.Label(holder, text=empty_heading,
                   style="CardTitle.TLabel").pack()
         ttk.Label(holder, text="Play some music to build this view.",
                   style="CardMuted.TLabel").pack(pady=(8, 16))
@@ -504,10 +527,11 @@ class WrappedView(ttk.Frame):
             self.app.toast("No listening history to export.")
             return
         year = stats.get("year", self._year)
+        slug = "all-time" if year == ALL_TIME else str(year)
         path = filedialog.asksaveasfilename(
             parent=self, title="Save your Wrapped poster",
             defaultextension=".png",
-            initialfile=f"musicwrapper-wrapped-{year}.png",
+            initialfile=f"musicwrapper-wrapped-{slug}.png",
             filetypes=[("PNG image", "*.png")],
         )
         if not path:
@@ -518,7 +542,9 @@ class WrappedView(ttk.Frame):
         window.update_idletasks()
         try:
             settings = wrapped_config.load(self.app.db)
-            saved = wrapped.generate_poster(stats, path, settings.components)
+            saved = wrapped.generate_poster(
+                stats, path, settings.components, settings.show_tracking_note
+            )
         except Exception as exc:
             self.app.toast(f"Could not save poster: {exc}")
             return

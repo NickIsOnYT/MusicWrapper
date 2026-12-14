@@ -137,26 +137,29 @@ def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoIma
 
 def row_cover_photo(art_key: str | None, size: int, parent: Any,
                     background: str, playing: bool = False,
-                    gutter: int = 0) -> ImageTk.PhotoImage:
+                    gutter: int = 0, gap: int = 0) -> ImageTk.PhotoImage:
     """Cover art with an optional play badge beside its left edge.
 
     ``gutter`` reserves a transparent strip to the left of the artwork. The
     badge is drawn inside that strip, so it never covers the cover itself, and
     rows that are not playing keep the same alignment with no visible badge.
+    ``gap`` adds transparent spacing between the artwork's right edge and the
+    adjacent row title.
     """
     size = max(1, int(size))
     gutter = max(0, int(gutter))
+    gap = max(0, int(gap))
     image = load_art(art_key, size)
     if image is None:
         image = placeholder(size, background)
     cover = rounded_transparent(image, radius_for(size, 0.12))
-    canvas = Image.new("RGBA", (size + gutter, size), (0, 0, 0, 0))
+    canvas = Image.new("RGBA", (size + gutter + gap, size), (0, 0, 0, 0))
     canvas.alpha_composite(cover, (gutter, 0))
     if playing:
         diameter = max(12, min(max(12, gutter), round(size * 0.48)))
         left = max(0, (gutter - diameter) // 2)
         top = (size - diameter) // 2
-        overlay = Image.new("RGBA", (size + gutter, size), (0, 0, 0, 0))
+        overlay = Image.new("RGBA", (size + gutter + gap, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         draw.ellipse(
             (left, top, left + diameter - 1, top + diameter - 1),

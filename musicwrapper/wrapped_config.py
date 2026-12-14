@@ -48,6 +48,7 @@ class WrappedSettings:
     pause_enabled: bool
     pause_start: tuple[int, int, int, int]
     pause_stop: tuple[int, int, int, int]
+    show_tracking_note: bool
     components: dict[str, bool]
 
 
@@ -96,6 +97,9 @@ def load(db: Any) -> WrappedSettings:
         ),
         pause_stop=parse_md(
             db.get_setting("wrapped_pause_stop"), DEFAULT_PAUSE_STOP
+        ),
+        show_tracking_note=_truthy(
+            db.get_setting("wrapped_show_tracking_note", "1")
         ),
         components={
             key: _truthy(db.get_setting(f"wrapped_show_{key}", "1"))

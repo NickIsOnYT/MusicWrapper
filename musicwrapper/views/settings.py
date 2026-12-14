@@ -6,7 +6,8 @@ from datetime import datetime
 from tkinter import ttk
 from typing import Any
 
-from .. import config, icons, media_keys, single_instance, theme, wrapped_config
+from .. import (config, icons, media_keys, single_instance, theme,
+                visualizer_config, wrapped_config)
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
@@ -72,12 +73,16 @@ class SettingsView(ttk.Frame):
         super().__init__(master, style="TFrame")
         self.app = app
         self._wrapped_entries: list[tuple[ttk.Entry, tk.BooleanVar]] = []
+        self._viz_controls: list[Any] = []
         self._suppress_save = False
+        self._suppress_viz_save = False
+        self._viz_save_after: str | None = None
         self._picker: tk.Toplevel | None = None
         self._tab_scrolls: list[ScrollFrame] = []
         self._tab_buttons: list[tk.Button] = []
 
         settings = wrapped_config.load(app.db)
+        viz = visualizer_config.load(app.db)
         self.dark_var = tk.BooleanVar(value=theme.MODE == "dark")
         self.open_maximized = tk.BooleanVar(value=self._open_maximized_enabled())
         self.taskbar_controls = tk.BooleanVar(
@@ -93,6 +98,16 @@ class SettingsView(ttk.Frame):
         self.visualizer_enabled = tk.BooleanVar(
             value=self._visualizer_enabled()
         )
+        self.viz_min_freq = tk.IntVar(value=viz.min_freq)
+        self.viz_max_freq = tk.IntVar(value=viz.max_freq)
+        self.viz_max_height = tk.IntVar(value=viz.max_height)
+        self.viz_fade_speed = tk.IntVar(value=viz.fade_speed)
+        self.viz_sensitivity = tk.IntVar(value=viz.sensitivity)
+        self.viz_bar_density = tk.IntVar(value=viz.bar_density)
+        self.viz_show_bars = tk.BooleanVar(value=viz.show_bars)
+        self.viz_show_peaks = tk.BooleanVar(value=viz.show_peaks)
+        self.viz_show_baseline = tk.BooleanVar(value=viz.show_baseline)
+        self.viz_two_tone = tk.BooleanVar(value=viz.two_tone)
         self.single_instance = tk.BooleanVar(
             value=self._single_instance_enabled()
         )
@@ -112,6 +127,9 @@ class SettingsView(ttk.Frame):
         self.popup_date = tk.StringVar(value=wrapped_config.format_md(settings.popup, False))
         self.popup_time = tk.StringVar(value=wrapped_config.format_time(settings.popup))
         self.ignore_missing = tk.BooleanVar(value=settings.ignore_missing)
+        self.show_tracking_note = tk.BooleanVar(
+            value=settings.show_tracking_note
+        )
         self.pause_enabled = tk.BooleanVar(value=settings.pause_enabled)
         self.pause_start = tk.StringVar(
             value=wrapped_config.format_md(settings.pause_start, False)
@@ -125,7 +143,9 @@ class SettingsView(ttk.Frame):
         }
 
         self._build()
+        self.bind("<Destroy>", self._on_destroy, add="+")
         self._sync_wrapped_state()
+        self._sync_visualizer_state()
         self._update_previews()
 
     # ------------------------------------------------------------------ layout
@@ -297,7 +317,104 @@ class SettingsView(ttk.Frame):
             text="A button in the top right of the fullscreen player shows or "
                  "hides it. The choice is remembered.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
-        ).pack(anchor="w", pady=(2, 0))
+        ).pack(anchor="w", pady=(2, 10))
+
+        viz_options = ttk.Frame(visualizer, style="Card.TFrame")
+        viz_options.pack(fill="x", padx=(22, 0))
+        viz_options.grid_columnconfigure(1, weight=1)
+
+        self._viz_value_labels: dict[str, ttk.Label] = {}
+        slider_specs = (
+            ("min_freq", "Min frequency", self.viz_min_freq,
+             visualizer_config.MIN_FREQ_BOUNDS, self._format_hz),
+            ("max_freq", "Max frequency", self.viz_max_freq,
+             visualizer_config.MAX_FREQ_BOUNDS, self._format_hz),
+            ("max_height", "Max height", self.viz_max_height,
+             visualizer_config.MAX_HEIGHT_BOUNDS, self._format_pct),
+            ("fade_speed", "Fade speed", self.viz_fade_speed,
+             visualizer_config.FADE_SPEED_BOUNDS, self._format_pct),
+            ("sensitivity", "Sensitivity", self.viz_sensitivity,
+             visualizer_config.SENSITIVITY_BOUNDS, self._format_pct),
+            ("bar_density", "Bar density", self.viz_bar_density,
+             visualizer_config.BAR_DENSITY_BOUNDS, self._format_pct),
+        )
+        for row_idx, (key, label_text, var, bounds, fmt) in enumerate(slider_specs):
+            name_label = ttk.Label(
+                viz_options, text=label_text, style="Card.TLabel",
+            )
+            name_label.grid(row=row_idx, column=0, sticky="w", padx=(0, 12), pady=3)
+            scale = ttk.Scale(
+                viz_options, from_=bounds[0], to=bounds[1], orient="horizontal",
+                variable=var,
+                command=lambda val, k=key: self._on_viz_slider(k, val),
+            )
+            scale.grid(row=row_idx, column=1, sticky="ew", pady=3)
+            scale.bind("<ButtonRelease-1>",
+                       lambda _e: self._flush_visualizer_save(), add="+")
+            value_label = ttk.Label(
+                viz_options, text=fmt(var.get()), style="CardMuted.TLabel",
+                font=theme.mono(9), width=10, anchor="e",
+            )
+            value_label.grid(row=row_idx, column=2, sticky="e",
+                             padx=(10, 0), pady=3)
+            for widget in (name_label, scale, value_label):
+                widget.bind(
+                    "<Button-3>",
+                    lambda _e, k=key: self._reset_viz_slider(k),
+                    add="+",
+                )
+                widget.bind(
+                    "<Button-2>",
+                    lambda _e, k=key: self._reset_viz_slider(k),
+                    add="+",
+                )
+            self._viz_value_labels[key] = value_label
+            self._viz_controls.append(scale)
+
+        ttk.Label(
+            viz_options,
+            text="Max height is capped at 100% of the available player space.",
+            style="CardMuted.TLabel", wraplength=520, justify="left",
+        ).grid(row=len(slider_specs), column=0, columnspan=3, sticky="w",
+               pady=(4, 10))
+
+        elements_row = ttk.Frame(viz_options, style="Card.TFrame")
+        elements_row.grid(row=len(slider_specs) + 1, column=0, columnspan=3,
+                          sticky="ew")
+        elements_row.grid_columnconfigure(0, weight=1)
+        elements_row.grid_columnconfigure(1, weight=1)
+        ttk.Label(
+            elements_row, text="Visible elements", style="Card.TLabel",
+            font=theme.font(9, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 4))
+
+        element_checks = (
+            ("Frequency bars", self.viz_show_bars),
+            ("Peak caps", self.viz_show_peaks),
+            ("Baseline", self.viz_show_baseline),
+            ("Two-tone bar shading", self.viz_two_tone),
+        )
+        for idx, (text, var) in enumerate(element_checks):
+            check = ttk.Checkbutton(
+                elements_row, text=text, variable=var,
+                style="Settings.TCheckbutton",
+                command=self._on_viz_option_changed,
+            )
+            check.grid(
+                row=1 + idx // 2, column=idx % 2, sticky="w",
+                padx=(0, 16), pady=2,
+            )
+            self._viz_controls.append(check)
+
+        reset_viz = RoundButton(
+            viz_options, text="Reset visualizer defaults",
+            icon=icons.photo(viz_options, "repeat", 14, theme.ICON),
+            command=self._reset_visualizer_defaults, kind="normal",
+            surface=theme.PANEL, radius=8,
+        )
+        reset_viz.grid(row=len(slider_specs) + 2, column=0, columnspan=3,
+                       sticky="w", pady=(10, 0))
+        self._viz_controls.append(reset_viz)
 
         window = self._card(tab, "Window")
         ttk.Checkbutton(
@@ -566,6 +683,11 @@ class SettingsView(ttk.Frame):
             variable=self.ignore_missing, style="Settings.TCheckbutton",
             command=self._wrapped_options_changed,
         ).pack(anchor="w")
+        ttk.Checkbutton(
+            stats, text="Show \u201cTracking began\u201d notes",
+            variable=self.show_tracking_note, style="Settings.TCheckbutton",
+            command=self._wrapped_options_changed,
+        ).pack(anchor="w", pady=(6, 0))
 
         notice = self._card(body, "Ready notification")
         self._toggle_row(
@@ -694,6 +816,7 @@ class SettingsView(ttk.Frame):
                 wrapped_config.format_md(settings.pause_stop, False)
             )
             self.ignore_missing.set(settings.ignore_missing)
+            self.show_tracking_note.set(settings.show_tracking_note)
             for key, var in self._component_vars.items():
                 var.set(settings.components.get(key, True))
         finally:
@@ -801,6 +924,197 @@ class SettingsView(ttk.Frame):
 
     def _toggle_visualizer(self) -> None:
         self.app.set_visualizer_enabled(bool(self.visualizer_enabled.get()))
+        self._sync_visualizer_state()
+
+    @staticmethod
+    def _format_hz(value: int) -> str:
+        return f"{int(value):,} Hz"
+
+    @staticmethod
+    def _format_pct(value: int) -> str:
+        return f"{int(value)}%"
+
+    def _sync_visualizer_state(self) -> None:
+        state = ["!disabled"] if self.visualizer_enabled.get() else ["disabled"]
+        for control in self._viz_controls:
+            try:
+                control.state(state)
+            except tk.TclError:
+                pass
+
+    def _current_visualizer_config(self) -> visualizer_config.VisualizerConfig:
+        return visualizer_config.VisualizerConfig(
+            min_freq=self.viz_min_freq.get(),
+            max_freq=self.viz_max_freq.get(),
+            max_height=self.viz_max_height.get(),
+            fade_speed=self.viz_fade_speed.get(),
+            sensitivity=self.viz_sensitivity.get(),
+            bar_density=self.viz_bar_density.get(),
+            show_bars=bool(self.viz_show_bars.get()),
+            show_peaks=bool(self.viz_show_peaks.get()),
+            show_baseline=bool(self.viz_show_baseline.get()),
+            two_tone=bool(self.viz_two_tone.get()),
+        ).normalized()
+
+    def _update_viz_labels(self, cfg: visualizer_config.VisualizerConfig) -> None:
+        values = {
+            "min_freq": self._format_hz(cfg.min_freq),
+            "max_freq": self._format_hz(cfg.max_freq),
+            "max_height": self._format_pct(cfg.max_height),
+            "fade_speed": self._format_pct(cfg.fade_speed),
+            "sensitivity": self._format_pct(cfg.sensitivity),
+            "bar_density": self._format_pct(cfg.bar_density),
+        }
+        for key, text in values.items():
+            label = self._viz_value_labels.get(key)
+            if label is not None:
+                label.configure(text=text)
+
+    def _on_viz_slider(self, key: str, raw_value: str) -> None:
+        if self._suppress_viz_save:
+            return
+        try:
+            value = int(round(float(raw_value)))
+        except (TypeError, ValueError):
+            return
+        self._suppress_viz_save = True
+        try:
+            if key == "min_freq":
+                lo, hi = visualizer_config.MIN_FREQ_BOUNDS
+                value = max(lo, min(hi, value))
+                self.viz_min_freq.set(value)
+                max_f = self.viz_max_freq.get()
+                if max_f < value + visualizer_config.MIN_FREQ_GAP:
+                    self.viz_max_freq.set(
+                        min(
+                            visualizer_config.MAX_FREQ_BOUNDS[1],
+                            value + visualizer_config.MIN_FREQ_GAP,
+                        )
+                    )
+            elif key == "max_freq":
+                lo, hi = visualizer_config.MAX_FREQ_BOUNDS
+                value = max(lo, min(hi, value))
+                self.viz_max_freq.set(value)
+                min_f = self.viz_min_freq.get()
+                if min_f > value - visualizer_config.MIN_FREQ_GAP:
+                    self.viz_min_freq.set(
+                        max(
+                            visualizer_config.MIN_FREQ_BOUNDS[0],
+                            value - visualizer_config.MIN_FREQ_GAP,
+                        )
+                    )
+            elif key == "max_height":
+                self.viz_max_height.set(value)
+            elif key == "fade_speed":
+                self.viz_fade_speed.set(value)
+            elif key == "sensitivity":
+                self.viz_sensitivity.set(value)
+            elif key == "bar_density":
+                self.viz_bar_density.set(value)
+        finally:
+            self._suppress_viz_save = False
+
+        cfg = self._current_visualizer_config()
+        self._update_viz_labels(cfg)
+        self.app.visualizer_settings_changed(cfg)
+        self._schedule_visualizer_save()
+
+    def _on_viz_option_changed(self) -> None:
+        if self._suppress_viz_save:
+            return
+        self._flush_visualizer_save()
+
+    def _schedule_visualizer_save(self) -> None:
+        if self._viz_save_after is not None:
+            try:
+                self.after_cancel(self._viz_save_after)
+            except tk.TclError:
+                pass
+        try:
+            self._viz_save_after = self.after(120, self._flush_visualizer_save)
+        except tk.TclError:
+            self._viz_save_after = None
+
+    def _flush_visualizer_save(self) -> None:
+        if self._viz_save_after is not None:
+            try:
+                self.after_cancel(self._viz_save_after)
+            except tk.TclError:
+                pass
+            self._viz_save_after = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        cfg = visualizer_config.save(self.app.db, self._current_visualizer_config())
+        self._update_viz_labels(cfg)
+        self.app.visualizer_settings_changed(cfg)
+
+    def _reset_viz_slider(self, key: str) -> str:
+        """Right-click gesture: reset one visualizer slider to its default."""
+        if not self.visualizer_enabled.get():
+            return "break"
+        defaults = visualizer_config.VisualizerConfig()
+        mapping = {
+            "min_freq": (self.viz_min_freq, defaults.min_freq),
+            "max_freq": (self.viz_max_freq, defaults.max_freq),
+            "max_height": (self.viz_max_height, defaults.max_height),
+            "fade_speed": (self.viz_fade_speed, defaults.fade_speed),
+            "sensitivity": (self.viz_sensitivity, defaults.sensitivity),
+            "bar_density": (self.viz_bar_density, defaults.bar_density),
+        }
+        entry = mapping.get(key)
+        if entry is None:
+            return "break"
+        var, default_val = entry
+        self._suppress_viz_save = True
+        try:
+            var.set(default_val)
+            if key == "min_freq" and self.viz_max_freq.get() < default_val + visualizer_config.MIN_FREQ_GAP:
+                self.viz_max_freq.set(
+                    min(visualizer_config.MAX_FREQ_BOUNDS[1],
+                        default_val + visualizer_config.MIN_FREQ_GAP)
+                )
+            elif key == "max_freq" and self.viz_min_freq.get() > default_val - visualizer_config.MIN_FREQ_GAP:
+                self.viz_min_freq.set(
+                    max(visualizer_config.MIN_FREQ_BOUNDS[0],
+                        default_val - visualizer_config.MIN_FREQ_GAP)
+                )
+        finally:
+            self._suppress_viz_save = False
+        self._flush_visualizer_save()
+        return "break"
+
+    def _reset_visualizer_defaults(self) -> None:
+        defaults = visualizer_config.VisualizerConfig()
+        self._suppress_viz_save = True
+        try:
+            self.viz_min_freq.set(defaults.min_freq)
+            self.viz_max_freq.set(defaults.max_freq)
+            self.viz_max_height.set(defaults.max_height)
+            self.viz_fade_speed.set(defaults.fade_speed)
+            self.viz_sensitivity.set(defaults.sensitivity)
+            self.viz_bar_density.set(defaults.bar_density)
+            self.viz_show_bars.set(defaults.show_bars)
+            self.viz_show_peaks.set(defaults.show_peaks)
+            self.viz_show_baseline.set(defaults.show_baseline)
+            self.viz_two_tone.set(defaults.two_tone)
+        finally:
+            self._suppress_viz_save = False
+        self._flush_visualizer_save()
+
+    def _on_destroy(self, event: tk.Event) -> None:
+        if event.widget is self and self._viz_save_after is not None:
+            try:
+                self.after_cancel(self._viz_save_after)
+            except tk.TclError:
+                pass
+            self._viz_save_after = None
+            try:
+                visualizer_config.save(self.app.db, self._current_visualizer_config())
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ data management
     def _wrapped_data_years(self) -> list[int]:
@@ -946,6 +1260,9 @@ class SettingsView(ttk.Frame):
             values[f"wrapped_show_{key}"] = "1" if var.get() else "0"
         values["wrapped_ignore_missing"] = (
             "1" if self.ignore_missing.get() else "0"
+        )
+        values["wrapped_show_tracking_note"] = (
+            "1" if self.show_tracking_note.get() else "0"
         )
 
         for key, value in values.items():

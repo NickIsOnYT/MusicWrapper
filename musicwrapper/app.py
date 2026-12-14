@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox
 from typing import Any
 
 from . import (artwork, config, m3u, media_keys, metadata, single_instance,
-               theme, thumbar, win_theme, wrapped_config)
+               theme, thumbar, visualizer_config, win_theme, wrapped_config)
 from .db import Database
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
@@ -568,15 +568,19 @@ class MusicWrapperApp:
             self, tab=tab or 0, geometry=geometry, focus=focus
         )
 
-    def show_wrapped(self, year: int | None = None, geometry: str | None = None,
+    def show_wrapped(self, year: int | str | None = None,
+                     geometry: str | None = None,
                      focus: bool = True) -> None:
         window = self.wrapped_window
         if window is not None and window.winfo_exists():
             if year is not None:
-                try:
-                    window.view._year = int(year)
-                except (TypeError, ValueError):
-                    pass
+                if year == "all":
+                    window.view._year = "all"
+                else:
+                    try:
+                        window.view._year = int(year)
+                    except (TypeError, ValueError):
+                        pass
             window.view.mark_dirty()
             window.view.refresh(force=True)
             window.deiconify()
@@ -807,6 +811,13 @@ class MusicWrapperApp:
         if screen is not None:
             screen.set_visualizer_visible(visible)
 
+    def visualizer_settings_changed(
+        self, cfg: visualizer_config.VisualizerConfig | None = None
+    ) -> None:
+        screen = self._screen()
+        if screen is not None:
+            screen.reload_visualizer_config(cfg)
+
     def _rebuild_ui(self) -> None:
         self._theme_after = None
         if self._closing:
@@ -814,6 +825,7 @@ class MusicWrapperApp:
         search = self.library_view.search_var.get()
         sort_key = self.library_view._sort_key
         ascending = self.library_view._ascending
+        selected_id = self.library_view._selected_id
         scan_text = None
         if self.scanning:
             try:
@@ -856,6 +868,7 @@ class MusicWrapperApp:
 
         self.library_view._sort_key = sort_key
         self.library_view._ascending = ascending
+        self.library_view._selected_id = selected_id
         self.library_view._sync_sort_controls()
         if search:
             self.library_view.set_search_text(search)
@@ -926,6 +939,9 @@ class MusicWrapperApp:
         self.player_bar.set_repeat(self.player.repeat)
         self.player_bar.set_track(self.player.current)
         self.player_bar.set_playing(self.player.playing)
+        self.library_view.set_now_playing(
+            self.player.current.get("id") if self.player.current else None
+        )
         if screen is not None:
             screen.set_volume(self.player.volume)
             screen.set_shuffle(self.player.shuffle)
@@ -2017,6 +2033,12 @@ class MusicWrapperApp:
             self._scan_cancel.set()
         if self._scan_thread is not None and self._scan_thread.is_alive():
             self._scan_thread.join(timeout=1.2)
+        screen = self._screen()
+        if screen is not None:
+            try:
+                screen.pause_visualizer()
+            except Exception:
+                pass
         if self.player is not None:
             try:
                 self.player.shutdown()

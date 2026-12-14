@@ -593,6 +593,22 @@ def apply_ttk(root: tk.Misc) -> None:
         rowheight=58,
         font=font(9),
     )
+    style.configure("LibraryLarge.Treeview.Item", padding=(4, 0, 0, 0))
+    style.layout(
+        "LibraryLarge.Treeview.Item",
+        [
+            (
+                "Treeitem.padding",
+                {
+                    "sticky": "nswe",
+                    "children": [
+                        ("Treeitem.image", {"side": "left", "sticky": ""}),
+                        ("Treeitem.text", {"sticky": "nswe"}),
+                    ],
+                },
+            )
+        ],
+    )
     style.map(
         "LibraryLarge.Treeview",
         background=[("selected", SELECT)],

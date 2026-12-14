@@ -101,17 +101,23 @@ class SettingsWindow(BaseWindow):
             self.view._save_wrapped()
         except Exception:
             pass
+        try:
+            self.view._flush_visualizer_save()
+        except Exception:
+            pass
         super().close()
 
 
 class WrappedWindow(BaseWindow):
-    def __init__(self, app: Any, year: int | None = None,
+    def __init__(self, app: Any, year: int | str | None = None,
                  geometry: str | None = None, focus: bool = True):
         super().__init__(
             app, f"{config.APP_NAME} Wrapped", WrappedView,
             geometry=geometry, size="1120x780", minsize=(840, 560), focus=focus,
         )
-        if year:
+        if year == "all":
+            self.view._year = "all"
+        elif year:
             try:
                 self.view._year = int(year)
             except (TypeError, ValueError):
