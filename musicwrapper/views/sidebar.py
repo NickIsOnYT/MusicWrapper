@@ -41,6 +41,7 @@ class Sidebar(tk.Frame):
         self._row_images: list[Any] = []
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
         self._updating = False
+        self._skip_favorite_album_select = False
         self._logo_photo = None
         self._build()
 
@@ -83,7 +84,7 @@ class Sidebar(tk.Frame):
         self._sync_mode_buttons()
 
         list_row = tk.Frame(self, bg=theme.SIDEBAR)
-        list_row.grid(row=2, column=0, sticky="nsew", padx=(10, 6), pady=(0, 8))
+        list_row.grid(row=2, column=0, sticky="nsew", padx=(2, 6), pady=(0, 8))
         list_row.grid_rowconfigure(0, weight=1)
         list_row.grid_columnconfigure(0, weight=1)
         self.item_list = ttk.Treeview(
@@ -101,7 +102,9 @@ class Sidebar(tk.Frame):
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.item_list.configure(yscrollcommand=scrollbar.set)
         self.item_list.bind("<<TreeviewSelect>>", self._on_select)
+        self.item_list.bind("<Button-1>", self._on_favorite_album_click, add="+")
         self.item_list.bind("<Button-3>", self._item_menu)
+        self.item_list.bind("<Double-1>", self._on_double_click)
 
         footer = tk.Frame(self, bg=theme.SIDEBAR)
         footer.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 14))
@@ -233,6 +236,26 @@ class Sidebar(tk.Frame):
                             break
                     except (TypeError, ValueError):
                         continue
+        elif self._mode == "favorites":
+            folder = getattr(self.app, "folder_filter", None)
+            album = getattr(self.app, "album_filter", None)
+            for index, value in enumerate(self._values):
+                if not isinstance(value, tuple) or len(value) != 2:
+                    continue
+                kind, item_value = value
+                if folder:
+                    matches = (
+                        kind == "folder"
+                        and os.path.normcase(os.path.normpath(str(item_value)))
+                        == os.path.normcase(os.path.normpath(str(folder)))
+                    )
+                elif album:
+                    matches = kind == "album" and str(item_value).casefold() == str(album).casefold()
+                else:
+                    matches = False
+                if matches:
+                    target = index
+                    break
         else:
             current = getattr(self.app, "album_filter", None)
             if current:
@@ -437,19 +460,25 @@ class Sidebar(tk.Frame):
                     if kind == "folder":
                         label = Path(value).name or value
                         payload = value
+                        art_key = item.get("folder_art_key")
                     elif kind == "album":
-                        label, payload = value, None
+                        label, payload = value, value
+                        art_key = item.get("album_art_key")
                     else:
                         label = str(item.get("title") or Path(str(item.get("path") or "")).stem or "Unknown title")
                         artist = str(item.get("artist") or "")
                         if artist:
                             label += f"  —  {artist}"
                         payload = int(item["track_id"])
-                    photo = icons.photo(self.item_list, icon, 24, theme.ICON)
+                        art_key = item.get("song_art_key")
+                    photo = (
+                        artwork.cover_photo(art_key, 30, self.item_list)
+                        if art_key else icons.photo(self.item_list, icon, 30, theme.ICON)
+                    )
                     self._values.append((kind, payload))
                     self._row_images.append(photo)
                     self.item_list.insert(parent, "end", iid=str(row),
-                                          text="  " + label, image=photo)
+                                          text="   " + label, image=photo)
                     row += 1
             if not self._favorites:
                 self._values.append(None)
@@ -470,6 +499,9 @@ class Sidebar(tk.Frame):
     def _on_select(self, _event=None) -> None:
         if self._updating:
             return
+        if self._skip_favorite_album_select:
+            self._skip_favorite_album_select = False
+            return
         selection = self.item_list.selection()
         if not selection:
             return
@@ -484,13 +516,11 @@ class Sidebar(tk.Frame):
             if not value:
                 return
             kind, payload = value
-            if kind == "song":
-                self.app.play_track_id(int(payload))
-            elif kind == "folder":
-                self.app.set_folder_filter(str(payload))
+            if kind == "folder":
+                self.app.set_folder_filter(str(payload), toggle=False)
                 self.app.show_view("library")
             elif kind == "album":
-                self.app.set_album_filter(str(payload))
+                self.app.set_album_filter(str(payload), toggle=False)
                 self.app.show_view("library")
             return
         if self._mode == "playlists":
@@ -522,6 +552,42 @@ class Sidebar(tk.Frame):
                 return
             self.app.set_folder_filter(value)
         self.app.show_view("library")
+
+    def _on_favorite_album_click(self, event) -> None:
+        if self._mode != "favorites":
+            return
+        iid = self.item_list.identify_row(event.y)
+        try:
+            index = int(iid)
+        except (TypeError, ValueError):
+            return
+        if index < 0 or index >= len(self._values):
+            return
+        value = self._values[index]
+        current = getattr(self.app, "album_filter", None)
+        if (isinstance(value, tuple) and value[0] == "album" and current
+                and str(value[1]).casefold() == str(current).casefold()):
+            self._skip_favorite_album_select = True
+            self.app.set_album_filter(None, toggle=False)
+            self.after_idle(self._clear_favorite_album_select_skip)
+
+    def _clear_favorite_album_select_skip(self) -> None:
+        self._skip_favorite_album_select = False
+
+    def _on_double_click(self, event) -> str | None:
+        if self._mode != "favorites":
+            return None
+        iid = self.item_list.identify_row(event.y)
+        try:
+            index = int(iid)
+        except (TypeError, ValueError):
+            return "break"
+        if index < 0 or index >= len(self._values):
+            return "break"
+        value = self._values[index]
+        if isinstance(value, tuple) and value[0] == "song":
+            self.app.play_track_id(int(value[1]))
+        return "break"
 
     def _item_menu(self, event) -> str:
         iid = self.item_list.identify_row(event.y)

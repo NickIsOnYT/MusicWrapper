@@ -796,6 +796,7 @@ def apply_ttk(root: tk.Misc) -> None:
         borderwidth=0,
         relief="flat",
         rowheight=42,
+        indent=12,
         font=font(9),
     )
     style.map(

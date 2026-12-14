@@ -218,11 +218,23 @@ class Database:
             self._conn.commit()
             rows = self._conn.execute(
                 """SELECT f.kind, f.value, f.created_at,
-                          t.id AS track_id, t.title, t.artist, t.album, t.path
+                          t.id AS track_id, t.title, t.artist, t.album, t.path,
+                          t.art_key AS song_art_key,
+                          (SELECT ta.art_key FROM tracks ta
+                            WHERE f.kind='album' AND ta.album=f.value
+                              AND ta.art_key IS NOT NULL AND ta.art_key!=''
+                            ORDER BY ta.id LIMIT 1) AS album_art_key,
+                          (SELECT tf.art_key FROM tracks tf
+                            WHERE f.kind='folder' AND tf.art_key IS NOT NULL
+                              AND tf.art_key!='' AND (
+                                tf.path=f.value OR
+                                substr(tf.path, 1, length(f.value)+1)=f.value || ?
+                              ) ORDER BY tf.id LIMIT 1) AS folder_art_key
                    FROM favorites f
                    LEFT JOIN tracks t
                      ON f.kind='song' AND t.id=CAST(f.value AS INTEGER)
-                   ORDER BY f.created_at, f.id"""
+                   ORDER BY f.created_at, f.id""",
+                (os.sep,),
             ).fetchall()
         return [dict(row) for row in rows if row["kind"] != "song" or row["track_id"] is not None]
 

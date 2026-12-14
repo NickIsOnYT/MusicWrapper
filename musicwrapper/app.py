@@ -1172,13 +1172,14 @@ class MusicWrapperApp:
         else:
             self.refresh_sidebar()
 
-    def set_folder_filter(self, path: str | None) -> None:
-        if path is not None and self.folder_filter == path:
+    def set_folder_filter(self, path: str | None, *, toggle: bool = True) -> None:
+        if toggle and path is not None and self.folder_filter == path:
             path = None
         self._clear_library_filters()
         self.folder_filter = path
-        self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
+        if toggle:
+            self.sidebar.sync_selection()
 
     def set_playlist_filter(self, playlist_id: int | None) -> None:
         if playlist_id is not None and self.playlist_filter == playlist_id:
@@ -1188,13 +1189,14 @@ class MusicWrapperApp:
         self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
 
-    def set_album_filter(self, album: str | None) -> None:
-        if album is not None and self.album_filter == album:
+    def set_album_filter(self, album: str | None, *, toggle: bool = True) -> None:
+        if toggle and album is not None and self.album_filter == album:
             album = None
         self._clear_library_filters()
         self.album_filter = album
-        self.sidebar.sync_selection()
         self.library_view.refresh(preserve_scroll=False)
+        if toggle:
+            self.sidebar.sync_selection()
 
     def set_artist_filter(self, artist: str | None) -> None:
         if artist is not None and self.artist_filter == artist:
