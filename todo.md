@@ -1,6 +1,8 @@
 ### Todo
 
+- Track items that were removed from library to prevent them from re-appearing after a folder scan. (with a way to un-remove them in settings).
+- Resizing columns only updates when refreshing the library page instead of instatly refreshing. they also do not retain their position on restart.
 
 ### Later
 
-- Add lyrics (will work like captions) with a way to edit them in the program or via a text editor
+- Add lyrics (will work like captions) with a way to edit them in the program or via a text editor.
