@@ -26,6 +26,7 @@ class MetadataDialog(tk.Toplevel):
         self._remove_art = False
         self._art_photo: ImageTk.PhotoImage | None = None
         self._saving = False
+        self._grab_active = False
 
         self.withdraw()
         self.title(f"Edit metadata - {track.get('title') or 'Song'}")
@@ -56,16 +57,20 @@ class MetadataDialog(tk.Toplevel):
         self._show_cover(track.get("art_key"))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda _event: self.close())
+        # A grab must not survive a minimize/Show desktop, otherwise Windows can
+        # leave the owner window stuck minimized behind the dialog.
+        self.bind("<Map>", self._on_map, add="+")
+        self.bind("<Unmap>", self._on_unmap, add="+")
 
         self.update_idletasks()
         self._center()
         self.deiconify()
         self.lift()
         try:
-            self.grab_set()
             win_theme.apply_window(self)
         except tk.TclError:
             pass
+        self._acquire_grab()
         self.after(120, self._apply_native_theme)
         self.title_entry.focus_set()
 
@@ -82,6 +87,32 @@ class MetadataDialog(tk.Toplevel):
             if self.winfo_exists():
                 win_theme.apply_window(self)
         except Exception:
+            pass
+
+    def _on_map(self, event) -> None:
+        if event.widget is not self:
+            return
+        self._acquire_grab()
+
+    def _on_unmap(self, event) -> None:
+        if event.widget is not self:
+            return
+        self.release_grab()
+
+    def _acquire_grab(self) -> None:
+        if self._grab_active:
+            return
+        try:
+            self.grab_set()
+            self._grab_active = True
+        except tk.TclError:
+            pass
+
+    def release_grab(self) -> None:
+        self._grab_active = False
+        try:
+            self.grab_release()
+        except tk.TclError:
             pass
 
     def _center(self) -> None:
@@ -331,10 +362,7 @@ class MetadataDialog(tk.Toplevel):
         self.close()
 
     def close(self) -> None:
-        try:
-            self.grab_release()
-        except tk.TclError:
-            pass
+        self.release_grab()
         try:
             self.destroy()
         except tk.TclError:

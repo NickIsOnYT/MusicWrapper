@@ -243,11 +243,17 @@ class MusicWrapperApp:
         if self._closing or self._hidden_to_tray:
             return
         try:
-            if self.root.state() == "iconic":
+            state = self.root.state()
+            if state in {"iconic", "withdrawn"}:
                 # Windows may restore an owned window (Settings, metadata, the
                 # debug log) in a normal state instead of the maximized state
                 # the owner had before minimizing. Remember what to reinstate.
                 self._root_was_iconic = True
+                # An active modal grab blocks the taskbar restore path. Let the
+                # dialog reacquire it when it is mapped again.
+                dialog = self.metadata_dialog
+                if dialog is not None and dialog.winfo_exists():
+                    dialog.release_grab()
         except tk.TclError:
             pass
         if not self._minimize_to_tray_enabled():
@@ -272,6 +278,37 @@ class MusicWrapperApp:
         try:
             if self.root.state() != "zoomed":
                 self.root.state("zoomed")
+        except tk.TclError:
+            pass
+
+    def _watch_child_window(self, window: tk.Misc) -> None:
+        """Restore the main window when one of its child windows reappears.
+
+        Windows can restore only the child window after "Show desktop" (or a
+        taskbar minimize-all), leaving the main window minimized behind it.
+        """
+        try:
+            window.bind("<Map>", self._on_child_window_mapped, add="+")
+            window.bind("<FocusIn>", self._on_child_window_mapped, add="+")
+        except tk.TclError:
+            pass
+
+    def _on_child_window_mapped(self, event) -> None:
+        if self._closing or self._hidden_to_tray:
+            return
+        widget = getattr(event, "widget", None)
+        if not isinstance(widget, tk.Misc):
+            return
+        try:
+            window = widget.winfo_toplevel()
+            if window is self.root:
+                return
+            if window not in (self.settings_window, self.wrapped_window,
+                              self.log_window, self.metadata_dialog):
+                return
+            if self.root.state() in {"iconic", "withdrawn"}:
+                self.root.deiconify()
+                window.lift()
         except tk.TclError:
             pass
 
@@ -654,6 +691,7 @@ class MusicWrapperApp:
         self.settings_window = SettingsWindow(
             self, tab=tab or 0, geometry=geometry, focus=focus
         )
+        self._watch_child_window(self.settings_window)
 
     def show_wrapped(self, year: int | str | None = None,
                      geometry: str | None = None,
@@ -680,6 +718,7 @@ class MusicWrapperApp:
         self.wrapped_window = WrappedWindow(
             self, year=year, geometry=geometry, focus=focus
         )
+        self._watch_child_window(self.wrapped_window)
 
     def _window_closed(self, window: tk.Misc) -> None:
         if window is self.settings_window:
@@ -736,6 +775,7 @@ class MusicWrapperApp:
             self.log_window = LogWindow(
                 self, geometry=geometry, focus=focus, level=level
             )
+            self._watch_child_window(self.log_window)
         try:
             self.db.set_setting("show_log", "1")
         except Exception:
@@ -822,6 +862,7 @@ class MusicWrapperApp:
                 editable_track, values, art, remove
             ),
         )
+        self._watch_child_window(self.metadata_dialog)
 
     def _save_metadata(self, track: dict[str, Any], values: dict[str, Any],
                        art_data: bytes | None, remove_art: bool) -> str | None:
