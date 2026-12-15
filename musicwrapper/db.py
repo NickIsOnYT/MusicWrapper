@@ -88,6 +88,113 @@ def _normcase(path: str) -> str:
     return os.path.normcase(path)
 
 
+_UNKNOWN_ALBUM = "Unknown Album"
+_UNKNOWN_ARTIST = "Unknown Artist"
+_UNKNOWN_GENRE = "Unknown Genre"
+
+
+def _group_text(value: Any, unknown: str) -> str:
+    """Return trimmed text, folding blanks and placeholder names together."""
+    text = str(value or "").strip()
+    if not text or text.casefold() == unknown.casefold():
+        return unknown
+    return text
+
+
+def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Group effective track metadata for the sidebar.
+
+    Unlike the SQL helpers on :class:`Database`, this works on the tracks after
+    sidecar overrides have been applied, so WAV/unsupported-format edits are
+    reflected in the sidebar as well as the library list.
+    """
+    albums: dict[str, dict[str, Any]] = {}
+    artists: dict[str, dict[str, Any]] = {}
+    genres: dict[str, dict[str, Any]] = {}
+    years: dict[int, int] = {}
+    track_count = 0
+    total_seconds = 0.0
+
+    for track in tracks:
+        track_count += 1
+        try:
+            total_seconds += float(track.get("duration") or 0)
+        except (TypeError, ValueError):
+            pass
+
+        album = _group_text(track.get("album"), _UNKNOWN_ALBUM)
+        artist = _group_text(track.get("artist"), _UNKNOWN_ARTIST)
+        genre = _group_text(track.get("genre"), _UNKNOWN_GENRE)
+        art_key = track.get("art_key")
+
+        album_key = album.casefold()
+        entry = albums.get(album_key)
+        if entry is None:
+            entry = albums[album_key] = {
+                "album": album, "artist": artist, "track_count": 0,
+                "art_key": None,
+            }
+        entry["track_count"] += 1
+        if not entry["artist"] or artist.casefold() < entry["artist"].casefold():
+            entry["artist"] = artist
+        if art_key and (not entry["art_key"] or str(art_key) > str(entry["art_key"])):
+            entry["art_key"] = art_key
+
+        artist_key = artist.casefold()
+        entry = artists.get(artist_key)
+        if entry is None:
+            entry = artists[artist_key] = {
+                "name": artist, "track_count": 0, "albums": set(),
+                "art_key": None,
+            }
+        entry["track_count"] += 1
+        entry["albums"].add(album_key)
+        if art_key and (not entry["art_key"] or str(art_key) > str(entry["art_key"])):
+            entry["art_key"] = art_key
+
+        genre_key = genre.casefold()
+        entry = genres.get(genre_key)
+        if entry is None:
+            entry = genres[genre_key] = {
+                "name": genre, "track_count": 0,
+            }
+        entry["track_count"] += 1
+
+        try:
+            year = int(track.get("year") or 0)
+        except (TypeError, ValueError):
+            year = 0
+        if year > 0:
+            years[year] = years.get(year, 0) + 1
+
+    return {
+        "albums": sorted(albums.values(), key=lambda item: item["album"].casefold()),
+        "artists": sorted(
+            (
+                {
+                    "name": entry["name"],
+                    "track_count": entry["track_count"],
+                    "albums": len(entry["albums"]),
+                    "art_key": entry["art_key"],
+                }
+                for entry in artists.values()
+            ),
+            key=lambda item: item["name"].casefold(),
+        ),
+        "genres": sorted(genres.values(), key=lambda item: item["name"].casefold()),
+        "years": [
+            {"year": year, "track_count": count}
+            for year, count in sorted(years.items(), reverse=True)
+        ],
+        "stats": {
+            "tracks": track_count,
+            "seconds": total_seconds,
+            "artists": len(artists),
+            "albums": len(albums),
+        },
+    }
+
+
 class Database:
     """Thread-safe little wrapper around SQLite.
 

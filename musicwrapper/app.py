@@ -15,7 +15,7 @@ from typing import Any
 
 from . import (artwork, config, m3u, media_keys, metadata, single_instance,
                theme, thumbar, visualizer_config, win_theme, wrapped_config)
-from .db import Database
+from .db import Database, summarise_tracks
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .tray import TrayIcon
@@ -122,6 +122,8 @@ class MusicWrapperApp:
         self._hidden_to_tray = False
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
+        self._root_last_state = "normal"
+        self._root_was_iconic = False
         self._hidden_window_state = "normal"
         self._hidden_window_geometry: str | None = None
 
@@ -199,9 +201,13 @@ class MusicWrapperApp:
         self._normal_geometry = geometry
         self.root.bind("<Configure>", self._on_root_configure, add="+")
         # These fire for descendants too, so the handler debounces the work.
-        for sequence in ("<Map>", "<Unmap>", "<FocusIn>", "<Visibility>"):
+        # Unmap is deliberately not included: while the main window is being
+        # minimized, re-applying the native frame can interrupt the animation
+        # and leave Windows unable to restore the maximized state.
+        for sequence in ("<Map>", "<FocusIn>", "<Visibility>"):
             self.root.bind(sequence, self._on_native_theme_event, add="+")
         self.root.bind("<Unmap>", self._on_root_unmap, add="+")
+        self.root.bind("<Map>", self._on_root_map, add="+")
         self._apply_window_icon()
         try:
             self.root.protocol("WM_DELETE_WINDOW", self._on_close_requested)
@@ -217,8 +223,14 @@ class MusicWrapperApp:
         if event.widget is not self.root:
             return
         try:
-            if self.root.state() != "normal":
-                return
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state in {"normal", "zoomed"}:
+            self._root_last_state = state
+        if state != "normal":
+            return
+        try:
             geometry = self.root.geometry()
         except tk.TclError:
             return
@@ -230,10 +242,38 @@ class MusicWrapperApp:
             return
         if self._closing or self._hidden_to_tray:
             return
+        try:
+            if self.root.state() == "iconic":
+                # Windows may restore an owned window (Settings, metadata, the
+                # debug log) in a normal state instead of the maximized state
+                # the owner had before minimizing. Remember what to reinstate.
+                self._root_was_iconic = True
+        except tk.TclError:
+            pass
         if not self._minimize_to_tray_enabled():
             return
         # The window state settles a moment after the Unmap event.
         self.root.after(60, self._maybe_hide_minimized)
+
+    def _on_root_map(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        if self._closing or self._hidden_to_tray or not self._root_was_iconic:
+            return
+        self._root_was_iconic = False
+        if self._root_last_state == "zoomed":
+            # Let Tk finish restoring first, then make sure the maximized state
+            # actually took effect.
+            self.root.after_idle(self._restore_maximized_state)
+
+    def _restore_maximized_state(self) -> None:
+        if self._closing or self._hidden_to_tray:
+            return
+        try:
+            if self.root.state() != "zoomed":
+                self.root.state("zoomed")
+        except tk.TclError:
+            pass
 
     def _maybe_hide_minimized(self) -> None:
         if self._closing or self._hidden_to_tray:
@@ -1154,10 +1194,21 @@ class MusicWrapperApp:
     def refresh_sidebar(self) -> None:
         folders = self.db.folders()
         playlists = self.db.playlists()
-        albums = self.db.albums()
-        artists = self.db.artists()
-        genres = self.db.genres()
-        years = self.db.years()
+        if self.wav_meta.track_ids():
+            summary = summarise_tracks(
+                self.apply_wav_overrides(self.db.all_tracks())
+            )
+            albums = summary["albums"]
+            artists = summary["artists"]
+            genres = summary["genres"]
+            years = summary["years"]
+            stats = summary["stats"]
+        else:
+            albums = self.db.albums()
+            artists = self.db.artists()
+            genres = self.db.genres()
+            years = self.db.years()
+            stats = self.db.library_stats()
         favorites = self.db.favorites()
 
         playlist_ids = {int(item["id"]) for item in playlists}
@@ -1183,7 +1234,7 @@ class MusicWrapperApp:
         self.sidebar.refresh_genres(genres)
         self.sidebar.refresh_years(years)
         self.sidebar.refresh_favorites(favorites)
-        self.sidebar.refresh_stats(self.db.library_stats())
+        self.sidebar.refresh_stats(stats)
 
     def _clear_library_filters(self) -> None:
         self.folder_filter = None

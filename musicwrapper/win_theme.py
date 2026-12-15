@@ -95,6 +95,15 @@ def apply_window(root) -> None:
     if os.name != "nt":
         return
     try:
+        state = str(root.state())
+    except Exception:
+        state = "normal"
+    # Never touch a minimized or hidden window: changing its frame while
+    # Windows is animating a minimize/restore can prevent it from maximizing
+    # again when the app has another (owned) window open.
+    if state in {"iconic", "withdrawn"}:
+        return
+    try:
         root.update_idletasks()
         user32 = ctypes.WinDLL("user32")
         user32.GetParent.argtypes = [ctypes.c_void_p]
@@ -124,16 +133,20 @@ def apply_window(root) -> None:
         user32.DrawMenuBar.argtypes = [ctypes.c_void_p]
         user32.DrawMenuBar.restype = ctypes.c_int
         user32.DrawMenuBar(hwnd)
-        user32.SetWindowPos.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_uint,
-        ]
-        user32.SetWindowPos.restype = ctypes.c_int
-        user32.SetWindowPos(
-            hwnd, None, 0, 0, 0, 0,
-            _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOZORDER
-            | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
-        )
+        # Forcing a non-client frame recalculation on a maximized window can
+        # knock Windows out of its restored/maximized state. The DWM attribute
+        # changes above are enough while the window is zoomed.
+        if state != "zoomed":
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = ctypes.c_int
+            user32.SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOZORDER
+                | _SWP_NOACTIVATE | _SWP_FRAMECHANGED,
+            )
     except Exception:
         pass
