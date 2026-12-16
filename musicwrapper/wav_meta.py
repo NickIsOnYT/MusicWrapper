@@ -215,6 +215,33 @@ class WavMetaStore:
             ).fetchall()
         return [int(r["track_id"]) for r in rows]
 
+    def entries(self) -> list[dict[str, Any]]:
+        """Return every sidecar row ordered by track ID."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM wav_metadata ORDER BY track_id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def remove(self, track_id: int) -> int:
+        """Delete the sidecar entry for one track. Returns rows removed."""
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM wav_metadata WHERE track_id=?", (int(track_id),)
+            )
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
+    def size_bytes(self) -> int:
+        """Return the on-disk size of the sidecar database, WAL included."""
+        total = 0
+        for suffix in ("", "-wal"):
+            try:
+                total += Path(str(self._path) + suffix).stat().st_size
+            except OSError:
+                continue
+        return total
+
     def wrapped_overrides(self) -> dict[int, dict[str, Any]]:
         """Return text metadata overrides used by Wrapped's SQL aggregations."""
         with self._lock:

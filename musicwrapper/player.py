@@ -118,6 +118,8 @@ class Player:
         if self.instance is None:
             raise PlaybackUnavailable("VLC could not create a playback instance.")
         self.media_player = self.instance.media_player_new()
+        self._volume_reapply = 0
+        self._apply_volume()
         self._play_id: int | None = None
         self._pending = 0.0
         self._last_tick = time.monotonic()
@@ -315,11 +317,18 @@ class Player:
         if self.volume > 0:
             self._last_volume = self.volume
             self._volume_muted = False
+        self._apply_volume()
+        # VLC creates its audio output asynchronously; the first call directly
+        # after play() is often ignored, so retry from the next few ticks.
+        if self._session_active:
+            self._volume_reapply = 3
+        self.db.set_setting("volume", str(self.volume))
+
+    def _apply_volume(self) -> None:
         try:
             self.media_player.audio_set_volume(self.volume)
         except Exception:
             pass
-        self.db.set_setting("volume", str(self.volume))
 
     def set_speed(self, speed_percent: float) -> None:
         self.speed_percent = max(
@@ -368,6 +377,9 @@ class Player:
     # ------------------------------------------------------------------ ticking
     def tick(self) -> None:
         now = time.monotonic()
+        if self._volume_reapply > 0 and self._session_active:
+            self._volume_reapply -= 1
+            self._apply_volume()
         if self._rate_pending and self.current is not None:
             self._apply_speed_rate()
         if self._play_id is not None and not self._tracking_enabled():
@@ -429,8 +441,10 @@ class Player:
                 pass
             media = self.instance.media_new_path(path)
             self.media_player.set_media(media)
+            self._apply_volume()
             self.media_player.play()
-            self.media_player.audio_set_volume(self.volume)
+            self._apply_volume()
+            self._volume_reapply = 3
             self._rate_retry_count = 0
             self._rate_pending = True
             self._apply_speed_rate()

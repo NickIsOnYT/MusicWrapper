@@ -1,6 +1,7 @@
 """Settings window content, including the Wrapped counting schedule."""
 from __future__ import annotations
 
+import os
 import tkinter as tk
 from datetime import datetime
 from tkinter import ttk
@@ -11,7 +12,7 @@ from .. import (config, icons, media_keys, single_instance, theme,
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
-from ..ui_dialogs import ask_confirm
+from ..ui_dialogs import ListDialog, ask_confirm
 from ..ui_pickers import ColorPickerPopup, DatePickerPopup, TimePickerPopup
 
 
@@ -506,6 +507,23 @@ class SettingsView(ttk.Frame):
             style="Settings.TCheckbutton",
         ).pack(anchor="w", pady=(10, 0))
 
+        removed_card = self._card(
+            tab, "Removed tracks",
+            "Songs you remove from the library are remembered so folder scans "
+            "do not add them back. Restore them here if you change your mind.",
+        )
+        self._removed_count_label = ttk.Label(
+            removed_card, text="", style="CardMuted.TLabel",
+        )
+        self._removed_count_label.pack(anchor="w", pady=(0, 8))
+        RoundButton(
+            removed_card, text="Manage removed tracks\u2026",
+            icon=icons.photo(removed_card, "repeat", 14, theme.ICON),
+            command=self._manage_removed_tracks, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(anchor="w")
+        self._refresh_removed_count()
+
         reset = self._card(
             tab, "Factory reset",
             "Deletes your library, playlists, listening history and settings. "
@@ -539,25 +557,25 @@ class SettingsView(ttk.Frame):
             tab, "Metadata overrides",
             "WAV files and formats without writable tags store metadata edits in MusicWrapper, not in the audio files.",
         )
-        from ..wav_meta import _DB_PATH as _wav_db_path
-        try:
-            wav_db_size = _wav_db_path.stat().st_size
-            size_text = self._format_bytes(wav_db_size)
-        except OSError:
-            size_text = "0 B"
-        ttk.Label(
-            wav_card,
-            text=f"Database size: {size_text}",
-            style="CardMuted.TLabel",
-        ).pack(anchor="w", pady=(0, 8))
+        self._wav_size_label = ttk.Label(
+            wav_card, text="", style="CardMuted.TLabel",
+        )
+        self._wav_size_label.pack(anchor="w", pady=(0, 8))
+        self._refresh_wav_size()
         wav_buttons = ttk.Frame(wav_card, style="Card.TFrame")
         wav_buttons.pack(anchor="w")
+        RoundButton(
+            wav_buttons, text="Manage overrides\u2026",
+            icon=icons.photo(wav_buttons, "edit", 14, theme.ICON),
+            command=self._manage_wav_metadata, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
         RoundButton(
             wav_buttons, text="Clear all metadata overrides\u2026",
             icon=icons.photo(wav_buttons, "trash", 14, theme.RED),
             command=self._clear_wav_metadata, kind="normal",
             surface=theme.PANEL, radius=8,
-        ).pack(side="left")
+        ).pack(side="left", padx=(8, 0))
         RoundButton(
             wav_buttons, text="Remove orphaned overrides\u2026",
             icon=icons.photo(wav_buttons, "trash", 14, theme.ICON),
@@ -973,6 +991,8 @@ class SettingsView(ttk.Frame):
         self._sync_wrapped_state()
         self._update_previews()
         self._refresh_wrapped_years()
+        self._refresh_wav_size()
+        self._refresh_removed_count()
 
     def _refresh_wrapped_years(self) -> None:
         years = self._wrapped_data_years()
@@ -1385,11 +1405,142 @@ class SettingsView(ttk.Frame):
 
     @staticmethod
     def _format_bytes(n: int) -> str:
+        value = float(max(0, int(n)))
         for unit in ("B", "KB", "MB", "GB"):
-            if n < 1024 or unit == "GB":
-                return f"{n:,.0f} {unit}" if unit == "B" else f"{n / 1024:.1f} {unit}"
-            n //= 1024
-        return f"{n} GB"
+            if value < 1024 or unit == "GB":
+                if unit == "B":
+                    return f"{value:,.0f} B"
+                return f"{value:,.1f} {unit}"
+            value /= 1024
+        return f"{value:,.1f} GB"
+
+    def _refresh_wav_size(self) -> None:
+        try:
+            size = int(self.app.wav_meta.size_bytes())
+        except Exception:
+            size = 0
+        label = getattr(self, "_wav_size_label", None)
+        if label is not None:
+            try:
+                label.configure(
+                    text=f"Database size: {self._format_bytes(size)}"
+                )
+            except tk.TclError:
+                pass
+
+    def _refresh_removed_count(self) -> None:
+        try:
+            count = len(self.app.hidden_tracks())
+        except Exception:
+            count = 0
+        label = getattr(self, "_removed_count_label", None)
+        if label is not None:
+            text = (
+                "No removed tracks" if count == 0
+                else f"{count:,} removed track{'' if count == 1 else 's'}"
+            )
+            try:
+                label.configure(text=text)
+            except tk.TclError:
+                pass
+
+    def _manage_wav_metadata(self) -> None:
+        entries = self.app.wav_metadata_entries()
+        rows = [
+            (
+                str(entry["track_id"]),
+                (
+                    entry["title"], entry["artist"], entry["album"],
+                    entry["path"] or "(file no longer in the library)",
+                ),
+            )
+            for entry in entries
+        ]
+        dialog_holder: list[ListDialog] = []
+
+        def remove_selected(selected: list[str]) -> bool:
+            ids: list[int] = []
+            for iid in selected:
+                try:
+                    ids.append(int(iid))
+                except ValueError:
+                    continue
+            if not ids:
+                return False
+            parent = dialog_holder[0] if dialog_holder else self
+            if not ask_confirm(
+                parent, "Remove metadata overrides",
+                f"Delete {len(ids):,} selected metadata "
+                f"override{'' if len(ids) == 1 else 's'}?\n\n"
+                "Those files will fall back to their embedded tags.",
+                confirm_text="Remove",
+            ):
+                return False
+            removed = self.app.remove_wav_metadata_entries(ids)
+            self._refresh_wav_size()
+            if removed:
+                self.app.toast(
+                    f"Removed {removed:,} metadata "
+                    f"override{'' if removed == 1 else 's'}."
+                )
+            return removed > 0
+
+        dialog = ListDialog(
+            self, "Metadata overrides", "Metadata overrides",
+            "Edits stored in MusicWrapper for files that do not support "
+            "writable tags. Select one or more entries to remove them.",
+            [
+                ("title", "Title", 190),
+                ("artist", "Artist", 150),
+                ("album", "Album", 160),
+                ("path", "File", 280),
+            ],
+            rows, "Remove selected\u2026", remove_selected,
+            empty_text="No metadata overrides stored.",
+        )
+        dialog_holder.append(dialog)
+
+    def _manage_removed_tracks(self) -> None:
+        entries = self.app.hidden_tracks()
+        rows = []
+        for entry in entries:
+            path = str(entry.get("path") or "")
+            title = str(entry.get("title") or "")
+            if not title:
+                title = os.path.basename(path) or "(unknown file)"
+            rows.append((path, (title, entry.get("artist") or "", path)))
+
+        def restore_selected(selected: list[str]) -> bool:
+            restored, missing = self.app.restore_hidden_tracks(selected)
+            self._refresh_removed_count()
+            if restored and missing:
+                self.app.toast(
+                    f"Restored {restored:,} track{'' if restored == 1 else 's'}; "
+                    f"{missing:,} file{'' if missing == 1 else 's'} could not be found."
+                )
+            elif restored:
+                self.app.toast(
+                    f"Restored {restored:,} track{'' if restored == 1 else 's'}."
+                )
+            elif missing:
+                self.app.toast(
+                    f"{missing:,} selected file{'' if missing == 1 else 's'} "
+                    "could not be found."
+                )
+            return True
+
+        ListDialog(
+            self, "Removed tracks", "Removed tracks",
+            "These songs are hidden from folder scans. Restoring a track "
+            "adds it back if its audio file still exists.",
+            [
+                ("title", "Title", 210),
+                ("artist", "Artist", 170),
+                ("path", "File", 340),
+            ],
+            rows, "Restore selected", restore_selected,
+            empty_text="No removed tracks.",
+        )
 
     def _clear_wav_metadata(self) -> None:
         if not ask_confirm(
@@ -1401,6 +1552,7 @@ class SettingsView(ttk.Frame):
         ):
             return
         self.app.clear_wav_metadata()
+        self._refresh_wav_size()
 
     def _purge_orphan_wav_metadata(self) -> None:
         if not ask_confirm(
@@ -1411,6 +1563,7 @@ class SettingsView(ttk.Frame):
         ):
             return
         self.app.purge_orphan_wav_metadata()
+        self._refresh_wav_size()
 
     def _reset_settings(self) -> None:
         if not ask_confirm(

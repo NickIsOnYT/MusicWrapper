@@ -31,6 +31,15 @@ CREATE TABLE IF NOT EXISTS tracks (
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album COLLATE NOCASE);
 
+CREATE TABLE IF NOT EXISTS hidden_tracks (
+    path       TEXT PRIMARY KEY,
+    title      TEXT NOT NULL DEFAULT '',
+    artist     TEXT NOT NULL DEFAULT '',
+    size       INTEGER,
+    mtime      REAL,
+    hidden_at  REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS plays (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id          INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
@@ -399,6 +408,71 @@ class Database:
                 )
             self._conn.commit()
         return len(ids)
+
+    # ------------------------------------------------------------------ hidden tracks
+    def hide_track(self, path: str, title: str = "", artist: str = "",
+                   size: int | None = None, mtime: float | None = None) -> None:
+        """Remember a removed file so a later folder scan leaves it alone.
+
+        The size and modification time are stored too: if the file is later
+        replaced with a different one at the same path, a scan treats it as a
+        new addition instead of staying hidden forever.
+        """
+        norm = _norm(path)
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO hidden_tracks
+                       (path, title, artist, size, mtime, hidden_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(path) DO UPDATE SET
+                       title=excluded.title,
+                       artist=excluded.artist,
+                       size=excluded.size,
+                       mtime=excluded.mtime,
+                       hidden_at=excluded.hidden_at""",
+                (norm, str(title or ""), str(artist or ""), size, mtime,
+                 time.time()),
+            )
+            self._conn.commit()
+
+    def hidden_tracks(self) -> list[dict[str, Any]]:
+        """Return removed tracks that scans currently skip, newest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM hidden_tracks ORDER BY hidden_at DESC, path"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def hidden_signatures(self) -> dict[str, tuple[int | None, float | None]]:
+        """Map normalised hidden paths to their stored (size, mtime)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT path, size, mtime FROM hidden_tracks"
+            ).fetchall()
+        return {
+            _normcase(r["path"]): (r["size"], r["mtime"]) for r in rows
+        }
+
+    def unhide_tracks(self, paths: Iterable[str] | None = None) -> int:
+        """Stop hiding *paths* (or every removed track when *paths* is None)."""
+        with self._lock:
+            if paths is None:
+                cur = self._conn.execute("DELETE FROM hidden_tracks")
+            else:
+                normalized = [_norm(path) for path in paths]
+                removed = 0
+                for i in range(0, len(normalized), 500):
+                    chunk = normalized[i:i + 500]
+                    cur = self._conn.execute(
+                        f"DELETE FROM hidden_tracks WHERE path IN "
+                        f"({','.join('?' * len(chunk))})",
+                        chunk,
+                    )
+                    removed += int(cur.rowcount or 0)
+                self._conn.commit()
+                return removed
+            self._conn.commit()
+        return int(cur.rowcount or 0)
 
     def library_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -1049,7 +1123,7 @@ class Database:
         with self._lock:
             for table in (
                 "playlist_tracks", "playlists", "plays", "tracks", "folders",
-                "favorites",
+                "favorites", "hidden_tracks",
                 "settings",
             ):
                 self._conn.execute(f"DELETE FROM {table}")

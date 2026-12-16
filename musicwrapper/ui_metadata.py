@@ -93,6 +93,9 @@ class MetadataDialog(tk.Toplevel):
         if event.widget is not self:
             return
         self._acquire_grab()
+        # Restoring from a minimized/Show-desktop state can reset the native
+        # caption colours; put them back once the window has settled.
+        self.after(120, self._apply_native_theme)
 
     def _on_unmap(self, event) -> None:
         if event.widget is not self:
@@ -248,7 +251,9 @@ class MetadataDialog(tk.Toplevel):
         with Image.open(io.BytesIO(data)) as source:
             source = ImageOps.exif_transpose(source).convert("RGB")
             image = ImageOps.fit(source, (120, 120), Image.LANCZOS)
-        image = artwork.rounded(image, 10, background)
+        image = artwork.rounded(
+            image, artwork.radius_for(120, 0.12), background
+        )
         return ImageTk.PhotoImage(image)
 
     def _choose_cover(self) -> None:

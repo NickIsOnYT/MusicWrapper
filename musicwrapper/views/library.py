@@ -1,6 +1,7 @@
 """Library screen: a plain table of songs with search, sorting and folder tools."""
 from __future__ import annotations
 
+import json
 import os
 import tkinter as tk
 import tkinter.font as tkfont
@@ -30,6 +31,29 @@ COLUMN_SPECS: dict[str, tuple[str, int, str]] = {
 COLUMN_ORDER = tuple(COLUMN_SPECS)
 HEADINGS = {key: spec[0] for key, spec in COLUMN_SPECS.items()}
 WIDTHS = {key: spec[1] for key, spec in COLUMN_SPECS.items()}
+# Representative values used to keep the small, fixed columns readable even
+# when the window is narrow. Text columns are allowed to shrink much further.
+COLUMN_SAMPLES = {
+    "num": "000",
+    "year": "2006",
+    "track": "100",
+    "disc": "10",
+    "added": "2024-12-31",
+    "time": "10:00",
+}
+COLUMN_MIN_FLOORS = {
+    "num": 24,
+    "title": 72,
+    "artist": 64,
+    "album": 64,
+    "genre": 48,
+    "year": 36,
+    "track": 34,
+    "disc": 34,
+    "added": 64,
+    "path": 72,
+    "time": 46,
+}
 DEFAULT_COLUMNS = ("num", "title", "artist", "album", "genre", "time")
 COLUMNS = DEFAULT_COLUMNS
 DETAIL_PLUS_DEFAULT = ("artist", "album", "genre", "time")
@@ -103,12 +127,14 @@ class LibraryView(ttk.Frame):
         self._details_rows: list[tuple[str, Any, int, int]] = []
         self._details_layout_after: str | None = None
         self._column_fit_after: str | None = None
-        self._column_width_overrides: dict[str, int] = {}
+        self._column_width_overrides: dict[str, int] = self._load_column_widths()
         self._widths_before_resize: dict[str, int] = {}
         self._resizing_columns = False
         self._details_font: tkfont.Font | None = None
         self._details_separator_font: tkfont.Font | None = None
         self._details_photos: list[ImageTk.PhotoImage] = []
+        self._details_redraw_after: str | None = None
+        self._column_minimums: dict[str, int] = {}
         self._grid_redraw_after: str | None = None
         self._grid_rendering = False
         self._grid_first = 0.0
@@ -244,6 +270,7 @@ class LibraryView(ttk.Frame):
         self.tree.bind("<Return>", lambda _e: self._play_selected())
         self.tree.bind("<Button-3>", self._context_menu)
         self.tree.bind("<Button-1>", self._tree_click, add="+")
+        self.tree.bind("<B1-Motion>", self._tree_motion, add="+")
         self.tree.bind("<ButtonRelease-1>", self._tree_button_release, add="+")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
@@ -291,6 +318,40 @@ class LibraryView(ttk.Frame):
         self._sync_sort_controls()
 
     # ------------------------------------------------------------------ columns
+    def _load_column_widths(self) -> dict[str, int]:
+        try:
+            raw = self.app.db.get_setting("library_column_widths", "")
+        except Exception:
+            raw = ""
+        if not raw:
+            return {}
+        try:
+            data = json.loads(str(raw))
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        valid = {"#0", TIME_SPACER, *COLUMN_SPECS}
+        widths: dict[str, int] = {}
+        for key, value in data.items():
+            if key not in valid:
+                continue
+            try:
+                width = int(value)
+            except (TypeError, ValueError):
+                continue
+            if width > 0:
+                widths[str(key)] = width
+        return widths
+
+    def _persist_column_widths(self) -> None:
+        try:
+            self.app.db.set_setting(
+                "library_column_widths", json.dumps(self._column_width_overrides)
+            )
+        except Exception:
+            pass
+
     def _load_columns(self) -> tuple[str, ...]:
         try:
             raw = self.app.db.get_setting(
@@ -333,8 +394,57 @@ class LibraryView(ttk.Frame):
                 result.append(TIME_SPACER)
         return tuple(result)
 
+    def _column_minimum_widths(self) -> dict[str, int]:
+        """Minimum widths that keep headings and short values readable.
+
+        Long text columns are deliberately allowed to shrink; the small
+        fixed columns (year, track, length, etc.) must not clip when the
+        window is narrow or the user has a larger font scale.
+        """
+        try:
+            style = ttk.Style(self.tree)
+            heading_font = tkfont.Font(
+                root=self.tree,
+                font=style.lookup("Treeview.Heading", "font")
+                or theme.font(9, "bold"),
+            )
+            body_style = (
+                "LibraryLarge.Treeview"
+                if self._view_mode == "details_plus" else "Library.Treeview"
+            )
+            body_font = tkfont.Font(
+                root=self.tree,
+                font=style.lookup(body_style, "font") or theme.font(9),
+            )
+        except tk.TclError:
+            heading_font = body_font = tkfont.Font(
+                root=self.tree, font=theme.font(9)
+            )
+        minimums: dict[str, int] = {}
+        columns = (
+            (("#0",) if self._view_mode == "details_plus" else ())
+            + self._display_columns()
+        )
+        for column in columns:
+            if column == TIME_SPACER:
+                minimums[column] = SPACER_WIDTH
+                continue
+            if column == "#0":
+                header = HEADINGS["title"]
+                floor = 150
+                sample = ""
+            else:
+                header = HEADINGS.get(column, "")
+                floor = COLUMN_MIN_FLOORS.get(column, 44)
+                sample = COLUMN_SAMPLES.get(column, "")
+            header_width = heading_font.measure(header) + 24
+            sample_width = body_font.measure(sample) + 16
+            minimums[column] = max(floor, header_width, sample_width)
+        return minimums
+
     def _configure_tree(self, *, preserve_widths: bool = False) -> None:
         style = "LibraryLarge.Treeview" if self._view_mode == "details_plus" else "Library.Treeview"
+        self._column_minimums = self._column_minimum_widths()
         previous_widths: dict[str, int] = {}
         if preserve_widths:
             for column in ("#0", *self._display_columns()):
@@ -355,7 +465,8 @@ class LibraryView(ttk.Frame):
                               command=lambda: self._sort_by("title"))
             self.tree.column(
                 "#0", width=previous_widths.get("#0", WIDTHS["title"]),
-                minwidth=220, stretch=False, anchor="w",
+                minwidth=self._column_minimums.get("#0", 150),
+                stretch=False, anchor="w",
             )
         else:
             columns = self._display_columns()
@@ -376,7 +487,9 @@ class LibraryView(ttk.Frame):
             )
             self.tree.column(
                 column, width=previous_widths.get(column, width),
-                minwidth=SPACER_WIDTH if column == "num" else 44,
+                minwidth=self._column_minimums.get(
+                    column, SPACER_WIDTH if column == "num" else 44
+                ),
                 stretch=False,
                 anchor=anchor,
             )
@@ -396,7 +509,8 @@ class LibraryView(ttk.Frame):
 
     def _on_tree_configure(self, _event=None) -> None:
         self._schedule_details_layout()
-        self._schedule_column_fit()
+        if not self._resizing_columns:
+            self._schedule_column_fit()
 
     def _schedule_column_fit(self) -> None:
         if self._column_fit_after is None:
@@ -413,35 +527,39 @@ class LibraryView(ttk.Frame):
 
     def _fit_columns_to_width(self) -> None:
         self._column_fit_after = None
-        if not self.tree.winfo_exists():
+        if not self.tree.winfo_exists() or self._resizing_columns:
             return
         available = max(1, self.tree.winfo_width() - 4)
         displayed: list[str] = []
         base: dict[str, int] = {}
-        minimum: dict[str, int] = {}
+        minimum = dict(self._column_minimums)
         if self._view_mode == "details_plus":
             displayed.append("#0")
-            try:
-                current = int(self.tree.column("#0", "width"))
-            except (tk.TclError, ValueError):
-                current = WIDTHS["title"]
-            base["#0"] = self._column_width_overrides.get("#0", current)
-            minimum["#0"] = 150
+            floor = minimum.setdefault("#0", 150)
+            # Fit from the column's natural width, not from whatever width the
+            # tree happens to have right now.  The first fit runs before the
+            # window has been laid out and collapses every column to its
+            # minimum; without this the small columns would stay collapsed
+            # after the window grows (clipping years and track numbers).
+            base["#0"] = max(
+                self._column_width_overrides.get("#0", WIDTHS["title"]),
+                floor,
+            )
         for column in self._display_columns():
             displayed.append(column)
             if column == TIME_SPACER:
-                base[column], minimum[column] = SPACER_WIDTH, 10
+                base[column] = SPACER_WIDTH
+                minimum[column] = SPACER_WIDTH
             else:
-                try:
-                    current = int(self.tree.column(column, "width"))
-                except (tk.TclError, ValueError):
-                    current = WIDTHS[column]
-                base[column] = self._column_width_overrides.get(column, current)
-                minimum[column] = {
-                    "num": 24, "title": 72, "artist": 64, "album": 64,
-                    "genre": 48, "year": 36, "track": 34, "disc": 34,
-                    "added": 64, "path": 72, "time": 46,
-                }[column]
+                floor = minimum.setdefault(
+                    column, COLUMN_MIN_FLOORS.get(column, 44)
+                )
+                base[column] = max(
+                    self._column_width_overrides.get(
+                        column, COLUMN_SPECS[column][1]
+                    ),
+                    floor,
+                )
         widths = dict(base)
         overflow = sum(widths.values()) - available
         flexible = [
@@ -590,6 +708,7 @@ class LibraryView(ttk.Frame):
         self._columns = tuple(DEFAULT_COLUMNS)
         self._persist_columns()
         self._column_width_overrides.clear()
+        self._persist_column_widths()
         self._configure_tree()
         self._apply(preserve_scroll=False)
 
@@ -1670,15 +1789,41 @@ class LibraryView(ttk.Frame):
             return
         self._clear_selection()
 
+    def _tree_motion(self, _event=None) -> None:
+        if not self._resizing_columns:
+            return
+        # Treeview columns redraw themselves while dragging, but the custom
+        # details canvas is painted from the column widths, so it needs a
+        # repaint as soon as the separator moves.
+        if self._uses_details_canvas():
+            self._schedule_details_redraw()
+
+    def _schedule_details_redraw(self) -> None:
+        if self._details_redraw_after is None:
+            self._details_redraw_after = self.after_idle(
+                self._redraw_details_canvas
+            )
+
+    def _redraw_details_canvas(self) -> None:
+        self._details_redraw_after = None
+        if self._uses_details_canvas():
+            self._draw_details_canvas()
+
     def _tree_button_release(self, _event=None) -> None:
         if not self._resizing_columns:
             return
         self._resizing_columns = False
         widths = self._current_column_widths()
+        changed = False
         for column, width in widths.items():
             if self._widths_before_resize.get(column) != width:
                 self._column_width_overrides[column] = width
+                changed = True
         self._widths_before_resize = {}
+        if changed:
+            self._persist_column_widths()
+            if self._uses_details_canvas():
+                self._redraw_details_canvas()
 
     def _current_column_widths(self) -> dict[str, int]:
         widths: dict[str, int] = {}

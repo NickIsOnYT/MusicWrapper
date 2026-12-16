@@ -97,6 +97,14 @@ class MusicWrapperApp:
         self.year_filter: int | None = None
         self.sidebar_mode = "folders"
         self.favorites_enabled = (self.db.get_setting("favorites_enabled", "1") or "1") == "1"
+        saved_sidebar_mode = (
+            self.db.get_setting("sidebar_mode", "folders") or "folders"
+        )
+        if saved_sidebar_mode in {
+            "folders", "artists", "genres", "years", "playlists", "albums",
+            "favorites",
+        } and (saved_sidebar_mode != "favorites" or self.favorites_enabled):
+            self.sidebar_mode = saved_sidebar_mode
         self.scanning = False
         self._scan_thread: threading.Thread | None = None
         self._scan_cancel: threading.Event | None = None
@@ -123,6 +131,7 @@ class MusicWrapperApp:
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
         self._root_last_state = "normal"
+        self._root_theme_state = "normal"
         self._root_was_iconic = False
         self._hidden_window_state = "normal"
         self._hidden_window_geometry: str | None = None
@@ -227,7 +236,16 @@ class MusicWrapperApp:
         except tk.TclError:
             return
         if state in {"normal", "zoomed"}:
-            self._root_last_state = state
+            if not self._root_was_iconic:
+                # While a minimized window is being restored, Windows reports a
+                # transient normal state before the final state is applied.
+                # Don't let that overwrite the state the user actually chose.
+                self._root_last_state = state
+            if state != self._root_theme_state:
+                self._root_theme_state = state
+                # Windows can drop the dark caption when a window is maximized
+                # or restored. Re-apply once the state change has settled.
+                self._on_native_theme_event()
         if state != "normal":
             return
         try:
@@ -278,6 +296,9 @@ class MusicWrapperApp:
         try:
             if self.root.state() != "zoomed":
                 self.root.state("zoomed")
+                # Re-maximizing resets the native caption on some Windows
+                # versions, so put the dark colours back once it settles.
+                self._on_native_theme_event()
         except tk.TclError:
             pass
 
@@ -683,6 +704,10 @@ class MusicWrapperApp:
         if window is not None and window.winfo_exists():
             if tab is not None:
                 window.view.select_tab(tab)
+            try:
+                window.view.refresh()
+            except Exception:
+                log.exception("Could not refresh the settings window")
             window.deiconify()
             window.lift()
             if focus:
@@ -1166,7 +1191,7 @@ class MusicWrapperApp:
             return
         win_theme.apply_window(self.root)
         for window in (self.settings_window, self.wrapped_window,
-                       self.log_window):
+                       self.log_window, self.metadata_dialog):
             try:
                 if window is not None and window.winfo_exists():
                     win_theme.apply_window(window)
@@ -1297,6 +1322,10 @@ class MusicWrapperApp:
         if mode == "favorites" and not self.favorites_enabled:
             mode = "folders"
         self.sidebar_mode = mode
+        try:
+            self.db.set_setting("sidebar_mode", mode)
+        except Exception:
+            log.exception("Could not save the sidebar category")
         self._clear_library_filters()
         self.sidebar.set_mode(mode)
         self.library_view.refresh(preserve_scroll=False)
@@ -1772,7 +1801,18 @@ class MusicWrapperApp:
         if (self.player is not None and self.player.current
                 and self.player.current.get("id") == track.get("id")):
             self.player.stop()
-        self.db.remove_track(int(track["id"]))
+        track_id = int(track["id"])
+        path = str(track.get("path") or "")
+        if path:
+            # A later folder scan must not silently re-add a song the user
+            # deliberately removed. Remember the file so it can be restored
+            # from Settings later.
+            self.db.hide_track(
+                path, track.get("title") or "", track.get("artist") or "",
+                track.get("size"), track.get("mtime"),
+            )
+        self.db.remove_track(track_id)
+        self.wav_meta.remove(track_id)
         self.library_view.refresh(preserve_scroll=False)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
@@ -1831,6 +1871,85 @@ class MusicWrapperApp:
         else:
             self.toast("No orphaned metadata overrides found.")
 
+    def wav_metadata_entries(self) -> list[dict[str, Any]]:
+        """Return sidecar rows enriched with whatever library data remains."""
+        tracks = {
+            int(track["id"]): track
+            for track in self.db.all_tracks()
+            if track.get("id") is not None
+        }
+        result: list[dict[str, Any]] = []
+        for entry in self.wav_meta.entries():
+            track_id = int(entry["track_id"])
+            track = tracks.get(track_id, {})
+            result.append({
+                "track_id": track_id,
+                "title": (entry.get("title") or track.get("title")
+                          or "(untitled)"),
+                "artist": (entry.get("artist") or track.get("artist")
+                           or "Unknown Artist"),
+                "album": (entry.get("album") or track.get("album")
+                          or "Unknown Album"),
+                "path": track.get("path") or "",
+            })
+        return result
+
+    def remove_wav_metadata_entries(self, track_ids: list[int]) -> int:
+        """Delete specific sidecar entries and refresh anything showing them."""
+        removed = 0
+        for track_id in track_ids:
+            try:
+                removed += self.wav_meta.remove(int(track_id))
+            except (TypeError, ValueError):
+                continue
+        if removed:
+            self.library_view.refresh(preserve_scroll=True)
+            self.refresh_sidebar()
+            self.mark_wrapped_dirty()
+        return removed
+
+    def hidden_tracks(self) -> list[dict[str, Any]]:
+        """Return files the user removed from the library."""
+        return self.db.hidden_tracks()
+
+    def restore_hidden_tracks(self, paths: list[str]) -> tuple[int, int]:
+        """Un-hide *paths* and immediately re-add files that still exist.
+
+        Returns (restored, missing) counts.
+        """
+        normalized = [
+            os.path.normpath(os.path.abspath(str(path)))
+            for path in paths if path
+        ]
+        if not normalized:
+            return 0, 0
+        self.db.unhide_tracks(normalized)
+        restored = 0
+        missing = 0
+        for path in normalized:
+            if not os.path.isfile(path):
+                missing += 1
+                continue
+            try:
+                self.db.upsert_track(metadata.read_track(path))
+                restored += 1
+            except Exception:
+                log.exception("Could not restore hidden track %s", path)
+                missing += 1
+        if restored:
+            try:
+                existing = {
+                    int(track["id"]) for track in self.db.all_tracks()
+                    if track.get("id") is not None
+                }
+                self.wav_meta.purge_orphans(existing)
+            except Exception:
+                log.exception("Could not clean up orphaned metadata while restoring")
+            self.library_view.refresh(preserve_scroll=True)
+            self.refresh_sidebar()
+            self.mark_wrapped_dirty()
+        return restored, missing
+
     def reset_settings(self) -> None:
         """Reset all user preferences to defaults, leaving library data untouched."""
         _SETTINGS_KEYS = [
@@ -1850,7 +1969,8 @@ class MusicWrapperApp:
             "wrapped_ignore_missing", "wrapped_show_tracking_note",
             "wrapped_loop_counts_as_play",
             *(f"wrapped_show_{key}" for key, _label in wrapped_config.COMPONENTS),
-            "favorites_enabled", "sidebar_width",
+            "favorites_enabled", "sidebar_width", "sidebar_mode",
+            "library_column_widths",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
             "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
@@ -1871,6 +1991,7 @@ class MusicWrapperApp:
         theme.set_square_artwork(False)
         theme.set_square_buttons(False)
         self.favorites_enabled = True
+        self.sidebar_mode = "folders"
         if self.player is not None:
             self.player.set_speed(100.0)
         win_theme.prepare_app_mode(theme.MODE)
@@ -2005,6 +2126,14 @@ class MusicWrapperApp:
                 self.player.stop()
         removed = self.db.remove_tracks_under(path)
         self.db.remove_folder(path)
+        try:
+            existing = {
+                int(track["id"]) for track in self.db.all_tracks()
+                if track.get("id") is not None
+            }
+            self.wav_meta.purge_orphans(existing)
+        except Exception:
+            log.exception("Could not clean up metadata for the removed folder")
         if self.folder_filter:
             prefix = os.path.normcase(os.path.normpath(path)) + os.sep
             if (os.path.normcase(os.path.normpath(self.folder_filter)).startswith(prefix)
@@ -2105,6 +2234,14 @@ class MusicWrapperApp:
         self._scan_cancel = None
         self._scan_queue = None
         self.library_view.set_scan_status(None, False)
+        try:
+            existing = {
+                int(track["id"]) for track in self.db.all_tracks()
+                if track.get("id") is not None
+            }
+            self.wav_meta.purge_orphans(existing)
+        except Exception:
+            log.exception("Could not clean up orphaned metadata after scanning")
         self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()

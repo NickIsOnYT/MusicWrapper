@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import messagebox, ttk
+from typing import Any, Callable
 
 from . import config, theme, win_theme
 from .ui_controls import RoundButton
@@ -130,3 +131,178 @@ def ask_string(parent: tk.Misc, title: str, message: str,
     except tk.TclError:
         return dialog.result
     return dialog.result
+
+
+class ListDialog(tk.Toplevel):
+    """A themed table of selectable rows with one destructive action.
+
+    Used by Settings for the sidecar metadata list and the list of tracks the
+    user removed from the library.
+    """
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        title: str,
+        heading: str,
+        subtitle: str,
+        columns: list[tuple[str, str, int]],
+        rows: list[tuple[str, tuple[Any, ...]]],
+        action_text: str,
+        on_action: Callable[[list[str]], bool | int],
+        empty_text: str = "Nothing to show.",
+    ):
+        super().__init__(master)
+        self._on_action = on_action
+        self._empty_text = empty_text
+        self._columns = columns
+        self._rows = rows
+
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=theme.BG)
+        self.minsize(560, 360)
+        try:
+            self.transient(master.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self._apply_icon()
+        self._build(heading, subtitle, action_text)
+        self._populate()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _event: self._close())
+
+        self.update_idletasks()
+        self._center(master)
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+            win_theme.apply_window(self)
+        except tk.TclError:
+            pass
+        self.after(120, self._apply_native_theme)
+        self.tree.focus_set()
+
+    def _apply_icon(self) -> None:
+        if config.LOGO_ICO.exists():
+            try:
+                self.iconbitmap(default=str(config.LOGO_ICO))
+            except tk.TclError:
+                pass
+
+    def _apply_native_theme(self) -> None:
+        try:
+            if self.winfo_exists():
+                win_theme.apply_window(self)
+        except Exception:
+            pass
+
+    def _build(self, heading: str, subtitle: str, action_text: str) -> None:
+        header = ttk.Frame(self, style="TFrame")
+        header.pack(fill="x", padx=20, pady=(18, 10))
+        ttk.Label(header, text=heading, style="Heading.TLabel").pack(anchor="w")
+        if subtitle:
+            ttk.Label(
+                header, text=subtitle, style="Muted.TLabel",
+                wraplength=720, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        card = ttk.Frame(self, style="Outlined.TFrame")
+        card.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        card.grid_rowconfigure(0, weight=1)
+        card.grid_columnconfigure(0, weight=1)
+
+        self.tree = ttk.Treeview(
+            card, columns=[key for key, _label, _width in self._columns],
+            show="headings", selectmode="extended",
+        )
+        for key, label, width in self._columns:
+            self.tree.heading(key, text=label, anchor="w")
+            self.tree.column(key, width=width, minwidth=60, anchor="w",
+                             stretch=key == self._columns[-1][0])
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            card, orient="vertical", command=self.tree.yview,
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=scrollbar.set)
+
+        self.empty_label = ttk.Label(
+            card, text=self._empty_text, style="CardMuted.TLabel",
+        )
+
+        footer = ttk.Frame(self, style="TFrame")
+        footer.pack(fill="x", padx=20, pady=(0, 18))
+        RoundButton(
+            footer, text="Close", command=self._close, kind="normal",
+            surface=theme.BG, radius=8,
+        ).pack(side="right")
+        self.action_button = RoundButton(
+            footer, text=action_text, command=self._run_action,
+            kind="normal", surface=theme.BG, radius=8,
+        )
+        self.action_button.pack(side="right", padx=(0, 8))
+        self.count_label = ttk.Label(footer, text="", style="Muted.TLabel")
+        self.count_label.pack(side="left")
+
+    def _populate(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for iid, values in self._rows:
+            self.tree.insert("", "end", iid=iid, values=values)
+        self._sync_empty()
+
+    def _sync_empty(self) -> None:
+        has_rows = bool(self.tree.get_children())
+        if has_rows:
+            self.empty_label.grid_forget()
+        else:
+            self.empty_label.grid(row=0, column=0, sticky="nsew")
+            self.empty_label.lift()
+        count = len(self.tree.get_children())
+        self.count_label.configure(
+            text=f"{count:,} entr{'y' if count == 1 else 'ies'}"
+        )
+        try:
+            self.action_button.state(["!disabled"] if has_rows else ["disabled"])
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _run_action(self) -> None:
+        selected = list(self.tree.selection())
+        if not selected:
+            return
+        try:
+            changed = bool(self._on_action(selected))
+        except Exception:
+            return
+        if not changed:
+            return
+        for iid in selected:
+            if self.tree.exists(iid):
+                self.tree.delete(iid)
+        self._sync_empty()
+
+    def _center(self, master: tk.Misc) -> None:
+        parent = master.winfo_toplevel()
+        width = min(820, max(560, int(self.winfo_reqwidth())))
+        height = min(560, max(380, int(self.winfo_reqheight())))
+        try:
+            x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+            y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        except tk.TclError:
+            x = (self.winfo_screenwidth() - width) // 2
+            y = (self.winfo_screenheight() - height) // 2
+        x = max(8, min(x, self.winfo_screenwidth() - width - 8))
+        y = max(8, min(y, self.winfo_screenheight() - height - 8))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass

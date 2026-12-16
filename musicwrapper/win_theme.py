@@ -98,11 +98,6 @@ def apply_window(root) -> None:
         state = str(root.state())
     except Exception:
         state = "normal"
-    # Never touch a minimized or hidden window: changing its frame while
-    # Windows is animating a minimize/restore can prevent it from maximizing
-    # again when the app has another (owned) window open.
-    if state in {"iconic", "withdrawn"}:
-        return
     try:
         root.update_idletasks()
         user32 = ctypes.WinDLL("user32")
@@ -128,6 +123,12 @@ def apply_window(root) -> None:
         ):
             value = ctypes.c_uint(_colorref(color))
             _set_dwm(dwm, hwnd, attribute, value, ctypes.c_uint)
+
+        # While a window is minimized or hidden, re-applying the DWM colours is
+        # still useful (it survives the restore), but recalculating the frame
+        # can interrupt the minimize/restore animation.
+        if state in {"iconic", "withdrawn"}:
+            return
 
         _flush_menus()
         user32.DrawMenuBar.argtypes = [ctypes.c_void_p]

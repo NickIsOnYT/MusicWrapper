@@ -584,10 +584,41 @@ def scan_folder(
     result = ScanResult()
     last_report = 0.0
     seen = 0
+    try:
+        hidden = db.hidden_signatures()
+    except Exception:
+        hidden = {}
     for path in iter_audio_files(root):
         if cancel is not None and cancel.is_set():
             result.cancelled = True
             break
+        hidden_key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        saved = hidden.get(hidden_key)
+        if saved is not None:
+            old_size, old_mtime = saved
+            try:
+                stat = os.stat(path)
+            except OSError:
+                stat = None
+            unchanged = stat is not None and (
+                (old_size is None and old_mtime is None)
+                or (
+                    (old_size is None or int(stat.st_size) == int(old_size))
+                    and (old_mtime is None
+                         or abs(float(stat.st_mtime) - float(old_mtime)) < 1e-6)
+                )
+            )
+            if unchanged or stat is None:
+                # The user removed this file from the library and it has not
+                # been replaced since. Leave it hidden until they restore it.
+                seen += 1
+                continue
+            # A different file now lives at this path. Treat it as new.
+            try:
+                db.unhide_tracks([path])
+            except Exception:
+                pass
+            hidden.pop(hidden_key, None)
         try:
             db.upsert_track(read_track(path))
             result.tracks += 1
