@@ -1864,7 +1864,10 @@ class MusicWrapperApp:
 
     def purge_orphan_wav_metadata(self) -> None:
         """Delete sidecar entries whose track is no longer in the library."""
-        existing = {t["id"] for t in self.db.all_tracks() if t.get("id") is not None}
+        existing = {
+            t["id"] for t in self.db.all_tracks(include_missing=True)
+            if t.get("id") is not None
+        }
         count = self.wav_meta.purge_orphans(existing)
         if count:
             self.toast(f"Removed {count} orphaned metadata override{'s' if count != 1 else ''}.")
@@ -1875,7 +1878,7 @@ class MusicWrapperApp:
         """Return sidecar rows enriched with whatever library data remains."""
         tracks = {
             int(track["id"]): track
-            for track in self.db.all_tracks()
+            for track in self.db.all_tracks(include_missing=True)
             if track.get("id") is not None
         }
         result: list[dict[str, Any]] = []
@@ -1939,7 +1942,8 @@ class MusicWrapperApp:
         if restored:
             try:
                 existing = {
-                    int(track["id"]) for track in self.db.all_tracks()
+                    int(track["id"])
+                    for track in self.db.all_tracks(include_missing=True)
                     if track.get("id") is not None
                 }
                 self.wav_meta.purge_orphans(existing)
@@ -2128,7 +2132,8 @@ class MusicWrapperApp:
         self.db.remove_folder(path)
         try:
             existing = {
-                int(track["id"]) for track in self.db.all_tracks()
+                int(track["id"])
+                for track in self.db.all_tracks(include_missing=True)
                 if track.get("id") is not None
             }
             self.wav_meta.purge_orphans(existing)
@@ -2183,6 +2188,7 @@ class MusicWrapperApp:
                     )
                     aggregate.tracks += result.tracks
                     aggregate.errors += result.errors
+                    aggregate.removed += result.removed
                     if result.cancelled:
                         aggregate.cancelled = True
                         break
@@ -2236,7 +2242,8 @@ class MusicWrapperApp:
         self.library_view.set_scan_status(None, False)
         try:
             existing = {
-                int(track["id"]) for track in self.db.all_tracks()
+                int(track["id"])
+                for track in self.db.all_tracks(include_missing=True)
                 if track.get("id") is not None
             }
             self.wav_meta.purge_orphans(existing)
@@ -2248,9 +2255,19 @@ class MusicWrapperApp:
         if result.cancelled:
             self.toast("Scan stopped.")
             return
-        if result.tracks:
-            suffix = f" ({result.errors:,} unreadable)" if result.errors else ""
+        suffix = f" ({result.errors:,} unreadable)" if result.errors else ""
+        if result.tracks and result.removed:
+            self.toast(
+                f"Added {result.tracks:,} songs and removed "
+                f"{result.removed:,} missing from \u201c{label}\u201d{suffix}"
+            )
+        elif result.tracks:
             self.toast(f"Added {result.tracks:,} songs from \u201c{label}\u201d{suffix}")
+        elif result.removed:
+            self.toast(
+                f"Removed {result.removed:,} missing song"
+                f"{'' if result.removed == 1 else 's'} from \u201c{label}\u201d{suffix}"
+            )
         else:
             self.toast(f"No playable audio files found in \u201c{label}\u201d.", 4200)
 

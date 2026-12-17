@@ -571,6 +571,7 @@ def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:
 class ScanResult:
     tracks: int = 0
     errors: int = 0
+    removed: int = 0
     cancelled: bool = False
 
 
@@ -584,6 +585,9 @@ def scan_folder(
     result = ScanResult()
     last_report = 0.0
     seen = 0
+    root_key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
+    prefix = root_key if root_key.endswith(os.sep) else root_key + os.sep
+    seen_paths: set[str] = set()
     try:
         hidden = db.hidden_signatures()
     except Exception:
@@ -593,6 +597,7 @@ def scan_folder(
             result.cancelled = True
             break
         hidden_key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        seen_paths.add(hidden_key)
         saved = hidden.get(hidden_key)
         if saved is not None:
             old_size, old_mtime = saved
@@ -629,6 +634,36 @@ def scan_folder(
         if progress and (now - last_report > 0.08 or seen % 25 == 0):
             progress(result.tracks, path, result.errors)
             last_report = now
+    if cancel is not None and cancel.is_set():
+        result.cancelled = True
+    if not result.cancelled:
+        # A rescan is a sync, not just an append. Hide rows whose files were
+        # removed or moved away while keeping files that still exist but could
+        # not be read during this pass. Missing rows stay in the database so
+        # their play history can still follow the Wrapped missing-file option.
+        try:
+            existing = db.all_tracks()
+        except Exception:
+            existing = []
+        missing_ids: list[int] = []
+        for track in existing:
+            path = str(track.get("path") or "")
+            if not path:
+                continue
+            key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+            if not key.startswith(prefix) or key in seen_paths:
+                continue
+            if os.path.isfile(path):
+                continue
+            try:
+                missing_ids.append(int(track["id"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if missing_ids:
+            try:
+                result.removed = int(db.mark_tracks_missing(missing_ids))
+            except Exception:
+                result.errors += 1
     if progress:
         progress(result.tracks, "", result.errors)
     return result

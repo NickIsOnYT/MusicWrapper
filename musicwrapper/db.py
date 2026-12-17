@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS tracks (
     art_key       TEXT,
     size          INTEGER,
     mtime         REAL,
+    missing       INTEGER NOT NULL DEFAULT 0,
     added_at      REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist COLLATE NOCASE);
@@ -238,6 +239,13 @@ class Database:
         }
         if "disc_number" not in track_columns:
             self._conn.execute("ALTER TABLE tracks ADD COLUMN disc_number INTEGER")
+        if "missing" not in track_columns:
+            self._conn.execute(
+                "ALTER TABLE tracks ADD COLUMN missing INTEGER NOT NULL DEFAULT 0"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing)"
+        )
 
     # ------------------------------------------------------------------ library
     def upsert_track(self, meta: dict[str, Any]) -> int:
@@ -258,7 +266,7 @@ class Database:
         )
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, mtime FROM tracks WHERE path = ?", (path,)
+                "SELECT id, mtime, missing FROM tracks WHERE path = ?", (path,)
             ).fetchone()
             if row:
                 incoming_mtime = meta.get("mtime")
@@ -269,13 +277,19 @@ class Database:
                 if incoming_mtime is not None and stored_mtime is not None:
                     try:
                         if float(incoming_mtime) <= float(stored_mtime):
+                            if row["missing"]:
+                                self._conn.execute(
+                                    "UPDATE tracks SET missing=0 WHERE id=?",
+                                    (row["id"],),
+                                )
+                                self._conn.commit()
                             return int(row["id"])
                     except (TypeError, ValueError):
                         pass
                 self._conn.execute(
                     """UPDATE tracks SET title=?, artist=?, album=?, genre=?, duration=?,
                            track_number=?, disc_number=?, year=?, art_key=?, size=?,
-                           mtime=? WHERE id=?""",
+                           mtime=?, missing=0 WHERE id=?""",
                     (*values, row["id"]),
                 )
                 self._conn.commit()
@@ -312,7 +326,7 @@ class Database:
             cur = self._conn.execute(
                 """UPDATE tracks SET path=?, title=?, artist=?, album=?, genre=?,
                        duration=?, track_number=?, disc_number=?, year=?, art_key=?,
-                       size=?, mtime=? WHERE id=?""",
+                       size=?, mtime=?, missing=0 WHERE id=?""",
                 values,
             )
             if cur.rowcount == 0:
@@ -320,19 +334,22 @@ class Database:
             self._conn.commit()
         return int(track_id)
 
-    def all_tracks(self) -> list[dict[str, Any]]:
+    def all_tracks(self, include_missing: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_missing else "WHERE missing=0"
         with self._lock:
             rows = self._conn.execute(
-                """SELECT * FROM tracks
-                   ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE,
-                            COALESCE(disc_number, 0), COALESCE(track_number, 0),
-                            title COLLATE NOCASE"""
+                f"""SELECT * FROM tracks {where}
+                    ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE,
+                             COALESCE(disc_number, 0), COALESCE(track_number, 0),
+                             title COLLATE NOCASE"""
             ).fetchall()
         return [dict(r) for r in rows]
 
     def get_track(self, track_id: int) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM tracks WHERE id=?", (track_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT * FROM tracks WHERE id=? AND missing=0", (track_id,)
+            ).fetchone()
         return dict(row) if row else None
 
     def favorites(self) -> list[dict[str, Any]]:
@@ -351,17 +368,19 @@ class Database:
                           t.art_key AS song_art_key,
                           (SELECT ta.art_key FROM tracks ta
                             WHERE f.kind='album' AND ta.album=f.value
+                              AND ta.missing=0
                               AND ta.art_key IS NOT NULL AND ta.art_key!=''
                             ORDER BY ta.id LIMIT 1) AS album_art_key,
                           (SELECT tf.art_key FROM tracks tf
                             WHERE f.kind='folder' AND tf.art_key IS NOT NULL
-                              AND tf.art_key!='' AND (
+                              AND tf.art_key!='' AND tf.missing=0 AND (
                                 tf.path=f.value OR
                                 substr(tf.path, 1, length(f.value)+1)=f.value || ?
                               ) ORDER BY tf.id LIMIT 1) AS folder_art_key
                    FROM favorites f
                    LEFT JOIN tracks t
                      ON f.kind='song' AND t.id=CAST(f.value AS INTEGER)
+                    AND t.missing=0
                    ORDER BY f.created_at, f.id""",
                 (os.sep,),
             ).fetchall()
@@ -394,6 +413,34 @@ class Database:
         with self._lock:
             self._conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
             self._conn.commit()
+
+    def mark_tracks_missing(self, track_ids: Iterable[int]) -> int:
+        """Hide several tracks from the library, keeping their play history.
+
+        Returns the number of tracks that were active and became missing.
+        Rows stay in the database so Wrapped can optionally include or exclude
+        them based on the "files are no longer on disk" setting.
+        """
+        ids = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        changed = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                cur = self._conn.execute(
+                    f"UPDATE tracks SET missing=1 WHERE missing=0 AND id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+                changed += int(cur.rowcount or 0)
+            self._conn.commit()
+        return changed
 
     def remove_tracks_under(self, root: str) -> int:
         root = _norm(root)
@@ -481,7 +528,7 @@ class Database:
                           COALESCE(SUM(duration), 0) AS seconds,
                           COUNT(DISTINCT artist) AS artists,
                           COUNT(DISTINCT album) AS albums
-                   FROM tracks"""
+                   FROM tracks WHERE missing=0"""
             ).fetchone()
         return dict(row)
 
@@ -522,6 +569,7 @@ class Database:
                           MIN(artist) AS artist, COUNT(*) AS track_count,
                           MAX(art_key) AS art_key
                    FROM tracks
+                   WHERE missing=0
                    GROUP BY CASE
                                 WHEN TRIM(COALESCE(album, ''))=''
                                   OR LOWER(TRIM(album))='unknown album'
@@ -543,6 +591,7 @@ class Database:
                           COUNT(DISTINCT album) AS albums,
                           MAX(art_key) AS art_key
                    FROM tracks
+                   WHERE missing=0
                    GROUP BY CASE
                                 WHEN TRIM(COALESCE(artist, ''))=''
                                   OR LOWER(TRIM(artist))='unknown artist'
@@ -562,6 +611,7 @@ class Database:
                           END AS name,
                           COUNT(*) AS track_count
                    FROM tracks
+                   WHERE missing=0
                    GROUP BY CASE
                                 WHEN TRIM(COALESCE(genre, ''))=''
                                   OR LOWER(TRIM(genre))='unknown genre'
@@ -576,7 +626,7 @@ class Database:
             rows = self._conn.execute(
                 """SELECT year, COUNT(*) AS track_count
                    FROM tracks
-                   WHERE year IS NOT NULL AND year > 0
+                   WHERE missing=0 AND year IS NOT NULL AND year > 0
                    GROUP BY year
                    ORDER BY year DESC"""
             ).fetchall()
@@ -609,7 +659,9 @@ class Database:
                 """SELECT p.id, p.name, p.created_at, p.updated_at,
                           p.cover IS NOT NULL AS has_cover,
                           (SELECT COUNT(*) FROM playlist_tracks pt
-                            WHERE pt.playlist_id = p.id) AS track_count
+                            JOIN tracks t ON t.id = pt.track_id
+                            WHERE pt.playlist_id = p.id AND t.missing=0)
+                              AS track_count
                    FROM playlists p
                    ORDER BY p.name COLLATE NOCASE, p.id"""
             ).fetchall()
@@ -621,7 +673,9 @@ class Database:
                 """SELECT p.id, p.name, p.created_at, p.updated_at,
                           p.cover IS NOT NULL AS has_cover,
                           (SELECT COUNT(*) FROM playlist_tracks pt
-                            WHERE pt.playlist_id = p.id) AS track_count
+                            JOIN tracks t ON t.id = pt.track_id
+                            WHERE pt.playlist_id = p.id AND t.missing=0)
+                              AS track_count
                    FROM playlists p WHERE p.id=?""",
                 (int(playlist_id),),
             ).fetchone()
@@ -681,7 +735,7 @@ class Database:
             rows = self._conn.execute(
                 """SELECT t.art_key
                    FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
-                   WHERE pt.playlist_id = ?
+                   WHERE pt.playlist_id = ? AND t.missing=0
                    ORDER BY pt.position, pt.id
                    LIMIT ?""",
                 (int(playlist_id), max(1, int(limit))),
@@ -693,7 +747,7 @@ class Database:
             rows = self._conn.execute(
                 """SELECT t.*
                    FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
-                   WHERE pt.playlist_id = ?
+                   WHERE pt.playlist_id = ? AND t.missing=0
                    ORDER BY pt.position, pt.id""",
                 (int(playlist_id),),
             ).fetchall()
@@ -1094,7 +1148,8 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 """SELECT art_key FROM tracks
-                   WHERE album=? AND artist=? AND art_key IS NOT NULL LIMIT 1""",
+                   WHERE album=? AND artist=? AND missing=0
+                     AND art_key IS NOT NULL LIMIT 1""",
                 (album, artist),
             ).fetchone()
         return row["art_key"] if row else None
