@@ -1,0 +1,6 @@
+1.0.4.2
+
+- Improved shuffle
+- Made the sidebar width persistent on restart
+- Added a button to clear tracks marked as "missing"
+- Added a button and a window to manage tracks marked as "missing" (like the manage metadata overrides button/window)
