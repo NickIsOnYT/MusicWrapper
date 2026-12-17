@@ -9,7 +9,7 @@ from PIL import ImageTk
 
 from .. import artwork, formatting, icons, theme, visualizer_config
 from ..audio_spectrum import AudioSpectrumAnalyzer
-from ..ui_controls import RoundButton
+from ..ui_controls import PercentEditor, RoundButton
 
 QUEUE_COLUMNS = ("num", "title", "artist", "time")
 QUEUE_HEADINGS = {"num": "#", "title": "Title", "artist": "Artist", "time": "Time"}
@@ -140,7 +140,7 @@ class PlayerScreen(ttk.Frame):
             seek_row, text="0:00", style="CardMuted.TLabel",
             font=theme.mono(9), width=8, anchor="center",
         )
-        self.elapsed_label.grid(row=0, column=0, padx=(0, 8))
+        self.elapsed_label.grid(row=0, column=0, padx=(0, 8), sticky="ns")
         self.seek_var = tk.DoubleVar(value=0.0)
         self.seek = ttk.Scale(
             seek_row, from_=0.0, to=1.0, orient="horizontal",
@@ -154,7 +154,7 @@ class PlayerScreen(ttk.Frame):
             seek_row, text="0:00", style="CardMuted.TLabel",
             font=theme.mono(9), width=8, anchor="center",
         )
-        self.total_label.grid(row=0, column=2, padx=(8, 0))
+        self.total_label.grid(row=0, column=2, padx=(8, 0), sticky="ns")
 
         controls_row = ttk.Frame(card, style="Card.TFrame")
         controls_row.grid(row=5, column=0, sticky="ew", pady=(14, 8))
@@ -211,23 +211,31 @@ class PlayerScreen(ttk.Frame):
         self.repeat_button.pack(side="left", padx=2)
 
         volume_row = ttk.Frame(controls_row, style="Card.TFrame")
-        volume_row.grid(row=0, column=2, sticky="e", padx=(5, 0))
+        volume_row.grid(row=0, column=2, sticky="ew", padx=(5, 0))
+        volume_row.grid_columnconfigure(0, weight=1)
+        volume_header = ttk.Frame(volume_row, style="Card.TFrame")
+        volume_header.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        volume_header.grid_columnconfigure(0, weight=1)
         self.volume_var = tk.DoubleVar(value=80.0)
         self.mute_button = RoundButton(
-            volume_row, icon=self._icon("volume", 16), command=self._mute,
-            kind="icon", surface=theme.PANEL, radius=8,
+            volume_header, icon=self._icon("volume", 16), command=self._mute,
+            kind="icon", surface=theme.PANEL, radius=6, pad_x=2, pad_y=0,
         )
-        self.mute_button.pack(side="left", padx=(0, 4))
-        self.volume = ttk.Scale(
-            volume_row, from_=0.0, to=100.0, orient="horizontal", length=170,
-            variable=self.volume_var, command=self._volume_changed,
-        )
-        self.volume.pack(side="left")
+        self.mute_button.grid(row=0, column=0, sticky="w")
         self.volume_label = ttk.Label(
-            volume_row, text="80%", style="CardMuted.TLabel",
+            volume_header, text="80%", style="CardMuted.TLabel",
             font=theme.mono(9), width=4, anchor="e",
         )
-        self.volume_label.pack(side="left", padx=(6, 0))
+        self.volume_label.grid(row=0, column=1, sticky="e")
+        self.volume = ttk.Scale(
+            volume_row, from_=0.0, to=100.0, orient="horizontal", length=150,
+            variable=self.volume_var, command=self._volume_changed,
+        )
+        self.volume.grid(row=1, column=0, sticky="ew", padx=(4, 0))
+        self._volume_editor = PercentEditor(
+            self.volume_label, lambda: self.volume_var.get(),
+            self._set_volume_value, font=theme.mono(9), host=volume_row,
+        )
         for widget in (self.volume, self.volume_label, self.mute_button):
             widget.bind("<Button-3>", self._reset_volume)
             widget.bind("<Button-2>", self._reset_volume)
@@ -762,19 +770,31 @@ class PlayerScreen(ttk.Frame):
             name = "volume_low"
         else:
             name = "volume"
-        self.mute_button.set_icon(self._icon(name, 20))
+        self.mute_button.set_icon(self._icon(name, 16))
 
     def _update_volume_label(self, volume: int) -> None:
         if not hasattr(self, "volume_label"):
             return
         self.volume_label.configure(text=f"{max(0, min(100, int(volume)))}%")
 
+    def _set_volume_value(self, volume: int) -> None:
+        value = max(0, min(100, int(volume)))
+        player = self._player()
+        if player is not None:
+            player.set_volume(value)
+            value = int(player.volume)
+        self.set_volume(value)
+        bar = getattr(self.app, "player_bar", None)
+        if bar is not None:
+            try:
+                bar.set_volume(value)
+            except tk.TclError:
+                pass
+
     def _reset_volume(self, _event=None) -> str:
         player = self._player()
         if player is not None:
-            player.set_volume(100)
-            self.set_volume(player.volume)
-            self.app.player_bar.set_volume(player.volume)
+            self._set_volume_value(100)
         else:
             self.set_volume(100)
         return "break"
@@ -882,19 +902,13 @@ class PlayerScreen(ttk.Frame):
             volume = int(round(float(value)))
         except (TypeError, ValueError):
             return
-        self._update_volume_icon(volume)
-        self._update_volume_label(volume)
-        player = self._player()
-        if player is not None:
-            player.set_volume(volume)
-            self.app.player_bar.set_volume(player.volume)
+        self._set_volume_value(volume)
 
     def _mute(self) -> None:
         player = self._player()
         if player is not None:
             player.toggle_mute()
-            self.set_volume(player.volume)
-            self.app.player_bar.set_volume(player.volume)
+            self._set_volume_value(player.volume)
 
     def _shuffle(self) -> None:
         if self._updating_shuffle:

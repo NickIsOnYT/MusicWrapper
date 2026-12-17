@@ -15,13 +15,16 @@ class RoundButton(tk.Canvas):
     def __init__(self, master: tk.Misc, text: str = "", icon=None,
                  command=None, kind: str = "normal",
                  surface: str = theme.PANEL, radius: int = 8,
-                 font=None):
+                 font=None, pad_x: int | None = None,
+                 pad_y: int | None = None):
         self._text = text
         self._icon = icon
         self._command = command
         self._kind = kind
         self._surface = surface
         self._radius = radius
+        self._pad_x = pad_x
+        self._pad_y = pad_y
         self._font = tkfont.Font(font=font or theme.font(9))
         self._hover = False
         self._pressed = False
@@ -46,8 +49,8 @@ class RoundButton(tk.Canvas):
         icon_w = self._icon.width() if self._icon is not None else 0
         icon_h = self._icon.height() if self._icon is not None else 0
         icon_style = self._kind.startswith("icon")
-        pad_x = 7 if icon_style else 12
-        pad_y = 6
+        pad_x = (7 if icon_style else 12) if self._pad_x is None else self._pad_x
+        pad_y = 6 if self._pad_y is None else self._pad_y
         gap = 6 if (self._text and self._icon is not None) else 0
         width = pad_x * 2 + text_w + icon_w + gap
         height = max(text_h, icon_h, 18) + pad_y * 2
@@ -205,6 +208,107 @@ class RoundButton(tk.Canvas):
         self._hover = False
         self._pressed = False
         self._draw()
+
+
+class PercentEditor:
+    """Let a percentage label be clicked and edited in place."""
+
+    def __init__(self, label: ttk.Label, getter, setter, font=None,
+                 host: tk.Misc | None = None):
+        self.label = label
+        self._getter = getter
+        self._setter = setter
+        self._font = font
+        self._host = host
+        self._entry: tk.Entry | None = None
+        label.configure(cursor="hand2")
+        label.bind("<Button-1>", self._start, add="+")
+
+    def _start(self, _event=None) -> str:
+        if self._entry is not None:
+            self._entry.focus_set()
+            return "break"
+        try:
+            current = int(round(float(self._getter())))
+        except (TypeError, ValueError):
+            current = 0
+        host = self._host or self.label.master
+        label_w = max(1, self.label.winfo_width())
+        label_h = max(1, self.label.winfo_height())
+        width = max(24, label_w + 6)
+        height = max(18, label_h + 2)
+        try:
+            label_x = self.label.winfo_rootx() - host.winfo_rootx()
+            label_y = self.label.winfo_rooty() - host.winfo_rooty()
+            host_w = host.winfo_width()
+            host_h = host.winfo_height()
+        except tk.TclError:
+            label_x = label_y = 0
+            host_w = host_h = 1
+        # Grow to the left so the border never pokes past the right edge of
+        # the parent panel (which clips child widgets on Windows).
+        x = label_x + label_w - width
+        y = label_y - max(0, (height - label_h) // 2)
+        if host_w > 1:
+            x = min(max(0, x), max(0, host_w - width))
+            y = min(max(0, y), max(0, host_h - height))
+        try:
+            style = ttk.Style(host)
+            select_bg = style.lookup(
+                "TEntry", "selectbackground", ("focus", "!disabled")
+            ) or theme.SELECT
+            select_fg = style.lookup(
+                "TEntry", "selectforeground", ("focus", "!disabled")
+            ) or theme.TEXT
+        except tk.TclError:
+            select_bg, select_fg = theme.SELECT, theme.TEXT
+        entry = tk.Entry(
+            host,
+            font=self._font or theme.font(9),
+            bg=theme.PANEL, fg=theme.TEXT,
+            insertbackground=theme.TEXT,
+            selectbackground=select_bg, selectforeground=select_fg,
+            selectborderwidth=0,
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT,
+            justify="right",
+        )
+        entry.insert(0, str(max(0, min(100, current))))
+        entry.place(x=max(0, x), y=max(0, y), width=width, height=height)
+        entry.bind("<Return>", self._commit)
+        entry.bind("<KP_Enter>", self._commit)
+        entry.bind("<Escape>", self._cancel)
+        entry.bind("<FocusOut>", self._commit)
+        self._entry = entry
+        entry.select_range(0, "end")
+        entry.icursor("end")
+        entry.focus_set()
+        return "break"
+
+    def _finish(self, commit: bool) -> str:
+        entry = self._entry
+        if entry is None:
+            return "break"
+        self._entry = None
+        text = entry.get().strip().rstrip("%").strip()
+        try:
+            entry.destroy()
+        except tk.TclError:
+            pass
+        if not commit or not text:
+            return "break"
+        try:
+            value = int(round(float(text)))
+        except (TypeError, ValueError):
+            return "break"
+        self._setter(max(0, min(100, value)))
+        return "break"
+
+    def _commit(self, _event=None) -> str:
+        return self._finish(True)
+
+    def _cancel(self, _event=None) -> str:
+        return self._finish(False)
 
 
 class ScrollFrame(ttk.Frame):

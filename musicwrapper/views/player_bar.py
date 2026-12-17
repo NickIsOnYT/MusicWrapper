@@ -8,7 +8,7 @@ from typing import Any
 from PIL import ImageTk
 
 from .. import artwork, formatting, icons, theme
-from ..ui_controls import RoundButton
+from ..ui_controls import PercentEditor, RoundButton
 
 
 class PlayerBar(ttk.Frame):
@@ -69,7 +69,7 @@ class PlayerBar(ttk.Frame):
         self.album_label.pack(anchor="w", fill="x")
 
         center = ttk.Frame(self, style="Panel.TFrame")
-        center.grid(row=1, column=1, sticky="nsew", padx=8, pady=(7, 9))
+        center.grid(row=1, column=1, sticky="nsew", padx=(8, 2), pady=(7, 9))
         center.columnconfigure(0, weight=1)
 
         buttons = ttk.Frame(center, style="Panel.TFrame")
@@ -94,8 +94,8 @@ class PlayerBar(ttk.Frame):
         seek_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         seek_row.columnconfigure(1, weight=1)
         self.elapsed_label = ttk.Label(seek_row, text="0:00", style="PanelMuted.TLabel",
-                                       font=theme.mono(8), width=8, anchor="center")
-        self.elapsed_label.grid(row=0, column=0, padx=(0, 8))
+                                       font=theme.mono(8), width=6, anchor="center")
+        self.elapsed_label.grid(row=0, column=0, padx=(0, 8), sticky="ns")
         self.seek_var = tk.DoubleVar(value=0.0)
         self.seek = ttk.Scale(
             seek_row, from_=0.0, to=1.0, orient="horizontal",
@@ -106,11 +106,11 @@ class PlayerBar(ttk.Frame):
         self.seek.bind("<B1-Motion>", self._seek_motion)
         self.seek.bind("<ButtonRelease-1>", self._seek_release)
         self.total_label = ttk.Label(seek_row, text="0:00", style="PanelMuted.TLabel",
-                                     font=theme.mono(8), width=8, anchor="center")
-        self.total_label.grid(row=0, column=2, padx=(8, 0))
+                                     font=theme.mono(8), width=6, anchor="center")
+        self.total_label.grid(row=0, column=2, padx=(8, 0), sticky="ns")
 
         tools = ttk.Frame(self, style="Panel.TFrame")
-        tools.grid(row=1, column=2, sticky="e", padx=(8, 18))
+        tools.grid(row=1, column=2, sticky="e", padx=(2, 18))
         self.shuffle_button = RoundButton(
             tools, icon=self._icon("shuffle", 20), command=self._shuffle,
             kind="icon", surface=theme.PANEL, radius=8,
@@ -123,21 +123,31 @@ class PlayerBar(ttk.Frame):
         self.repeat_button.pack(side="left", padx=(0, 10))
 
         self.volume_var = tk.DoubleVar(value=80.0)
+        volume_panel = ttk.Frame(tools, style="Panel.TFrame")
+        volume_panel.pack(side="left")
+        volume_panel.grid_columnconfigure(0, weight=1)
+        volume_header = ttk.Frame(volume_panel, style="Panel.TFrame")
+        volume_header.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        volume_header.grid_columnconfigure(0, weight=1)
         self.mute_button = RoundButton(
-            tools, icon=self._icon("volume", 20), command=self._mute,
-            kind="icon", surface=theme.PANEL, radius=8,
+            volume_header, icon=self._icon("volume", 20), command=self._mute,
+            kind="icon", surface=theme.PANEL, radius=7, pad_x=2, pad_y=2,
         )
-        self.mute_button.pack(side="left", padx=(0, 4))
-        self.volume = ttk.Scale(
-            tools, from_=0.0, to=100.0, orient="horizontal", length=96,
-            variable=self.volume_var, command=self._volume_changed,
-        )
-        self.volume.pack(side="left")
+        self.mute_button.grid(row=0, column=0, sticky="w")
         self.volume_label = ttk.Label(
-            tools, text="80%", style="PanelMuted.TLabel",
+            volume_header, text="80%", style="PanelMuted.TLabel",
             font=theme.mono(8), width=4, anchor="e",
         )
-        self.volume_label.pack(side="left", padx=(6, 0))
+        self.volume_label.grid(row=0, column=1, sticky="e")
+        self.volume = ttk.Scale(
+            volume_panel, from_=0.0, to=100.0, orient="horizontal", length=150,
+            variable=self.volume_var, command=self._volume_changed,
+        )
+        self.volume.grid(row=1, column=0, sticky="ew", padx=(4, 0))
+        self._volume_editor = PercentEditor(
+            self.volume_label, lambda: self.volume_var.get(),
+            self._set_volume_value, font=theme.mono(8), host=volume_panel,
+        )
 
         self.expand_button = RoundButton(
             tools, icon=self._icon("expand", 26), command=self._expand,
@@ -279,12 +289,25 @@ class PlayerBar(ttk.Frame):
         value = max(0, min(100, int(volume)))
         self.volume_label.configure(text=f"{value}%")
 
+    def _set_volume_value(self, volume: int) -> None:
+        value = max(0, min(100, int(volume)))
+        player = self._player()
+        if player is not None:
+            player.set_volume(value)
+            value = int(player.volume)
+        self.set_volume(value)
+        screen = getattr(self.app, "player_screen", None)
+        if screen is not None:
+            try:
+                screen.set_volume(value)
+            except tk.TclError:
+                pass
+
     def _reset_volume(self, _event=None) -> str:
         """Right-click gesture: return the volume to 100%."""
         player = self._player()
         if player is not None:
-            player.set_volume(100)
-            self.set_volume(player.volume)
+            self._set_volume_value(100)
         else:
             self.set_volume(100)
         return "break"
@@ -374,17 +397,13 @@ class PlayerBar(ttk.Frame):
             volume = int(round(float(value)))
         except (TypeError, ValueError):
             return
-        self._update_volume_icon(volume)
-        self._update_volume_label(volume)
-        player = self._player()
-        if player is not None:
-            player.set_volume(volume)
+        self._set_volume_value(volume)
 
     def _mute(self) -> None:
         player = self._player()
         if player is not None:
             player.toggle_mute()
-            self.set_volume(player.volume)
+            self._set_volume_value(player.volume)
 
     def _shuffle(self) -> None:
         if self._updating_shuffle:
