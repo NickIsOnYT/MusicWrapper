@@ -2,7 +2,8 @@
 
 On Windows, captures MusicWrapper's own audio output via WASAPI process
 loopback (Windows 10 build 20348+ / Windows 11), falling back to standard
-default-endpoint WASAPI loopback on older Windows versions.
+default-endpoint WASAPI loopback on older Windows versions.  Other platforms
+keep the analyzer at rest with ``available()`` returning False.
 """
 from __future__ import annotations
 
@@ -14,8 +15,12 @@ import math
 import os
 import threading
 import time
-from ctypes import wintypes
 from typing import Any
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:  # pragma: no cover - Windows API types are not available elsewhere
+    wintypes = None  # type: ignore[assignment]
 
 try:
     import numpy as np
@@ -127,9 +132,14 @@ def _build_band_table(
     return table
 
 
+def available() -> bool:
+    """True when live spectrum capture is supported on this platform."""
+    return os.name == "nt"
+
+
 def _wasapi_bindings() -> dict[str, Any] | None:
     """Lazily define WASAPI/COM structures and interfaces on Windows."""
-    if os.name != "nt":
+    if os.name != "nt" or wintypes is None:
         return None
     import comtypes
     from comtypes import COMMETHOD, COMObject, GUID, HRESULT, IUnknown
@@ -405,7 +415,7 @@ class AudioSpectrumAnalyzer:
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._available = os.name == "nt"
+        self._available = available()
         self._warned = False
 
     def configure(
@@ -430,7 +440,7 @@ class AudioSpectrumAnalyzer:
         return self._available
 
     def start(self) -> None:
-        if os.name != "nt":
+        if not available():
             self._available = False
             return
         if self._thread is not None and self._thread.is_alive():

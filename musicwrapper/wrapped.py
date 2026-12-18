@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -19,11 +20,36 @@ LOGICAL_WIDTH = 1080.0
 
 # --------------------------------------------------------------------------- fonts
 _FONT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Fonts"
-_SYSTEM_FONT_DIR = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+if sys.platform == "darwin":
+    _SYSTEM_FONT_DIRS = (
+        Path("/System/Library/Fonts"),
+        Path("/System/Library/Fonts/Supplemental"),
+        Path("/Library/Fonts"),
+    )
+elif os.name == "nt":
+    _SYSTEM_FONT_DIRS = (
+        Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts",
+    )
+else:
+    _SYSTEM_FONT_DIRS = (
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+    )
 _FONT_FILES = {
-    "regular": ("AtkinsonHyperlegibleNext-Regular.ttf", "segoeui.ttf", "arial.ttf"),
-    "semibold": ("AtkinsonHyperlegibleNext-SemiBold.ttf", "seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"),
-    "bold": ("AtkinsonHyperlegibleNext-Bold.ttf", "segoeuib.ttf", "arialbd.ttf"),
+    "regular": (
+        "AtkinsonHyperlegibleNext-Regular.ttf",
+        "segoeui.ttf", "HelveticaNeue.ttc", "Helvetica.ttc",
+        "Arial.ttf", "arial.ttf",
+    ),
+    "semibold": (
+        "AtkinsonHyperlegibleNext-SemiBold.ttf",
+        "seguisb.ttf", "segoeuib.ttf", "HelveticaNeue.ttc",
+        "Arial Bold.ttf", "arialbd.ttf",
+    ),
+    "bold": (
+        "AtkinsonHyperlegibleNext-Bold.ttf",
+        "segoeuib.ttf", "HelveticaNeue.ttc", "Arial Bold.ttf", "arialbd.ttf",
+    ),
 }
 _FONT_CACHE: OrderedDict[tuple[int, str], ImageFont.FreeTypeFont] = OrderedDict()
 _FONT_CACHE_LIMIT = 64
@@ -35,7 +61,7 @@ def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     if cached is not None:
         _FONT_CACHE.move_to_end(key)
         return cached
-    for directory in (_FONT_DIR, _SYSTEM_FONT_DIR):
+    for directory in (_FONT_DIR, *_SYSTEM_FONT_DIRS):
         for name in _FONT_FILES.get(weight, _FONT_FILES["regular"]):
             path = directory / name
             if not path.exists():

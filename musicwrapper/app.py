@@ -13,8 +13,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
-from . import (artwork, config, m3u, media_keys, metadata, single_instance,
-               theme, thumbar, visualizer_config, win_theme, wrapped_config)
+from . import (artwork, config, icons, m3u, media_keys, metadata,
+               platform_support, single_instance, theme, thumbar,
+               visualizer_config, win_theme, wrapped_config)
 from .db import Database, summarise_tracks
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
@@ -253,10 +254,7 @@ class MusicWrapperApp:
         except tk.TclError:
             pass
         if self._open_maximized_enabled():
-            try:
-                self.root.state("zoomed")
-            except tk.TclError:
-                pass
+            platform_support.maximize_window(self.root)
 
     def _on_root_configure(self, event) -> None:
         if event.widget is not self.root:
@@ -265,18 +263,22 @@ class MusicWrapperApp:
             state = self.root.state()
         except tk.TclError:
             return
-        if state in {"normal", "zoomed"}:
+        if platform_support.is_maximized(self.root):
+            state_key = "zoomed"
+        else:
+            state_key = state
+        if state_key in {"normal", "zoomed"}:
             if not self._root_was_iconic:
                 # While a minimized window is being restored, Windows reports a
                 # transient normal state before the final state is applied.
                 # Don't let that overwrite the state the user actually chose.
-                self._root_last_state = state
-            if state != self._root_theme_state:
-                self._root_theme_state = state
+                self._root_last_state = state_key
+            if state_key != self._root_theme_state:
+                self._root_theme_state = state_key
                 # Windows can drop the dark caption when a window is maximized
                 # or restored. Re-apply once the state change has settled.
                 self._on_native_theme_event()
-        if state != "normal":
+        if state != "normal" or platform_support.is_maximized(self.root):
             return
         try:
             geometry = self.root.geometry()
@@ -323,14 +325,11 @@ class MusicWrapperApp:
     def _restore_maximized_state(self) -> None:
         if self._closing or self._hidden_to_tray:
             return
-        try:
-            if self.root.state() != "zoomed":
-                self.root.state("zoomed")
+        if not platform_support.is_maximized(self.root):
+            if platform_support.maximize_window(self.root):
                 # Re-maximizing resets the native caption on some Windows
                 # versions, so put the dark colours back once it settles.
                 self._on_native_theme_event()
-        except tk.TclError:
-            pass
 
     def _watch_child_window(self, window: tk.Misc) -> None:
         """Restore the main window when one of its child windows reappears.
@@ -384,31 +383,21 @@ class MusicWrapperApp:
             self.db.set_setting("open_maximized", "1" if enabled else "0")
         except Exception:
             pass
-        try:
-            zoomed = self.root.state() == "zoomed"
-            if enabled:
-                self.root.state("zoomed")
-            elif zoomed:
-                self.root.state("normal")
-                if self._normal_geometry:
+        zoomed = platform_support.is_maximized(self.root)
+        if enabled:
+            platform_support.maximize_window(self.root)
+        elif zoomed:
+            platform_support.restore_window(self.root)
+            if self._normal_geometry:
+                try:
                     self.root.geometry(self._normal_geometry)
-        except tk.TclError:
-            pass
+                except tk.TclError:
+                    pass
 
     def _apply_window_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.root.iconbitmap(default=str(config.LOGO_ICO))
-                return
-            except tk.TclError:
-                pass
-        try:
-            photo = artwork.logo_photo(64, theme.BG)
-            if photo is not None:
-                self._icon_photo = photo
-                self.root.iconphoto(True, photo)
-        except Exception:
-            pass
+        photo = icons.apply_window_icon(self.root, default=True)
+        if photo is not None:
+            self._icon_photo = photo
 
     def _wrapped_tracking_enabled(self) -> bool:
         try:
@@ -418,28 +407,33 @@ class MusicWrapperApp:
             return True
 
     def _view_menu_entries(self) -> list[tuple[str, Any, str] | None]:
+        accel = platform_support.shortcut_label
         entries: list[tuple[str, Any, str] | None] = [
-            ("Library", lambda: self.show_view("library"), "Ctrl+1"),
+            ("Library", lambda: self.show_view("library"), accel("Ctrl+1")),
         ]
         if self._wrapped_tracking_enabled():
             entries.append(
-                ("Wrapped\u2026", lambda: self.show_view("wrapped"), "Ctrl+2")
+                ("Wrapped\u2026", lambda: self.show_view("wrapped"),
+                 accel("Ctrl+2"))
             )
         entries.extend([
-            ("Settings\u2026", lambda: self.show_view("settings"), "Ctrl+3"),
+            ("Settings\u2026", lambda: self.show_view("settings"),
+             accel("Ctrl+3")),
             None,
-            ("Debug log", self.toggle_log_window, "Ctrl+Shift+L"),
+            ("Debug log", self.toggle_log_window, accel("Ctrl+Shift+L")),
         ])
         return entries
 
     def _build_menu(self, master: tk.Misc) -> MenuBar:
+        accel = platform_support.shortcut_label
+        edit_accel = "Cmd+I" if platform_support.IS_MAC else "F2"
         menus = [
             ("File", [
-                ("Add folder\u2026", self.add_folder_dialog, "Ctrl+O"),
+                ("Add folder\u2026", self.add_folder_dialog, accel("Ctrl+O")),
                 ("Import M3U playlist\u2026", self.import_m3u_dialog, ""),
                 ("Export queue as M3U\u2026", self.export_queue_m3u_dialog, ""),
                 ("Rescan all folders", self.rescan_all, ""),
-                ("Edit metadata\u2026", self.edit_selected_metadata, "F2"),
+                ("Edit metadata\u2026", self.edit_selected_metadata, edit_accel),
                 None,
                 ("Exit", self.close, ""),
             ]),
@@ -500,17 +494,37 @@ class MusicWrapperApp:
     def _bind_keys(self) -> None:
         install_entry_arrow_navigation(self.root)
         self.root.bind("<space>", self._key_space)
-        self.root.bind("<Control-o>", lambda _e: self.add_folder_dialog())
-        self.root.bind("<Control-f>", lambda _e: self.focus_search())
-        self.root.bind("<Control-Right>", lambda _e: self._skip(1))
-        self.root.bind("<Control-Left>", lambda _e: self._skip(-1))
-        self.root.bind("<Control-Key-1>", lambda _e: self.show_view("library"))
-        self.root.bind("<Control-Key-2>", lambda _e: self.show_view("wrapped"))
-        self.root.bind("<Control-Key-3>", lambda _e: self.show_view("settings"))
-        self.root.bind("<Control-Key-4>", lambda _e: self.toggle_player_screen())
+        platform_support.bind_shortcut(
+            self.root, "o", lambda _e: self.add_folder_dialog()
+        )
+        platform_support.bind_shortcut(
+            self.root, "f", lambda _e: self.focus_search()
+        )
+        platform_support.bind_shortcut(
+            self.root, "Right", lambda _e: self._skip(1)
+        )
+        platform_support.bind_shortcut(
+            self.root, "Left", lambda _e: self._skip(-1)
+        )
+        platform_support.bind_shortcut(
+            self.root, "Key-1", lambda _e: self.show_view("library")
+        )
+        platform_support.bind_shortcut(
+            self.root, "Key-2", lambda _e: self.show_view("wrapped")
+        )
+        platform_support.bind_shortcut(
+            self.root, "Key-3", lambda _e: self.show_view("settings")
+        )
+        platform_support.bind_shortcut(
+            self.root, "Key-4", lambda _e: self.toggle_player_screen()
+        )
         self.root.bind("<Escape>", self._key_escape)
         self.root.bind("<F2>", lambda _e: self.edit_selected_metadata())
-        self.root.bind("<Control-Shift-Key-L>", lambda _e: self.toggle_log_window())
+        if platform_support.IS_MAC:
+            self.root.bind("<Command-i>", lambda _e: self.edit_selected_metadata())
+        platform_support.bind_shortcut(
+            self.root, "Shift-Key-L", lambda _e: self.toggle_log_window()
+        )
 
     def _text_focus(self) -> bool:
         widget = self.root.focus_get()
@@ -624,7 +638,10 @@ class MusicWrapperApp:
             self._stop_media_keys()
             return
         if not media_keys.available():
-            self.toast("Media-key control requires Windows.")
+            if platform_support.IS_MAC:
+                self.toast("Media-key control is not available on macOS.")
+            else:
+                self.toast("Media-key control requires Windows.")
             return
         self._start_media_keys()
         if self._media_listener is None:
@@ -1998,7 +2015,10 @@ class MusicWrapperApp:
                 else:
                     subprocess.Popen(f'explorer /select,"{norm}"')
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", "-R" if os.path.isfile(norm) else norm])
+                if os.path.isfile(norm):
+                    subprocess.Popen(["open", "-R", norm])
+                else:
+                    subprocess.Popen(["open", norm])
             else:
                 subprocess.Popen(["xdg-open", os.path.dirname(norm) if os.path.isfile(norm) else norm])
         except Exception as exc:
@@ -2659,6 +2679,8 @@ class MusicWrapperApp:
             return False
         try:
             state = self.root.state()
+            if platform_support.is_maximized(self.root):
+                state = "zoomed"
             self._hidden_window_state = "normal" if state == "iconic" else state
             if self._hidden_window_state == "zoomed" or state == "iconic":
                 self._hidden_window_geometry = self._normal_geometry
@@ -2696,7 +2718,7 @@ class MusicWrapperApp:
         try:
             self.root.deiconify()
             if self._hidden_window_state == "zoomed":
-                self.root.state("zoomed")
+                platform_support.maximize_window(self.root)
             elif self._hidden_window_geometry:
                 self.root.geometry(self._hidden_window_geometry)
         except tk.TclError:

@@ -5,7 +5,7 @@ import tkinter as tk
 import re
 from typing import Any, Callable
 
-from . import config, theme, win_theme
+from . import config, icons, theme, win_theme
 from .views.settings import SettingsView
 from .views.wrapped import WrappedView
 
@@ -103,12 +103,7 @@ class BaseWindow(tk.Toplevel):
         return fit_geometry(self, size)
 
     def _apply_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.iconbitmap(default=str(config.LOGO_ICO))
-                return
-            except tk.TclError:
-                pass
+        icons.apply_window_icon(self)
 
     def close(self) -> None:
         self.app._window_closed(self)

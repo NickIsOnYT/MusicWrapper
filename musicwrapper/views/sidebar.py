@@ -7,7 +7,7 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from .. import artwork, formatting, icons, theme
+from .. import artwork, formatting, icons, platform_support, theme
 from ..ui_controls import RoundButton
 
 MODE_LABELS = ("Folders", "Artists", "Genres", "Years", "Playlists", "Albums", "Favourites")
@@ -103,7 +103,7 @@ class Sidebar(tk.Frame):
         self.item_list.configure(yscrollcommand=scrollbar.set)
         self.item_list.bind("<<TreeviewSelect>>", self._on_select)
         self.item_list.bind("<Button-1>", self._on_favorite_album_click, add="+")
-        self.item_list.bind("<Button-3>", self._item_menu)
+        platform_support.bind_context_menu(self.item_list, self._item_menu)
         self.item_list.bind("<Double-1>", self._on_double_click)
 
         footer = tk.Frame(self, bg=theme.SIDEBAR)
@@ -627,7 +627,7 @@ class Sidebar(tk.Frame):
         menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
                        activebackground=theme.SELECT, activeforeground=theme.TEXT,
                        bd=1, relief="solid", font=theme.font(9))
-        menu.add_command(label="Show in File Explorer",
+        menu.add_command(label=platform_support.REVEAL_LABEL,
                          command=lambda: self.app.reveal_path(path))
         menu.add_command(label="Rescan folder",
                          command=lambda: self.app.rescan_folder(path))

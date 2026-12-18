@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -17,11 +18,22 @@ class PlaybackUnavailable(RuntimeError):
 _vlc = None
 
 
+def _vlc_library_name() -> str:
+    if os.name == "nt":
+        return "libvlc.dll"
+    if sys.platform == "darwin":
+        return "libvlc.dylib"
+    return "libvlc.so"
+
+
 def _find_vlc_dir() -> Path | None:
     candidates: list[Path] = []
     env_home = os.environ.get("VLC_HOME") or os.environ.get("VLC_PATH")
     if env_home:
         candidates.append(Path(env_home))
+    env_lib = os.environ.get("PYTHON_VLC_LIB_PATH")
+    if env_lib:
+        candidates.append(Path(env_lib).expanduser().parent)
     if os.name == "nt":
         for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432"):
             base = os.environ.get(variable)
@@ -37,12 +49,32 @@ def _find_vlc_dir() -> Path | None:
             pass
         for letter in ("C", "D", "E"):
             candidates.append(Path(f"{letter}:/Program Files/VideoLAN/VLC"))
+    elif sys.platform == "darwin":
+        app_libs = [
+            Path("/Applications/VLC.app/Contents/MacOS/lib"),
+            Path("/Applications/VLC.app/Contents/MacOS"),
+            Path.home() / "Applications/VLC.app/Contents/MacOS/lib",
+            Path.home() / "Applications/VLC.app/Contents/MacOS",
+            Path("/opt/homebrew/lib"),
+            Path("/usr/local/lib"),
+        ]
+        candidates.extend(app_libs)
+        # Homebrew installs versioned Cellar directories; check any installed
+        # VLC keg's lib folder as a fallback.
+        for root in (Path("/opt/homebrew/Cellar/vlc"), Path("/usr/local/Cellar/vlc")):
+            try:
+                if root.is_dir():
+                    for keg in sorted(root.iterdir(), reverse=True):
+                        candidates.append(keg / "lib")
+            except OSError:
+                pass
     else:
         candidates.extend([Path("/usr/lib/vlc"), Path("/usr/local/lib/vlc")])
 
+    library = _vlc_library_name()
     for directory in candidates:
         try:
-            if (directory / "libvlc.dll").exists() or (directory / "libvlc.so").exists():
+            if (directory / library).exists():
                 return directory
         except OSError:
             continue
@@ -54,13 +86,26 @@ def load_vlc():
     if _vlc is not None:
         return _vlc
     directory = _find_vlc_dir()
+    library = _vlc_library_name()
     if directory is not None:
-        try:
-            os.add_dll_directory(str(directory))  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        if os.name == "nt":
+            try:
+                os.add_dll_directory(str(directory))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        elif sys.platform == "darwin":
+            # Help dlopen resolve sibling VLC libraries; libvlc itself is
+            # loaded by absolute path through PYTHON_VLC_LIB_PATH.
+            current = os.environ.get("DYLD_LIBRARY_PATH", "")
+            if str(directory) not in current.split(os.pathsep):
+                os.environ["DYLD_LIBRARY_PATH"] = (
+                    str(directory) + (os.pathsep + current if current else "")
+                )
+            plugins = directory.parent / "plugins"
+            if plugins.is_dir() and "VLC_PLUGIN_PATH" not in os.environ:
+                os.environ["VLC_PLUGIN_PATH"] = str(plugins)
         os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
-        dll = directory / ("libvlc.dll" if os.name == "nt" else "libvlc.so")
+        dll = directory / library
         if dll.exists():
             os.environ["PYTHON_VLC_LIB_PATH"] = str(dll)
     try:

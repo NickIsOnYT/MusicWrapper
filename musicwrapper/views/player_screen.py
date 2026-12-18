@@ -7,7 +7,8 @@ from typing import Any
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, icons, theme, visualizer_config
+from .. import (artwork, formatting, icons, platform_support, theme,
+                visualizer_config)
 from ..audio_spectrum import AudioSpectrumAnalyzer
 from ..ui_controls import PercentEditor, RoundButton
 
@@ -340,9 +341,15 @@ class PlayerScreen(ttk.Frame):
         self.queue_tree.bind("<Double-1>", self._double_click)
         self.queue_tree.bind("<Return>", lambda _e: self._play_selected())
         self.queue_tree.bind("<Delete>", lambda _e: self._remove_selected())
+        if platform_support.IS_MAC:
+            self.queue_tree.bind(
+                "<BackSpace>", lambda _e: self._remove_selected()
+            )
         self.queue_tree.bind("<<TreeviewSelect>>",
                              lambda _e: self._update_queue_controls())
-        self.queue_tree.bind("<Button-3>", self._context_menu)
+        platform_support.bind_context_menu(
+            self.queue_tree, self._context_menu
+        )
 
         footer = ttk.Frame(card, style="Card.TFrame")
         footer.grid(row=3, column=0, sticky="ew", pady=(10, 0))

@@ -12,7 +12,7 @@ from typing import Any
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, icons, theme
+from .. import artwork, formatting, icons, platform_support, theme
 from ..ui_controls import RoundButton
 
 # Every column the table can show. The order here is the order used on screen.
@@ -251,7 +251,9 @@ class LibraryView(ttk.Frame):
         self.details_canvas.bind("<Configure>", lambda _e: self._draw_details_canvas())
         self.details_canvas.bind("<Button-1>", self._details_click)
         self.details_canvas.bind("<Double-1>", self._details_double_click)
-        self.details_canvas.bind("<Button-3>", self._details_context_menu)
+        platform_support.bind_context_menu(
+            self.details_canvas, self._details_context_menu
+        )
         self.details_canvas.bind("<Return>", lambda _e: self._play_selected())
         self.details_canvas.bind(
             "<Up>", lambda e: self._move_details_selection(-1, e),
@@ -267,6 +269,9 @@ class LibraryView(ttk.Frame):
         )
         self.details_canvas.bind("<Control-a>", self._select_all_event)
         self.details_canvas.bind("<Control-A>", self._select_all_event)
+        if platform_support.IS_MAC:
+            self.details_canvas.bind("<Command-a>", self._select_all_event)
+            self.details_canvas.bind("<Command-A>", self._select_all_event)
         self.tree.bind("<Configure>", self._on_tree_configure, add="+")
 
         self._configure_tree()
@@ -283,11 +288,14 @@ class LibraryView(ttk.Frame):
         )
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
-        self.tree.bind("<Button-3>", self._context_menu)
+        platform_support.bind_context_menu(self.tree, self._context_menu)
         self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
         self.tree.bind("<Button-1>", self._tree_click, add="+")
         self.tree.bind("<Control-a>", self._select_all_event)
         self.tree.bind("<Control-A>", self._select_all_event)
+        if platform_support.IS_MAC:
+            self.tree.bind("<Command-a>", self._select_all_event)
+            self.tree.bind("<Command-A>", self._select_all_event)
         self.tree.bind("<Up>", lambda e: self._move_tree_selection(-1, e))
         self.tree.bind("<Down>", lambda e: self._move_tree_selection(1, e))
         self.tree.bind("<Home>", lambda e: self._move_tree_to(0, e))
@@ -311,10 +319,15 @@ class LibraryView(ttk.Frame):
         self.grid_canvas.bind("<Configure>", lambda _e: self._schedule_grid_redraw())
         self.grid_canvas.bind("<Button-1>", self._grid_click)
         self.grid_canvas.bind("<Double-1>", self._grid_double_click)
-        self.grid_canvas.bind("<Button-3>", self._grid_context_menu)
+        platform_support.bind_context_menu(
+            self.grid_canvas, self._grid_context_menu
+        )
         self.grid_canvas.bind("<Return>", lambda _e: self._play_selected())
         self.grid_canvas.bind("<Control-a>", self._select_all_event)
         self.grid_canvas.bind("<Control-A>", self._select_all_event)
+        if platform_support.IS_MAC:
+            self.grid_canvas.bind("<Command-a>", self._select_all_event)
+            self.grid_canvas.bind("<Command-A>", self._select_all_event)
         self.grid_canvas.bind("<Left>", lambda e: self._move_grid_selection(-1, e))
         self.grid_canvas.bind("<Right>", lambda e: self._move_grid_selection(1, e))
         self.grid_canvas.bind("<Up>", lambda e: self._move_grid_selection(-2, e))
@@ -1776,8 +1789,9 @@ class LibraryView(ttk.Frame):
             pass
 
     # ------------------------------------------------------------------ selection
-    _SHIFT_MASK = 0x0001
-    _CONTROL_MASK = 0x0004
+    _SHIFT_MASK = platform_support.SHIFT_MASK
+    # Command on macOS, Control on Windows/Linux.
+    _CONTROL_MASK = platform_support.TOGGLE_MASK
 
     def _visible_ids(self) -> set[int]:
         return {
@@ -2371,7 +2385,7 @@ class LibraryView(ttk.Frame):
                 command=lambda: self.app.edit_metadata(track),
             )
             menu.add_separator()
-            menu.add_command(label="Show in File Explorer",
+            menu.add_command(label=platform_support.REVEAL_LABEL,
                              command=lambda: self.app.reveal_path(track["path"]))
         menu.add_separator()
         if multiple:

@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from . import config, theme, win_theme
+from . import config, icons, theme, win_theme
 from .ui_controls import RoundButton, install_entry_arrow_navigation
 
 
@@ -52,11 +52,7 @@ class _StringDialog(tk.Toplevel):
         self.entry.select_range(0, "end")
 
     def _apply_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.iconbitmap(default=str(config.LOGO_ICO))
-            except tk.TclError:
-                pass
+        icons.apply_window_icon(self)
 
     def _apply_native_theme(self) -> None:
         try:
@@ -186,11 +182,7 @@ class ListDialog(tk.Toplevel):
         self.tree.focus_set()
 
     def _apply_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.iconbitmap(default=str(config.LOGO_ICO))
-            except tk.TclError:
-                pass
+        icons.apply_window_icon(self)
 
     def _apply_native_theme(self) -> None:
         try:

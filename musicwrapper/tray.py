@@ -7,6 +7,7 @@ events there and handle them on the Tk main loop.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -33,6 +34,11 @@ class TrayIcon:
     # ------------------------------------------------------------------ support
     @staticmethod
     def available() -> bool:
+        # pystray's macOS backend needs an NSApplication run loop on the main
+        # thread; MusicWrapper runs Tk there and hosts the tray on a worker
+        # thread, so disable the tray instead of risking a crash.
+        if sys.platform == "darwin":
+            return False
         try:
             import pystray  # noqa: F401
             from PIL import Image  # noqa: F401

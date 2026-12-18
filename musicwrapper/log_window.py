@@ -8,7 +8,7 @@ from collections import deque
 from tkinter import ttk
 from typing import Any
 
-from . import config, theme, win_theme
+from . import config, icons, theme, win_theme
 from .ui_controls import RoundButton
 from .windows import center_geometry
 
@@ -124,11 +124,7 @@ class LogWindow(tk.Toplevel):
 
     # ------------------------------------------------------------------ layout
     def _apply_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.iconbitmap(default=str(config.LOGO_ICO))
-            except tk.TclError:
-                pass
+        icons.apply_window_icon(self)
 
     def _apply_native_theme(self, _event=None) -> None:
         try:
@@ -289,7 +285,15 @@ class LogWindow(tk.Toplevel):
         except Exception:
             try:
                 import os
-                os.startfile(path)  # type: ignore[attr-defined]
+                import subprocess
+                import sys
+
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", path])
+                elif os.name == "nt":
+                    os.startfile(path)  # type: ignore[attr-defined]
+                else:
+                    subprocess.Popen(["xdg-open", path])
             except Exception:
                 self.app.toast("The log file is not available yet.")
 

@@ -9,10 +9,14 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
-from ctypes import wintypes
 from typing import Any, Callable
 
 from . import config, icons
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:  # pragma: no cover - Windows API types are not available elsewhere
+    wintypes = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -32,15 +36,19 @@ _CLSID_TASKBAR_LIST = "{56FDF344-FD6D-11D0-958A-006097C9A090}"
 _IID_TASKBAR_LIST3 = "{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}"
 
 
-class THUMBBUTTON(ctypes.Structure):
-    _fields_ = [
-        ("dwMask", wintypes.DWORD),
-        ("iId", wintypes.UINT),
-        ("iBitmap", wintypes.UINT),
-        ("hIcon", wintypes.HICON),
-        ("szTip", wintypes.WCHAR * 260),
-        ("dwFlags", wintypes.DWORD),
-    ]
+if wintypes is not None:
+    class THUMBBUTTON(ctypes.Structure):
+        _fields_ = [
+            ("dwMask", wintypes.DWORD),
+            ("iId", wintypes.UINT),
+            ("iBitmap", wintypes.UINT),
+            ("hIcon", wintypes.HICON),
+            ("szTip", wintypes.WCHAR * 260),
+            ("dwFlags", wintypes.DWORD),
+        ]
+else:  # pragma: no cover - placeholder so the module imports on macOS
+    class THUMBBUTTON:  # type: ignore[no-redef]
+        pass
 
 
 def _taskbar_interface() -> Any:
@@ -366,12 +374,15 @@ class ThumbarButtons:
         self._added = False
 
 
-_SUBCLASSPROC = ctypes.WINFUNCTYPE(
-    ctypes.c_ssize_t,
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-    ctypes.c_size_t,
-    ctypes.c_size_t,
-)
+if os.name == "nt" and wintypes is not None:
+    _SUBCLASSPROC = ctypes.WINFUNCTYPE(
+        ctypes.c_ssize_t,
+        wintypes.HWND,
+        wintypes.UINT,
+        wintypes.WPARAM,
+        wintypes.LPARAM,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+    )
+else:  # pragma: no cover - Windows only
+    _SUBCLASSPROC = None  # type: ignore[assignment]

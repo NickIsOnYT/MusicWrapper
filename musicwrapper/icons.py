@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections import OrderedDict
 import tkinter as tk
 
@@ -215,3 +216,33 @@ def nav_photo(master: tk.Misc, name: str, size: int = 18,
               active: bool = False) -> ImageTk.PhotoImage:
     color = theme.ICON_ACTIVE if active else theme.ICON
     return photo(master, name, size, color)
+
+
+def apply_window_icon(window: tk.Misc, default: bool = False) -> ImageTk.PhotoImage | None:
+    """Set the window icon using the native method for the platform.
+
+    Windows uses the bundled .ico via ``iconbitmap``.  macOS Tk ignores
+    ``iconbitmap`` for .ico files, so the PNG logo is loaded with Pillow and
+    applied through ``iconphoto``; the same fallback keeps other platforms
+    working without an icon.
+    """
+    from . import config
+
+    if os.name == "nt" and config.LOGO_ICO.exists():
+        try:
+            window.iconbitmap(default=str(config.LOGO_ICO))
+            return None
+        except tk.TclError:
+            pass
+    if config.LOGO_PNG.exists():
+        try:
+            with Image.open(config.LOGO_PNG) as source:
+                image = source.convert("RGBA")
+                image.thumbnail((128, 128), Image.LANCZOS)
+            photo = ImageTk.PhotoImage(image, master=window)
+            window._window_icon_photo = photo  # type: ignore[attr-defined]
+            window.iconphoto(bool(default), photo)
+            return photo
+        except Exception:
+            pass
+    return None

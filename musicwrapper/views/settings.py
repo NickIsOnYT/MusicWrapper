@@ -7,8 +7,8 @@ from datetime import datetime
 from tkinter import ttk
 from typing import Any
 
-from .. import (config, icons, media_keys, single_instance, theme,
-                visualizer_config, wrapped_config)
+from .. import (audio_spectrum, config, icons, media_keys, platform_support,
+                single_instance, theme, visualizer_config, wrapped_config)
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
 from ..ui_controls import RoundButton, ScrollFrame
@@ -274,7 +274,9 @@ class SettingsView(ttk.Frame):
         )
         self.accent_box.pack(side="left")
         self.accent_box.bind("<Button-1>", lambda _event: self._open_accent_picker())
-        self.accent_box.bind("<Button-3>", lambda _event: self._reset_accent_color())
+        platform_support.bind_context_menu(
+            self.accent_box, lambda _event: self._reset_accent_color()
+        )
         self.accent_label = ttk.Label(
             accent_row, text=theme.ACCENT_COLOR.upper(), style="CardMuted.TLabel",
             font=theme.mono(9),
@@ -359,7 +361,9 @@ class SettingsView(ttk.Frame):
         )
         self.button_box.pack(side="left")
         self.button_box.bind("<Button-1>", lambda _event: self._open_button_picker())
-        self.button_box.bind("<Button-3>", lambda _event: self._reset_button_color())
+        platform_support.bind_context_menu(
+            self.button_box, lambda _event: self._reset_button_color()
+        )
         self.button_label = ttk.Label(
             button_row,
             text=theme.ACCENT_BUTTON.upper(),
@@ -400,7 +404,9 @@ class SettingsView(ttk.Frame):
             taskbar_check.state(["disabled"])
             ttk.Label(
                 window,
-                text="Requires Windows and the comtypes package.",
+                text=("Taskbar preview controls are only available on Windows."
+                      if platform_support.IS_MAC
+                      else "Requires Windows and the comtypes package."),
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
@@ -421,7 +427,7 @@ class SettingsView(ttk.Frame):
             single_check.state(["disabled"])
             ttk.Label(
                 window,
-                text="Single-instance startup requires Windows.",
+                text="Single-instance startup is not available on this platform.",
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
@@ -454,8 +460,11 @@ class SettingsView(ttk.Frame):
             check.state(["disabled"])
             minimize_check.state(["disabled"])
             ttk.Label(
-                tray, text="The system tray needs the pystray package. "
-                           "Install it with: pip install pystray",
+                tray,
+                text=("System tray integration is not available on macOS."
+                      if platform_support.IS_MAC
+                      else "The system tray needs the pystray package. "
+                           "Install it with: pip install pystray"),
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
@@ -641,7 +650,10 @@ class SettingsView(ttk.Frame):
         else:
             check.state(["disabled"])
             ttk.Label(
-                keys, text="Media-key control requires Windows.",
+                keys,
+                text=("Media-key control is not available on macOS."
+                      if platform_support.IS_MAC
+                      else "Media-key control requires Windows."),
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
 
@@ -666,6 +678,13 @@ class SettingsView(ttk.Frame):
             text="Use the fullscreen player's top-right button to show or hide it.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 10))
+        if not audio_spectrum.available():
+            ttk.Label(
+                visualizer,
+                text=("Live audio spectrum capture is not available on macOS; "
+                      "the visualizer stays at rest."),
+                style="CardMuted.TLabel", wraplength=560, justify="left",
+            ).pack(anchor="w", pady=(0, 8))
 
         viz_options = ttk.Frame(visualizer, style="Card.TFrame")
         viz_options.pack(fill="x", padx=(22, 0))

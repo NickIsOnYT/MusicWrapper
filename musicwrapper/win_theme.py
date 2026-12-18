@@ -3,7 +3,7 @@
 The standard Tk title bar and menu bar are drawn by Windows, so their colours
 cannot be changed with ttk styles.  These helpers apply the supported DWM and
 uxtheme preferences instead.  Everything is best-effort and silently ignored on
-non-Windows systems or older Windows builds.
+non-Windows systems (including macOS) or older Windows builds.
 """
 from __future__ import annotations
 

@@ -1,8 +1,9 @@
 """In-window menu bar that follows the light/dark palette.
 
-Windows draws native Tk menus itself, so their colours cannot be themed with
-ttk styles.  This bar uses plain Tk widgets and a themed popup instead, which
-means it switches to the dark palette with the rest of the window.
+Native Tk menus are drawn by the window manager/OS, so their colours cannot be
+themed with ttk styles.  This bar uses plain Tk widgets and a themed popup
+instead, which means it switches to the dark palette with the rest of the
+window on every platform.
 """
 from __future__ import annotations
 

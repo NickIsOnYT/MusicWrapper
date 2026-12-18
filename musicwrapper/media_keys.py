@@ -15,8 +15,12 @@ import ctypes
 import logging
 import os
 import threading
-from ctypes import wintypes
 from typing import Callable
+
+if os.name == "nt":
+    from ctypes import wintypes
+else:  # pragma: no cover - Windows API types are not available elsewhere
+    wintypes = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +51,11 @@ _LABELS = {
 
 
 def available() -> bool:
-    """Return whether global media keys can be registered on this system."""
+    """Return whether global media keys can be registered on this system.
+
+    The current implementation uses Windows global hotkeys; macOS relies on
+    the player window's own controls and returns False here.
+    """
     return os.name == "nt"
 
 
@@ -111,6 +119,9 @@ class MediaKeyListener:
 
     # ------------------------------------------------------------------ worker
     def _run(self) -> None:
+        if os.name != "nt" or wintypes is None:
+            self._ready.set()
+            return
         try:
             user32 = ctypes.WinDLL("user32", use_last_error=True)
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

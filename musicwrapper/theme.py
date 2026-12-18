@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
 from pathlib import Path
 import tkinter as tk
 from tkinter import font as tkfont
@@ -140,11 +141,20 @@ MODE = "light"
 for _key, _value in LIGHT.items():
     globals()[_key] = _value
 
-FAMILY = "Segoe UI"
-DISPLAY = "Segoe UI"
-MONO = "Consolas"
-ORIGINAL_FAMILY = "Segoe UI"
-ORIGINAL_DISPLAY = "Segoe UI"
+if sys.platform == "darwin":
+    _DEFAULT_FAMILY, _DEFAULT_DISPLAY = "Helvetica Neue", "Helvetica Neue"
+    _DEFAULT_MONO = "Menlo"
+elif os.name == "nt":
+    _DEFAULT_FAMILY = _DEFAULT_DISPLAY = "Segoe UI"
+    _DEFAULT_MONO = "Consolas"
+else:
+    _DEFAULT_FAMILY = _DEFAULT_DISPLAY = "DejaVu Sans"
+    _DEFAULT_MONO = "DejaVu Sans Mono"
+FAMILY = _DEFAULT_FAMILY
+DISPLAY = _DEFAULT_DISPLAY
+MONO = _DEFAULT_MONO
+ORIGINAL_FAMILY = _DEFAULT_FAMILY
+ORIGINAL_DISPLAY = _DEFAULT_DISPLAY
 FONT_CHOICE = "atkinson"
 _BUNDLED_FONT_FAMILY = "Atkinson Hyperlegible Next"
 _BUNDLED_FONT_DIR = Path(__file__).resolve().parent.parent / "Assets" / "Fonts"
@@ -164,32 +174,83 @@ _BUILTIN_FONTS = {
 _BUNDLED_FAMILY_NAMES = set(_BUILTIN_FONTS.values())
 
 
-def _register_font_file(font_path: Path) -> bool:
-    """Register one TTF/OTF privately on Windows, without system installation."""
-    resolved = str(font_path.resolve())
-    if resolved in _REGISTERED_FONT_PATHS:
-        return True
-    if os.name != "nt":
-        return False
+def _register_font_file_windows(resolved: str) -> bool:
     try:
         gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
         add_font = gdi32.AddFontResourceExW
         add_font.argtypes = (ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p)
         add_font.restype = ctypes.c_int
-        if add_font(resolved, 0x10, None):
-            _REGISTERED_FONT_PATHS.add(resolved)
-            return True
+        return bool(add_font(resolved, 0x10, None))
     except (AttributeError, OSError):
-        pass
-    return False
+        return False
+
+
+def _register_font_file_macos(resolved: str) -> bool:
+    """Register one TTF/OTF privately with CoreText for this process."""
+    try:
+        cf = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        ct = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreText.framework/CoreText"
+        )
+        create_url = cf.CFURLCreateFromFileSystemRepresentation
+        create_url.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_ubyte,
+        ]
+        create_url.restype = ctypes.c_void_p
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.restype = None
+        register = ct.CTFontManagerRegisterFontsForURL
+        register.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        register.restype = ctypes.c_ubyte
+
+        path_bytes = os.fsencode(resolved)
+        url = create_url(None, path_bytes, len(path_bytes), 0)
+        if not url:
+            return False
+        error = ctypes.c_void_p()
+        try:
+            # kCTFontManagerScopeProcess = 4 keeps the font private to the app.
+            if not register(url, 4, ctypes.byref(error)):
+                return False
+        finally:
+            if error.value:
+                cf.CFRelease(error)
+            cf.CFRelease(url)
+        return True
+    except Exception:
+        return False
+
+
+def _register_font_file(font_path: Path) -> bool:
+    """Register one TTF/OTF privately, without system installation."""
+    resolved = str(font_path.resolve())
+    if resolved in _REGISTERED_FONT_PATHS:
+        return True
+    if os.name == "nt":
+        registered = _register_font_file_windows(resolved)
+    elif sys.platform == "darwin":
+        registered = _register_font_file_macos(resolved)
+    else:
+        registered = False
+    if registered:
+        _REGISTERED_FONT_PATHS.add(resolved)
+    return registered
+
+
+def _private_fonts_supported() -> bool:
+    return os.name == "nt" or sys.platform == "darwin"
 
 
 def _register_bundled_fonts() -> bool:
-    """Register bundled font files privately on Windows."""
+    """Register bundled font files privately for the app process."""
     global _PRIVATE_FONTS_REGISTERED
     if _PRIVATE_FONTS_REGISTERED:
         return True
-    if os.name != "nt":
+    if not _private_fonts_supported():
         return False
     files = [
         path for path in _BUNDLED_FONT_DIR.rglob("*")
@@ -214,7 +275,7 @@ def refresh_font_catalog(root: tk.Misc) -> tuple[tuple[str, str, str], ...]:
     global CUSTOM_FONT_FAMILIES, SYSTEM_FONT_FAMILIES, EXTRA_FONT_OPTIONS
     config.CUSTOM_FONT_DIR.mkdir(parents=True, exist_ok=True)
     imported: set[str] = set()
-    if os.name == "nt":
+    if _private_fonts_supported():
         for path in sorted(config.CUSTOM_FONT_DIR.iterdir(), key=lambda p: p.name.casefold()):
             if not path.is_file() or path.suffix.lower() not in {".ttf", ".otf", ".ttc"}:
                 continue
@@ -255,15 +316,37 @@ def init(
         if path.is_file() and path.suffix.lower() in {".ttf", ".otf", ".ttc"}:
             _register_font_file(path)
     families = set(tkfont.families(root))
-    for name in ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans"):
+    if sys.platform == "darwin":
+        family_candidates = (
+            "SF Pro Text", "SF Pro", ".AppleSystemUIFont",
+            "Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans",
+        )
+        display_candidates = (
+            "SF Pro Display", "SF Pro Text", "SF Pro",
+            ".AppleSystemUIFont", "Helvetica Neue", ORIGINAL_FAMILY,
+            "Helvetica", "Arial", "DejaVu Sans",
+        )
+        mono_candidates = (
+            "SF Mono", "Menlo", "Monaco", "Courier New", "DejaVu Sans Mono",
+        )
+    else:
+        family_candidates = ("Segoe UI", "Tahoma", "Arial", "DejaVu Sans")
+        display_candidates = (
+            "Segoe UI Semibold", ORIGINAL_FAMILY, "Tahoma", "Arial",
+            "DejaVu Sans",
+        )
+        mono_candidates = (
+            "Consolas", "Cascadia Mono", "Courier New", "DejaVu Sans Mono",
+        )
+    for name in family_candidates:
         if name in families:
             ORIGINAL_FAMILY = name
             break
-    for name in ("Segoe UI Semibold", ORIGINAL_FAMILY, "Tahoma", "Arial", "DejaVu Sans"):
+    for name in display_candidates:
         if name in families:
             ORIGINAL_DISPLAY = name
             break
-    for name in ("Consolas", "Cascadia Mono", "Courier New", "DejaVu Sans Mono"):
+    for name in mono_candidates:
         if name in families:
             MONO = name
             break

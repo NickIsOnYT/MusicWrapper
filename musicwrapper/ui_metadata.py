@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageOps, ImageTk
 
-from . import artwork, config, theme, win_theme
+from . import artwork, icons, config, theme, win_theme
 from .ui_controls import RoundButton
 
 SaveCallback = Callable[[dict[str, Any], bytes | None, bool], str | None]
@@ -76,11 +76,7 @@ class MetadataDialog(tk.Toplevel):
 
     # ------------------------------------------------------------------ layout
     def _apply_icon(self) -> None:
-        if config.LOGO_ICO.exists():
-            try:
-                self.iconbitmap(default=str(config.LOGO_ICO))
-            except tk.TclError:
-                pass
+        icons.apply_window_icon(self)
 
     def _apply_native_theme(self) -> None:
         try:
