@@ -6,7 +6,7 @@ from tkinter import messagebox, ttk
 from typing import Any, Callable
 
 from . import config, theme, win_theme
-from .ui_controls import RoundButton
+from .ui_controls import RoundButton, install_entry_arrow_navigation
 
 
 def ask_confirm(parent: tk.Misc, title: str, message: str,
@@ -20,6 +20,7 @@ class _StringDialog(tk.Toplevel):
     def __init__(self, master: tk.Misc, title: str, message: str,
                  initial: str = "", confirm_text: str = "Save"):
         super().__init__(master)
+        install_entry_arrow_navigation(self)
         self.result: str | None = None
         self.withdraw()
         self.title(title)

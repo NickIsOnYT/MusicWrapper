@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,13 +25,15 @@ _FONT_FILES = {
     "semibold": ("AtkinsonHyperlegibleNext-SemiBold.ttf", "seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"),
     "bold": ("AtkinsonHyperlegibleNext-Bold.ttf", "segoeuib.ttf", "arialbd.ttf"),
 }
-_FONT_CACHE: dict[tuple[int, str], ImageFont.FreeTypeFont] = {}
+_FONT_CACHE: OrderedDict[tuple[int, str], ImageFont.FreeTypeFont] = OrderedDict()
+_FONT_CACHE_LIMIT = 64
 
 
 def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     key = (size, weight)
     cached = _FONT_CACHE.get(key)
     if cached is not None:
+        _FONT_CACHE.move_to_end(key)
         return cached
     for directory in (_FONT_DIR, _SYSTEM_FONT_DIR):
         for name in _FONT_FILES.get(weight, _FONT_FILES["regular"]):
@@ -40,6 +43,9 @@ def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
             try:
                 font = ImageFont.truetype(str(path), size)
                 _FONT_CACHE[key] = font
+                _FONT_CACHE.move_to_end(key)
+                while len(_FONT_CACHE) > _FONT_CACHE_LIMIT:
+                    _FONT_CACHE.popitem(last=False)
                 return font
             except OSError:
                 pass
@@ -48,6 +54,9 @@ def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     except OSError:
         font = ImageFont.load_default(size=size)
     _FONT_CACHE[key] = font
+    _FONT_CACHE.move_to_end(key)
+    while len(_FONT_CACHE) > _FONT_CACHE_LIMIT:
+        _FONT_CACHE.popitem(last=False)
     return font
 
 

@@ -19,7 +19,7 @@ from .db import Database, summarise_tracks
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .tray import TrayIcon
-from .ui_controls import Toast
+from .ui_controls import Toast, install_entry_arrow_navigation
 from .ui_dialogs import ask_confirm, ask_string
 from .ui_menu import MenuBar
 from .ui_metadata import MetadataDialog
@@ -114,6 +114,11 @@ class MusicWrapperApp:
         self._tick_after: str | None = None
         self._theme_after: str | None = None
         self._native_theme_after: str | None = None
+        self._sidebar_restore_after: str | None = None
+        self._sidebar_width_pending: int | None = None
+        self._sidebar_restore_attempts = 0
+        self._sidebar_saved_width: int | None = None
+        self._misc_afters: set[str] = set()
         self._pending_toast: tuple[str, int] | None = None
         self._wrapped_popup_after: str | None = None
         self.settings_window: SettingsWindow | None = None
@@ -165,11 +170,36 @@ class MusicWrapperApp:
         self._wrapped_popup_after = self.root.after(4000, self._check_wrapped_popup)
         # Re-apply once the window is actually mapped; some Windows versions
         # ignore DWM attributes set before the first show.
-        self.root.after(120, self._apply_native_window_theme)
-        self.root.after(250, self._restore_log_window)
-        self.root.after(200, self._init_thumbar)
-        self.root.after(200, self._start_tray_if_enabled)
-        self.root.after(500, self._scan_on_startup)
+        self._schedule_misc_after(120, self._apply_native_window_theme)
+        self._schedule_misc_after(250, self._restore_log_window)
+        self._schedule_misc_after(200, self._init_thumbar)
+        self._schedule_misc_after(200, self._start_tray_if_enabled)
+        self._schedule_misc_after(500, self._scan_on_startup)
+
+    def _schedule_misc_after(self, delay: int, callback,
+                             *, idle: bool = False) -> str | None:
+        """Schedule a one-shot UI callback that is cancelled on shutdown."""
+        if self._closing:
+            return None
+        holder: dict[str, str] = {}
+
+        def run() -> None:
+            after_id = holder.get("id")
+            if after_id is not None:
+                self._misc_afters.discard(after_id)
+            if not self._closing:
+                callback()
+
+        try:
+            if idle:
+                after_id = self.root.after_idle(run)
+            else:
+                after_id = self.root.after(max(0, int(delay)), run)
+        except tk.TclError:
+            return None
+        holder["id"] = after_id
+        self._misc_afters.add(after_id)
+        return after_id
 
     def _scan_on_startup(self) -> None:
         if self._closing:
@@ -277,7 +307,7 @@ class MusicWrapperApp:
         if not self._minimize_to_tray_enabled():
             return
         # The window state settles a moment after the Unmap event.
-        self.root.after(60, self._maybe_hide_minimized)
+        self._schedule_misc_after(60, self._maybe_hide_minimized)
 
     def _on_root_map(self, event) -> None:
         if event.widget is not self.root:
@@ -288,7 +318,7 @@ class MusicWrapperApp:
         if self._root_last_state == "zoomed":
             # Let Tk finish restoring first, then make sure the maximized state
             # actually took effect.
-            self.root.after_idle(self._restore_maximized_state)
+            self._schedule_misc_after(0, self._restore_maximized_state, idle=True)
 
     def _restore_maximized_state(self) -> None:
         if self._closing or self._hidden_to_tray:
@@ -447,8 +477,18 @@ class MusicWrapperApp:
             initial_width = int(self.db.get_setting("sidebar_width", "220") or "220")
         except (TypeError, ValueError):
             initial_width = 220
-        outer.bind("<ButtonRelease-1>", self._save_sidebar_width, add="+")
-        self.root.after(150, lambda: self._restore_sidebar_width(initial_width))
+        self._sidebar_saved_width = initial_width
+        self._sidebar_width_pending = initial_width
+        self._sidebar_restore_attempts = 0
+        if self._sidebar_restore_after is not None:
+            try:
+                self.root.after_cancel(self._sidebar_restore_after)
+            except tk.TclError:
+                pass
+            self._sidebar_restore_after = None
+        outer.bind("<Configure>", self._on_main_panes_configure, add="+")
+        self.root.bind("<ButtonRelease-1>", self._save_sidebar_width, add="+")
+        self._schedule_sidebar_restore(0)
         self.sidebar.set_favorites_enabled(self.favorites_enabled)
 
         self.player_bar = PlayerBar(self.stage, self)
@@ -458,6 +498,7 @@ class MusicWrapperApp:
         self.toast_widget = Toast(self.root, bottom_offset=116)
 
     def _bind_keys(self) -> None:
+        install_entry_arrow_navigation(self.root)
         self.root.bind("<space>", self._key_space)
         self.root.bind("<Control-o>", lambda _e: self.add_folder_dialog())
         self.root.bind("<Control-f>", lambda _e: self.focus_search())
@@ -1118,6 +1159,8 @@ class MusicWrapperApp:
         sort_key = self.library_view._sort_key
         ascending = self.library_view._ascending
         selected_id = self.library_view._selected_id
+        selected_ids = set(self.library_view._selected_ids)
+        selection_anchor = self.library_view._selection_anchor_id
         scan_text = None
         if self.scanning:
             try:
@@ -1160,7 +1203,11 @@ class MusicWrapperApp:
 
         self.library_view._sort_key = sort_key
         self.library_view._ascending = ascending
+        if selected_id is not None and not selected_ids:
+            selected_ids.add(selected_id)
+        self.library_view._selected_ids = selected_ids
         self.library_view._selected_id = selected_id
+        self.library_view._selection_anchor_id = selection_anchor
         self.library_view._sync_sort_controls()
         if search:
             self.library_view.set_search_text(search)
@@ -1217,7 +1264,7 @@ class MusicWrapperApp:
         self._native_theme_after = None
         self._apply_native_window_theme()
         if not self._closing:
-            self.root.after(220, self._apply_native_window_theme)
+            self._schedule_misc_after(220, self._apply_native_window_theme)
 
     def _apply_player_state(self) -> None:
         screen = self._screen()
@@ -1330,23 +1377,73 @@ class MusicWrapperApp:
         self.sidebar.set_mode(mode)
         self.library_view.refresh(preserve_scroll=False)
 
-    def _restore_sidebar_width(self, width: int) -> None:
+    def _schedule_sidebar_restore(self, delay: int = 0) -> None:
+        if self._closing or self._sidebar_width_pending is None:
+            return
+        if self._sidebar_restore_after is not None:
+            return
         try:
-            pane_width = self._main_panes.winfo_width()
-            if self._main_panes.winfo_exists() and pane_width > 500:
-                self._main_panes.sashpos(
+            self._sidebar_restore_after = self.root.after(
+                max(0, int(delay)), self._apply_sidebar_restore
+            )
+        except tk.TclError:
+            self._sidebar_restore_after = None
+
+    def _on_main_panes_configure(self, event) -> None:
+        panes = getattr(self, "_main_panes", None)
+        if panes is not None and event.widget is not panes:
+            return
+        if self._sidebar_width_pending is not None:
+            self._apply_sidebar_restore()
+
+    def _apply_sidebar_restore(self) -> None:
+        self._sidebar_restore_after = None
+        width = self._sidebar_width_pending
+        if self._closing or width is None:
+            return
+        panes = getattr(self, "_main_panes", None)
+        if panes is None:
+            return
+        try:
+            if not panes.winfo_exists():
+                return
+            pane_width = panes.winfo_width()
+            if pane_width > 500:
+                panes.sashpos(
                     0, max(150, min(int(width), pane_width - 420))
                 )
+                self._sidebar_width_pending = None
+                self._sidebar_restore_attempts = 0
+                return
         except (tk.TclError, ValueError):
             pass
+        self._sidebar_restore_attempts += 1
+        if self._sidebar_restore_attempts < 80:
+            self._schedule_sidebar_restore(75)
+
+    def _restore_sidebar_width(self, width: int) -> None:
+        """Restore the saved sidebar width once the paned window is laid out."""
+        self._sidebar_width_pending = int(width)
+        self._sidebar_restore_attempts = 0
+        self._apply_sidebar_restore()
 
     def _save_sidebar_width(self, _event=None) -> None:
+        panes = getattr(self, "_main_panes", None)
+        if panes is None:
+            return
         try:
-            width = int(self._main_panes.sashpos(0))
-            if width >= 150:
-                self.db.set_setting("sidebar_width", str(width))
+            if not panes.winfo_exists():
+                return
+            width = int(panes.sashpos(0))
         except (tk.TclError, ValueError):
-            pass
+            return
+        if width < 150 or width == self._sidebar_saved_width:
+            return
+        self._sidebar_saved_width = width
+        try:
+            self.db.set_setting("sidebar_width", str(width))
+        except Exception:
+            log.exception("Could not save the sidebar width")
 
     def toggle_favorite(self, kind: str, value: Any) -> None:
         if not self.favorites_enabled:
@@ -1358,6 +1455,26 @@ class MusicWrapperApp:
         else:
             self.db.add_favorite(kind, value)
         self.refresh_sidebar()
+
+    def set_tracks_favorite(self, track_ids: list[int], favorite: bool) -> None:
+        """Add or remove several library songs from favourites in one go."""
+        if not self.favorites_enabled:
+            return
+        changed = False
+        for value in track_ids:
+            try:
+                track_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            is_favorite = self.db.is_favorite("song", track_id)
+            if favorite and not is_favorite:
+                self.db.add_favorite("song", track_id)
+                changed = True
+            elif not favorite and is_favorite:
+                self.db.remove_favorite("song", track_id)
+                changed = True
+        if changed:
+            self.refresh_sidebar()
 
     def set_favorites_enabled(self, enabled: bool) -> None:
         self.favorites_enabled = bool(enabled)
@@ -1813,10 +1930,61 @@ class MusicWrapperApp:
             )
         self.db.remove_track(track_id)
         self.wav_meta.remove(track_id)
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
         self.toast(f"Removed \u201c{title}\u201d from your library.")
+
+    def remove_tracks(self, tracks: list[dict[str, Any]]) -> None:
+        """Remove several selected songs from the library after confirmation."""
+        unique: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for track in tracks:
+            if not track or track.get("id") is None:
+                continue
+            try:
+                track_id = int(track["id"])
+            except (TypeError, ValueError):
+                continue
+            if track_id not in seen:
+                seen.add(track_id)
+                unique.append(track)
+        if not unique:
+            return
+        if len(unique) == 1:
+            self.remove_track(unique[0])
+            return
+        confirmed = ask_confirm(
+            self.root, "Remove from library",
+            f"Remove {len(unique):,} songs from your library?\n\n"
+            "Their listening history will be removed too. "
+            "The audio files on disk are not deleted.",
+            confirm_text="Remove",
+        )
+        if not confirmed:
+            return
+        ids = {int(track["id"]) for track in unique}
+        if self.player is not None and self.player.current:
+            try:
+                current_id = int(self.player.current.get("id"))
+            except (TypeError, ValueError):
+                current_id = None
+            if current_id in ids:
+                self.player.stop()
+        for track in unique:
+            track_id = int(track["id"])
+            path = str(track.get("path") or "")
+            if path:
+                self.db.hide_track(
+                    path, track.get("title") or "", track.get("artist") or "",
+                    track.get("size"), track.get("mtime"),
+                )
+            self.db.remove_track(track_id)
+            self.wav_meta.remove(track_id)
+        self.library_view.refresh(preserve_scroll=True)
+        self.refresh_sidebar()
+        self.mark_wrapped_dirty()
+        self.toast(f"Removed {len(unique):,} songs from your library.")
 
     def reveal_path(self, path: str) -> None:
         norm = os.path.normpath(path)
@@ -2345,23 +2513,42 @@ class MusicWrapperApp:
     def _tick(self) -> None:
         if self._closing:
             return
-        self._poll_tray_events()
-        self._poll_instance_events()
-        self._poll_media_events()
-        if self._closing:
-            return
-        if self.player is not None:
-            self.player.tick()
-            self.player_bar.set_track(self.player.current)
-            self.player_bar.set_playing(self.player.playing)
-            position, length = self.player.get_position()
-            self.player_bar.update_progress(position, length)
-            screen = self._screen()
-            if screen is not None:
-                screen.set_track(self.player.current)
-                screen.set_playing(self.player.playing)
-                screen.update_progress(position, length)
-        self._tick_after = self.root.after(400, self._tick)
+        try:
+            for poll in (
+                self._poll_tray_events,
+                self._poll_instance_events,
+                self._poll_media_events,
+            ):
+                try:
+                    poll()
+                except Exception:
+                    log.exception("Could not handle pending application events")
+            if self._closing:
+                return
+            player = self.player
+            if player is not None:
+                try:
+                    player.tick()
+                except Exception:
+                    log.exception("Could not tick playback state")
+                try:
+                    self.player_bar.set_track(player.current)
+                    self.player_bar.set_playing(player.playing)
+                    position, length = player.get_position()
+                    self.player_bar.update_progress(position, length)
+                    screen = self._screen()
+                    if screen is not None:
+                        screen.set_track(player.current)
+                        screen.set_playing(player.playing)
+                        screen.update_progress(position, length)
+                except Exception:
+                    log.exception("Could not update playback controls")
+        finally:
+            if not self._closing:
+                try:
+                    self._tick_after = self.root.after(400, self._tick)
+                except tk.TclError:
+                    self._tick_after = None
 
     # ------------------------------------------------------------------ notifications
     def _check_wrapped_popup(self) -> None:
@@ -2537,17 +2724,20 @@ class MusicWrapperApp:
                 event = self._tray_events.get_nowait()
             except queue.Empty:
                 return
-            if event == "show":
-                self._activate_window()
-            elif event == "quit":
-                self.close()
-                return
-            elif event == "previous":
-                self._transport_previous()
-            elif event == "toggle":
-                self._toggle_playback()
-            elif event == "next":
-                self._transport_next()
+            try:
+                if event == "show":
+                    self._activate_window()
+                elif event == "quit":
+                    self.close()
+                    return
+                elif event == "previous":
+                    self._transport_previous()
+                elif event == "toggle":
+                    self._toggle_playback()
+                elif event == "next":
+                    self._transport_next()
+            except Exception:
+                log.exception("Could not handle tray event %r", event)
 
     def _poll_instance_events(self) -> None:
         while True:
@@ -2564,15 +2754,18 @@ class MusicWrapperApp:
                 event = self._media_events.get_nowait()
             except queue.Empty:
                 return
-            if event == "toggle":
-                self._toggle_playback()
-            elif event == "next":
-                self._transport_next()
-            elif event == "previous":
-                self._transport_previous()
-            elif event == "stop":
-                if self.player is not None:
-                    self.player.stop()
+            try:
+                if event == "toggle":
+                    self._toggle_playback()
+                elif event == "next":
+                    self._transport_next()
+                elif event == "previous":
+                    self._transport_previous()
+                elif event == "stop":
+                    if self.player is not None:
+                        self.player.stop()
+            except Exception:
+                log.exception("Could not handle media-key command %r", event)
 
     def _activate_window(self) -> None:
         """Bring the running app to the front after a second launch."""
@@ -2586,7 +2779,7 @@ class MusicWrapperApp:
             # Briefly pin the window so Windows does not reject the foreground
             # request from a process that did not receive the last click.
             self.root.attributes("-topmost", True)
-            self.root.after(150, self._drop_topmost)
+            self._schedule_misc_after(150, self._drop_topmost)
         except tk.TclError:
             pass
 
@@ -2622,12 +2815,23 @@ class MusicWrapperApp:
             self._thumbar.stop()
             self._thumbar = None
         self._tray_hidden_windows = []
-        for after_id in (self._wrapped_popup_after, self._tick_after):
+        self._save_sidebar_width()
+        for after_id in (
+            self._wrapped_popup_after, self._tick_after,
+            self._sidebar_restore_after, self._scan_after,
+            self._theme_after, self._native_theme_after,
+            *tuple(self._misc_afters),
+        ):
             if after_id is not None:
                 try:
                     self.root.after_cancel(after_id)
                 except tk.TclError:
                     pass
+        self._misc_afters.clear()
+        self._sidebar_restore_after = None
+        self._scan_after = None
+        self._theme_after = None
+        self._native_theme_after = None
         try:
             geometry = self._normal_geometry or self.root.geometry()
             self.db.set_setting("geometry", geometry)

@@ -126,6 +126,10 @@ class Player:
         self._session_active = False
         self._end_handled = False
         self._history: list[int] = []
+        # Upcoming indices for the current shuffle cycle.  A shuffled bag
+        # plays every queued track once before any track can repeat, instead
+        # of picking independently and often replaying the same song.
+        self._shuffle_bag: list[int] = []
         self._last_persist = time.monotonic()
         self._volume_muted = False
         self._rate_pending = False
@@ -138,6 +142,7 @@ class Player:
         self.queue = list(tracks)
         self._history.clear()
         self.index = max(0, min(index, len(self.queue) - 1))
+        self._seed_shuffle_bag()
         return self._start(self.queue[self.index])
 
     def play_track(self, track: dict[str, Any], queue: list[dict[str, Any]] | None = None,
@@ -153,12 +158,14 @@ class Player:
             return
         insert_at = min(len(self.queue), self.index + 1)
         self.queue.insert(insert_at, track)
+        self._adjust_shuffle_bag_for_insert(insert_at)
 
     def enqueue(self, track: dict[str, Any]) -> bool:
         """Append one track to the current queue, or start playing it."""
         if self.current is None or not self.queue:
             return self.play_queue([track], 0)
         self.queue.append(track)
+        self._add_to_shuffle_bag(len(self.queue) - 1)
         return True
 
     def enqueue_many(self, tracks: list[dict[str, Any]]) -> int:
@@ -167,12 +174,17 @@ class Player:
         if self.current is None or not self.queue:
             self.play_queue(tracks, 0)
             return len(tracks)
+        start = len(self.queue)
         self.queue.extend(tracks)
+        for index in range(start, len(self.queue)):
+            self._add_to_shuffle_bag(index)
         return len(tracks)
 
     def play_index(self, index: int) -> bool:
         if not self.queue or index < 0 or index >= len(self.queue):
             return False
+        if self._shuffle_bag and index in self._shuffle_bag:
+            self._shuffle_bag.remove(index)
         self.index = index
         return self._start(self.queue[index])
 
@@ -190,6 +202,7 @@ class Player:
                 position - 1 if position > index else position
                 for position in self._history if position != index
             ]
+        self._remove_from_shuffle_bag(index)
         return True
 
     def clear_upcoming(self) -> int:
@@ -199,6 +212,10 @@ class Player:
         removed = max(0, len(self.queue) - self.index - 1)
         if removed:
             self.queue = self.queue[: self.index + 1]
+            self._shuffle_bag = [
+                position for position in self._shuffle_bag
+                if position <= self.index
+            ]
         return removed
 
     def clear_queue(self) -> int:
@@ -209,6 +226,7 @@ class Player:
         self.index = None
         self.current = None
         self._history.clear()
+        self._shuffle_bag.clear()
         self.on_track_changed(None)
         return removed
 
@@ -221,6 +239,7 @@ class Player:
             self.queue = self.queue[self.index:]
             self.index = 0
             self._history.clear()
+            self._shuffle_bag.clear()
         return removed
 
     def toggle(self) -> bool:
@@ -231,9 +250,12 @@ class Player:
         if self.playing:
             self.tick()
             try:
-                self.media_player.pause()
+                self.media_player.set_pause(1)
             except Exception:
-                pass
+                try:
+                    self.media_player.pause()
+                except Exception:
+                    pass
             self.playing = False
             self._persist()
             self.on_state_changed(False)
@@ -241,8 +263,30 @@ class Player:
         if not self._session_active:
             return self._start(self.current)
         try:
-            self.media_player.play()
+            state = self.media_player.get_state()
+            if state == self.vlc.State.Paused:
+                self.media_player.set_pause(0)
+                # Some VLC backends update the paused state asynchronously;
+                # retry briefly before falling back to restarting the track.
+                for _ in range(5):
+                    if self.media_player.get_state() != self.vlc.State.Paused:
+                        break
+                    time.sleep(0.01)
+                    self.media_player.set_pause(0)
+            elif state in (self.vlc.State.Ended, self.vlc.State.Error):
+                return self._start(self.current)
+            else:
+                self.media_player.play()
+            state = self.media_player.get_state()
+            if state == self.vlc.State.Paused:
+                # Keep the song position if the backend refuses to unpause.
+                position, _length = self.get_position()
+                resumed = self._start(self.current)
+                if resumed and position > 500:
+                    self.seek(position / 1000.0)
+                return resumed
             self.playing = True
+            self._end_handled = False
             self._last_tick = time.monotonic()
             self.on_state_changed(True)
             return True
@@ -273,10 +317,7 @@ class Player:
             )
 
         if self.shuffle and len(self.queue) > 1:
-            choice = self.index
-            while choice == self.index:
-                choice = random.randrange(len(self.queue))
-            new_index = choice
+            new_index = self._next_shuffle_index()
         else:
             new_index = self.index + 1
             if new_index >= len(self.queue):
@@ -297,12 +338,17 @@ class Player:
         if position > 3000:
             self.seek(0)
             return True
+        old_index = self.index
         if self.shuffle and self._history:
             new_index = self._history.pop()
+            if new_index in self._shuffle_bag:
+                self._shuffle_bag.remove(new_index)
+            self.index = new_index
+            self._add_to_shuffle_bag(old_index)
         else:
-            new_index = (self.index - 1) % len(self.queue)
-        self.index = new_index
-        return self._start(self.queue[new_index])
+            new_index = (old_index - 1) % len(self.queue)
+            self.index = new_index
+        return self._start(self.queue[self.index])
 
     def seek(self, seconds: float) -> None:
         try:
@@ -351,6 +397,7 @@ class Player:
 
     def toggle_shuffle(self) -> bool:
         self.shuffle = not self.shuffle
+        self._seed_shuffle_bag()
         self.db.set_setting("shuffle", "1" if self.shuffle else "0")
         return self.shuffle
 
@@ -421,6 +468,82 @@ class Player:
             self.playing = False
             if not self.next(auto=True):
                 self.on_state_changed(False)
+
+    def _seed_shuffle_bag(self) -> None:
+        """Start a fresh shuffle cycle, with the current track already played."""
+        self._shuffle_bag = []
+        if (not self.shuffle or self.index is None
+                or len(self.queue) <= 1):
+            return
+        self._shuffle_bag = [
+            position for position in range(len(self.queue))
+            if position != self.index
+        ]
+        random.shuffle(self._shuffle_bag)
+
+    def _next_shuffle_index(self) -> int:
+        """Play each queued track once per shuffle cycle, then shuffle again."""
+        current = self.index
+        count = len(self.queue)
+        cleaned: list[int] = []
+        seen: set[int] = set()
+        for position in self._shuffle_bag:
+            if 0 <= position < count and position not in seen:
+                seen.add(position)
+                cleaned.append(position)
+        # Queue edits can shift the current track's index to the front of
+        # the bag; defer it so it never replays immediately.
+        deferred: int | None = None
+        if count > 1 and cleaned and cleaned[0] == current:
+            deferred = cleaned.pop(0)
+        self._shuffle_bag = cleaned
+        if not self._shuffle_bag:
+            # A fresh cycle contains every track exactly once.  Keep the
+            # track that just finished away from the start of the new cycle
+            # so a cycle boundary never immediately replays it.
+            others = [position for position in range(count) if position != current]
+            random.shuffle(others)
+            if current is None:
+                self._shuffle_bag = others
+            else:
+                earliest = max(1, count // 2)
+                position = random.randrange(earliest, count)
+                self._shuffle_bag = (
+                    others[:position] + [current] + others[position:]
+                )
+        chosen = self._shuffle_bag.pop(0)
+        if deferred is not None:
+            position = random.randrange(
+                max(1, len(self._shuffle_bag)), len(self._shuffle_bag) + 1
+            ) if self._shuffle_bag else 0
+            self._shuffle_bag.insert(position, deferred)
+        return chosen
+
+    def _add_to_shuffle_bag(self, index: int) -> None:
+        if not self.shuffle or index < 0:
+            return
+        if index == self.index or index in self._shuffle_bag:
+            return
+        if self._shuffle_bag:
+            self._shuffle_bag.insert(
+                random.randrange(len(self._shuffle_bag) + 1), index
+            )
+
+    def _remove_from_shuffle_bag(self, index: int) -> None:
+        if self._shuffle_bag:
+            self._shuffle_bag = [
+                position - 1 if position > index else position
+                for position in self._shuffle_bag if position != index
+            ]
+
+    def _adjust_shuffle_bag_for_insert(self, index: int) -> None:
+        if not self._shuffle_bag:
+            return
+        self._shuffle_bag = [
+            position + 1 if position >= index else position
+            for position in self._shuffle_bag
+        ]
+        self._add_to_shuffle_bag(index)
 
     # ------------------------------------------------------------------ internal
     def _start(

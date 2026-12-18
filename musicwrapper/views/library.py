@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import OrderedDict
 import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
@@ -119,11 +120,17 @@ class LibraryView(ttk.Frame):
         self._search_after: str | None = None
         self._playing_id: int | None = None
         self._selected_id: int | None = None
+        self._selected_ids: set[int] = set()
+        self._selection_anchor_id: int | None = None
+        self._pending_tree_click_id: int | None = None
+        self._syncing_tree_selection = False
         self._empty_mode = ""
         self._empty_photo: ImageTk.PhotoImage | None = None
         self._search_icon: ImageTk.PhotoImage | None = None
-        self._art_cache: dict[Any, ImageTk.PhotoImage] = {}
+        self._art_cache: OrderedDict[Any, ImageTk.PhotoImage] = OrderedDict()
+        self._tree_photos: dict[int, ImageTk.PhotoImage] = {}
         self._grid_photos: list[ImageTk.PhotoImage] = []
+        self._scroll_after: str | None = None
         self._details_rows: list[tuple[str, Any, int, int]] = []
         self._details_layout_after: str | None = None
         self._column_fit_after: str | None = None
@@ -227,7 +234,7 @@ class LibraryView(ttk.Frame):
 
         self.tree_frame = ttk.Frame(self.body, style="Card.TFrame")
         self.tree = ttk.Treeview(self.tree_frame, columns=COLUMNS, show="headings",
-                                 selectmode="browse")
+                                 selectmode="extended")
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree_scrollbar = ttk.Scrollbar(
             self.tree_frame, orient="vertical", command=self._library_yview
@@ -247,11 +254,19 @@ class LibraryView(ttk.Frame):
         self.details_canvas.bind("<Button-3>", self._details_context_menu)
         self.details_canvas.bind("<Return>", lambda _e: self._play_selected())
         self.details_canvas.bind(
-            "<Up>", lambda _e: self._move_details_selection(-1),
+            "<Up>", lambda e: self._move_details_selection(-1, e),
         )
         self.details_canvas.bind(
-            "<Down>", lambda _e: self._move_details_selection(1),
+            "<Down>", lambda e: self._move_details_selection(1, e),
         )
+        self.details_canvas.bind(
+            "<Home>", lambda e: self._move_details_to(0, e),
+        )
+        self.details_canvas.bind(
+            "<End>", lambda e: self._move_details_to(-1, e),
+        )
+        self.details_canvas.bind("<Control-a>", self._select_all_event)
+        self.details_canvas.bind("<Control-A>", self._select_all_event)
         self.tree.bind("<Configure>", self._on_tree_configure, add="+")
 
         self._configure_tree()
@@ -269,7 +284,14 @@ class LibraryView(ttk.Frame):
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", lambda _e: self._play_selected())
         self.tree.bind("<Button-3>", self._context_menu)
+        self.tree.bind("<ButtonPress-1>", self._tree_press, add="+")
         self.tree.bind("<Button-1>", self._tree_click, add="+")
+        self.tree.bind("<Control-a>", self._select_all_event)
+        self.tree.bind("<Control-A>", self._select_all_event)
+        self.tree.bind("<Up>", lambda e: self._move_tree_selection(-1, e))
+        self.tree.bind("<Down>", lambda e: self._move_tree_selection(1, e))
+        self.tree.bind("<Home>", lambda e: self._move_tree_to(0, e))
+        self.tree.bind("<End>", lambda e: self._move_tree_to(-1, e))
         self.tree.bind("<B1-Motion>", self._tree_motion, add="+")
         self.tree.bind("<ButtonRelease-1>", self._tree_button_release, add="+")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
@@ -291,6 +313,14 @@ class LibraryView(ttk.Frame):
         self.grid_canvas.bind("<Double-1>", self._grid_double_click)
         self.grid_canvas.bind("<Button-3>", self._grid_context_menu)
         self.grid_canvas.bind("<Return>", lambda _e: self._play_selected())
+        self.grid_canvas.bind("<Control-a>", self._select_all_event)
+        self.grid_canvas.bind("<Control-A>", self._select_all_event)
+        self.grid_canvas.bind("<Left>", lambda e: self._move_grid_selection(-1, e))
+        self.grid_canvas.bind("<Right>", lambda e: self._move_grid_selection(1, e))
+        self.grid_canvas.bind("<Up>", lambda e: self._move_grid_selection(-2, e))
+        self.grid_canvas.bind("<Down>", lambda e: self._move_grid_selection(2, e))
+        self.grid_canvas.bind("<Home>", lambda e: self._move_grid_to(0, e))
+        self.grid_canvas.bind("<End>", lambda e: self._move_grid_to(-1, e))
         self.grid_canvas.bind("<Motion>", self._grid_motion)
         # Tk on Windows delivers the wheel to the focused widget, so listen on
         # the window and only react while the pointer is over the grid.
@@ -645,7 +675,8 @@ class LibraryView(ttk.Frame):
             if self._view_mode == "details_plus" else "Library.Treeview"
         )
         playing_selected = (
-            self._selected_id is not None
+            len(self._selected_ids) == 1
+            and self._selected_id is not None
             and self._selected_id == self._playing_id
         )
         if playing_selected:
@@ -864,7 +895,7 @@ class LibraryView(ttk.Frame):
 
     def _draw_grid_tile(self, canvas: tk.Canvas, x: int, y: int,
                         index: int, track: dict[str, Any]) -> None:
-        selected = track.get("id") == self._selected_id
+        selected = track.get("id") in self._selected_ids
         playing = track.get("id") == self._playing_id
         if playing and selected:
             fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
@@ -905,14 +936,23 @@ class LibraryView(ttk.Frame):
             anchor="n", fill=theme.MUTED, font=theme.font(8),
         )
 
+    def _cache_photo(self, key: Any, photo: ImageTk.PhotoImage) -> ImageTk.PhotoImage:
+        cache = self._art_cache
+        cache[key] = photo
+        cache.move_to_end(key)
+        while len(cache) > 256:
+            cache.popitem(last=False)
+        return photo
+
     def _art_photo(self, art_key: str | None, size: int,
                    parent: tk.Misc) -> ImageTk.PhotoImage:
         key = (art_key, int(size))
         photo = self._art_cache.get(key)
-        if photo is None:
-            photo = artwork.cover_photo(art_key, size, parent)
-            self._art_cache[key] = photo
-        return photo
+        if photo is not None:
+            self._art_cache.move_to_end(key)
+            return photo
+        photo = artwork.cover_photo(art_key, size, parent)
+        return self._cache_photo(key, photo)
 
     @staticmethod
     def _shorten(text: str, limit: int) -> str:
@@ -949,10 +989,14 @@ class LibraryView(ttk.Frame):
         if index is None:
             self._clear_selection()
             return
-        self._selected_id = int(self._visible[index]["id"])
-        self._schedule_grid_redraw()
+        self._handle_click_selection(
+            int(self._visible[index]["id"]), getattr(event, "state", 0)
+        )
 
     def _grid_double_click(self, event) -> None:
+        if getattr(event, "state", 0) & (self._SHIFT_MASK | self._CONTROL_MASK):
+            self._grid_click(event)
+            return
         index = self._grid_index_at(event.x, event.y)
         if index is not None:
             self._play_id(int(self._visible[index]["id"]))
@@ -962,8 +1006,7 @@ class LibraryView(ttk.Frame):
         if index is None:
             return "break"
         track = self._visible[index]
-        self._selected_id = int(track["id"])
-        self._schedule_grid_redraw()
+        self._context_select_track(int(track["id"]))
         self._open_track_menu(track, event.x_root, event.y_root)
         return "break"
 
@@ -1157,6 +1200,7 @@ class LibraryView(ttk.Frame):
 
     def _apply(self, preserve_scroll: bool = True, previous: float = 0.0) -> None:
         self._visible = self._sort_tracks(self._filtered())
+        self._prune_selection()
         if self._view_mode == "grid":
             if not preserve_scroll:
                 try:
@@ -1174,7 +1218,22 @@ class LibraryView(ttk.Frame):
             self._update_empty_state()
             self._update_headings()
         if preserve_scroll:
-            self.after_idle(lambda: self._restore_scroll(previous))
+            if self._scroll_after is not None:
+                try:
+                    self.after_cancel(self._scroll_after)
+                except tk.TclError:
+                    pass
+            self._scroll_after = self.after_idle(
+                lambda: self._finish_scroll_restore(previous)
+            )
+
+    def _finish_scroll_restore(self, previous: float) -> None:
+        self._scroll_after = None
+        try:
+            if self.winfo_exists():
+                self._restore_scroll(previous)
+        except tk.TclError:
+            pass
 
     def _restore_scroll(self, previous: float) -> None:
         try:
@@ -1194,13 +1253,14 @@ class LibraryView(ttk.Frame):
         key = ("row", art_key, 40, background, bool(playing),
                ROW_BADGE_GUTTER, ROW_TITLE_GAP)
         photo = self._art_cache.get(key)
-        if photo is None:
-            photo = artwork.row_cover_photo(
-                art_key, 40, self.tree, background, playing,
-                gutter=ROW_BADGE_GUTTER, gap=ROW_TITLE_GAP,
-            )
-            self._art_cache[key] = photo
-        return photo
+        if photo is not None:
+            self._art_cache.move_to_end(key)
+            return photo
+        photo = artwork.row_cover_photo(
+            art_key, 40, self.tree, background, playing,
+            gutter=ROW_BADGE_GUTTER, gap=ROW_TITLE_GAP,
+        )
+        return self._cache_photo(key, photo)
 
     @staticmethod
     def _detail_plus_title(track: dict[str, Any], playing: bool = False) -> str:
@@ -1336,7 +1396,7 @@ class LibraryView(ttk.Frame):
 
             track = payload
             playing = track.get("id") == self._playing_id
-            selected = track.get("id") == self._selected_id
+            selected = track.get("id") in self._selected_ids
             if playing and selected:
                 fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
                 foreground = theme.contrast_text(fill)
@@ -1399,10 +1459,14 @@ class LibraryView(ttk.Frame):
         if index is None:
             self._clear_selection()
             return
-        self._selected_id = int(self._visible[index]["id"])
-        self._draw_details_canvas()
+        self._handle_click_selection(
+            int(self._visible[index]["id"]), getattr(event, "state", 0)
+        )
 
     def _details_double_click(self, event) -> None:
+        if getattr(event, "state", 0) & (self._SHIFT_MASK | self._CONTROL_MASK):
+            self._details_click(event)
+            return
         index = self._details_row_at(event.y)
         if index is not None:
             self._play_id(int(self._visible[index]["id"]))
@@ -1412,12 +1476,11 @@ class LibraryView(ttk.Frame):
         if index is None:
             return "break"
         track = self._visible[index]
-        self._selected_id = int(track["id"])
-        self._draw_details_canvas()
+        self._context_select_track(int(track["id"]))
         self._open_track_menu(track, event.x_root, event.y_root)
         return "break"
 
-    def _move_details_selection(self, direction: int) -> str:
+    def _move_details_selection(self, direction: int, event=None) -> str:
         if not self._visible:
             return "break"
         current = next(
@@ -1429,11 +1492,22 @@ class LibraryView(ttk.Frame):
             index = 0 if direction > 0 else len(self._visible) - 1
         else:
             index = max(0, min(len(self._visible) - 1, current + direction))
-        self.select_track(int(self._visible[index]["id"]))
+        return self._move_details_to(index, event)
+
+    def _move_details_to(self, index: int, event=None) -> str:
+        if not self._visible:
+            return "break"
+        if index < 0:
+            index = len(self._visible) - 1
+        index = max(0, min(len(self._visible) - 1, index))
+        track_id = int(self._visible[index]["id"])
+        self._keyboard_select(track_id, event)
+        self._scroll_details_to(track_id)
         return "break"
 
     def _render_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
+        self._tree_photos = {}
         detail_plus = self._view_mode == "details_plus"
         if self._uses_details_canvas():
             self._details_rows = self._make_details_rows()
@@ -1476,8 +1550,10 @@ class LibraryView(ttk.Frame):
                 photo = self._row_photo(
                     track.get("art_key"), is_playing, background
                 )
+                track_id = int(track["id"])
+                self._tree_photos[track_id] = photo
                 self.tree.insert(
-                    "", "end", iid=str(track["id"]), text=title, image=photo,
+                    "", "end", iid=str(track_id), text=title, image=photo,
                     values=values, tags=tuple(tags),
                 )
             else:
@@ -1485,11 +1561,7 @@ class LibraryView(ttk.Frame):
                     "", "end", iid=str(track["id"]), values=values,
                     tags=tuple(tags),
                 )
-        if self._selected_id is not None:
-            iid = str(self._selected_id)
-            if self.tree.exists(iid):
-                self.tree.selection_set(iid)
-        self._apply_selection_style()
+        self._sync_tree_selection()
 
     def _update_labels(self) -> None:
         stats = self.app.db.library_stats()
@@ -1704,35 +1776,295 @@ class LibraryView(ttk.Frame):
             pass
 
     # ------------------------------------------------------------------ selection
-    def _on_tree_select(self, _event=None) -> None:
-        if self._uses_details_canvas():
-            return
-        selection = self.tree.selection()
-        if not selection:
-            self._selected_id = None
-            self._apply_selection_style()
-            return
+    _SHIFT_MASK = 0x0001
+    _CONTROL_MASK = 0x0004
+
+    def _visible_ids(self) -> set[int]:
+        return {
+            int(track["id"]) for track in self._visible
+            if track.get("id") is not None
+        }
+
+    def _prune_selection(self) -> None:
+        visible_ids = self._visible_ids()
+        self._selected_ids.intersection_update(visible_ids)
+        if self._selected_id not in self._selected_ids:
+            self._selected_id = next(
+                (int(track["id"]) for track in self._visible
+                 if track.get("id") in self._selected_ids),
+                None,
+            )
+        if self._selection_anchor_id not in visible_ids:
+            self._selection_anchor_id = self._selected_id
+        if self._pending_tree_click_id not in visible_ids:
+            self._pending_tree_click_id = None
+
+    def _sync_tree_selection(self) -> None:
+        self._syncing_tree_selection = True
         try:
-            self._selected_id = int(selection[0])
-        except (TypeError, ValueError):
-            self._selected_id = None
-            self.tree.selection_remove(*selection)
+            current = self.tree.selection()
+            if current:
+                self.tree.selection_remove(*current)
+            iids = [
+                str(track["id"]) for track in self._visible
+                if track.get("id") in self._selected_ids
+                and self.tree.exists(str(track["id"]))
+            ]
+            if iids:
+                self.tree.selection_set(*iids)
+            if self._selected_id is not None:
+                iid = str(self._selected_id)
+                if self.tree.exists(iid):
+                    self.tree.focus(iid)
+        except tk.TclError:
+            pass
+        finally:
+            self._syncing_tree_selection = False
         self._apply_selection_style()
 
-    def _clear_selection(self) -> None:
-        selection = self.tree.selection() if self._view_mode != "grid" else ()
-        if self._selected_id is None and not selection:
+    def _sync_current_view_selection(self) -> None:
+        if self._view_mode == "grid":
+            self._schedule_grid_redraw()
+        elif self._uses_details_canvas():
+            self._draw_details_canvas()
+        else:
+            self._sync_tree_selection()
+
+    def _on_tree_select(self, _event=None) -> None:
+        if self._uses_details_canvas() or self._syncing_tree_selection:
             return
+        visible_ids = self._visible_ids()
+        selected_ids: set[int] = set()
+        for iid in self.tree.selection():
+            try:
+                track_id = int(iid)
+            except (TypeError, ValueError):
+                continue
+            if track_id in visible_ids:
+                selected_ids.add(track_id)
+        self._selected_ids = selected_ids
+        if not selected_ids:
+            self._selected_id = None
+            self._selection_anchor_id = None
+            self._pending_tree_click_id = None
+            self._apply_selection_style()
+            return
+        clicked = self._pending_tree_click_id
+        self._pending_tree_click_id = None
+        try:
+            focus_id = int(self.tree.focus())
+        except (TypeError, ValueError):
+            focus_id = None
+        if clicked in selected_ids:
+            self._selected_id = clicked
+        elif focus_id in selected_ids:
+            self._selected_id = focus_id
+        elif self._selected_id not in selected_ids:
+            self._selected_id = next(
+                int(track["id"]) for track in self._visible
+                if track.get("id") in selected_ids
+            )
+        if self._selection_anchor_id is None:
+            self._selection_anchor_id = self._selected_id
+        self._apply_selection_style()
+
+    def _tree_press(self, event):
+        """Handle Explorer-style row selection before the Treeview class binding."""
+        region = self.tree.identify_region(event.x, event.y)
+        if region in {"heading", "separator"}:
+            self._pending_tree_click_id = None
+            return None
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            self._pending_tree_click_id = None
+            return None
+        try:
+            track_id = int(iid)
+        except (TypeError, ValueError):
+            # Disc separator rows are not selectable; stop the Treeview class
+            # binding from highlighting them as if they were tracks.
+            self._pending_tree_click_id = None
+            return "break"
+        self.tree.focus_set()
+        self._handle_click_selection(track_id, getattr(event, "state", 0))
+        return "break"
+
+    def _handle_click_selection(self, track_id: int, state: int = 0) -> None:
+        visible_ids = self._visible_ids()
+        if track_id not in visible_ids:
+            return
+        ctrl = bool(state & self._CONTROL_MASK)
+        shift = bool(state & self._SHIFT_MASK)
+        if shift and self._selection_anchor_id in visible_ids:
+            anchor_index = next(
+                index for index, track in enumerate(self._visible)
+                if track.get("id") == self._selection_anchor_id
+            )
+            target_index = next(
+                index for index, track in enumerate(self._visible)
+                if track.get("id") == track_id
+            )
+            low, high = sorted((anchor_index, target_index))
+            range_ids = {
+                int(track["id"]) for track in self._visible[low:high + 1]
+            }
+            if ctrl:
+                self._selected_ids.update(range_ids)
+            else:
+                self._selected_ids = range_ids
+            self._selected_id = track_id
+        elif ctrl:
+            if track_id in self._selected_ids:
+                self._selected_ids.discard(track_id)
+                if self._selected_id == track_id:
+                    self._selected_id = next(
+                        (int(track["id"]) for track in self._visible
+                         if track.get("id") in self._selected_ids),
+                        None,
+                    )
+            else:
+                self._selected_ids.add(track_id)
+                self._selected_id = track_id
+            self._selection_anchor_id = track_id
+        else:
+            self._selected_ids = {track_id}
+            self._selected_id = track_id
+            self._selection_anchor_id = track_id
+        self._pending_tree_click_id = None
+        self._sync_current_view_selection()
+
+    def _keyboard_select(self, track_id: int, event=None) -> None:
+        """Apply Explorer-like keyboard selection (plain, Shift or Ctrl+Shift)."""
+        state = getattr(event, "state", 0)
+        if state & self._SHIFT_MASK:
+            self._handle_click_selection(
+                track_id, state & (self._SHIFT_MASK | self._CONTROL_MASK)
+            )
+        else:
+            self._handle_click_selection(track_id, 0)
+
+    def _move_tree_selection(self, direction: int, event=None) -> str:
+        if not self._visible:
+            return "break"
+        current = next(
+            (index for index, track in enumerate(self._visible)
+             if track.get("id") == self._selected_id),
+            None,
+        )
+        if current is None:
+            index = 0 if direction > 0 else len(self._visible) - 1
+        else:
+            index = max(0, min(len(self._visible) - 1, current + direction))
+        return self._move_tree_to(index, event)
+
+    def _move_tree_to(self, index: int, event=None) -> str:
+        if not self._visible:
+            return "break"
+        if index < 0:
+            index = len(self._visible) - 1
+        index = max(0, min(len(self._visible) - 1, index))
+        track_id = int(self._visible[index]["id"])
+        self._keyboard_select(track_id, event)
+        iid = str(track_id)
+        if self.tree.exists(iid):
+            self.tree.see(iid)
+        return "break"
+
+    def _move_grid_selection(self, direction: int, event=None) -> str:
+        if not self._visible:
+            return "break"
+        current = next(
+            (index for index, track in enumerate(self._visible)
+             if track.get("id") == self._selected_id),
+            None,
+        )
+        last = len(self._visible) - 1
+        if current is None:
+            return self._move_grid_to(0 if direction > 0 else -1, event)
+        if direction == -2:
+            index = max(0, current - self._grid_metrics()[1])
+        elif direction == 2:
+            index = min(last, current + self._grid_metrics()[1])
+        elif direction < 0:
+            index = max(0, current - 1)
+        else:
+            index = min(last, current + 1)
+        return self._move_grid_to(index, event)
+
+    def _move_grid_to(self, index: int, event=None) -> str:
+        if not self._visible:
+            return "break"
+        if index < 0:
+            index = len(self._visible) - 1
+        index = max(0, min(len(self._visible) - 1, index))
+        track_id = int(self._visible[index]["id"])
+        self._keyboard_select(track_id, event)
+        self._scroll_grid_to(track_id)
+        return "break"
+
+    def _context_select_track(self, track_id: int) -> None:
+        if track_id not in self._visible_ids():
+            return
+        self._pending_tree_click_id = None
+        if track_id not in self._selected_ids:
+            self._selected_ids = {track_id}
+            self._selected_id = track_id
+            self._selection_anchor_id = track_id
+            self._sync_current_view_selection()
+            return
+        self._selected_id = track_id
+        self._selection_anchor_id = track_id
+        if self._view_mode == "grid":
+            self._schedule_grid_redraw()
+        elif self._uses_details_canvas():
+            self._draw_details_canvas()
+        else:
+            iid = str(track_id)
+            if self.tree.exists(iid):
+                self.tree.focus(iid)
+            self._apply_selection_style()
+
+    def _select_all_event(self, _event=None):
+        if self._view_mode == "grid":
+            self.grid_canvas.focus_set()
+        elif self._uses_details_canvas():
+            self.details_canvas.focus_set()
+        else:
+            self.tree.focus_set()
+        self.select_all_visible()
+        return "break"
+
+    def select_all_visible(self) -> None:
+        ids = [
+            int(track["id"]) for track in self._visible
+            if track.get("id") is not None
+        ]
+        self._selected_ids = set(ids)
+        self._selected_id = ids[0] if ids else None
+        self._selection_anchor_id = self._selected_id
+        self._pending_tree_click_id = None
+        self._sync_current_view_selection()
+
+    def _clear_selection(self) -> None:
+        tree_selection = (
+            self.tree.selection() if self._view_mode != "grid" else ()
+        )
+        if (not self._selected_ids and self._selected_id is None
+                and not tree_selection):
+            self._selection_anchor_id = None
+            self._pending_tree_click_id = None
+            return
+        self._selected_ids.clear()
         self._selected_id = None
+        self._selection_anchor_id = None
+        self._pending_tree_click_id = None
         if self._view_mode == "grid":
             self._schedule_grid_redraw()
             return
         if self._uses_details_canvas():
             self._draw_details_canvas()
             return
-        if selection:
-            self.tree.selection_remove(*selection)
-        self._apply_selection_style()
+        self._sync_tree_selection()
 
     @staticmethod
     def _is_descendant(widget: tk.Misc | None, ancestor: tk.Misc | None) -> bool:
@@ -1834,42 +2166,46 @@ class LibraryView(ttk.Frame):
                 continue
         return widths
 
+    def selected_tracks(self) -> list[dict[str, Any]]:
+        """Return all selected tracks in their current display order."""
+        return [
+            track for track in self._visible
+            if track.get("id") in self._selected_ids
+        ]
+
     def selected_track(self) -> dict[str, Any] | None:
-        if self._view_mode == "grid":
-            track_id = self._selected_id
-        elif self._uses_details_canvas():
-            track_id = self._selected_id
-        else:
-            selection = self.tree.selection()
-            if not selection:
-                return None
-            try:
-                track_id = int(selection[0])
-            except (TypeError, ValueError):
-                return None
-        if track_id is None:
-            return None
-        return next(
-            (track for track in self._visible if track.get("id") == track_id),
-            None,
-        )
+        track_id = self._selected_id
+        if track_id is not None:
+            track = next(
+                (track for track in self._visible
+                 if track.get("id") == track_id),
+                None,
+            )
+            if track is not None:
+                return track
+        selected = self.selected_tracks()
+        return selected[0] if selected else None
 
     def select_track(self, track_id: int) -> None:
-        self._selected_id = int(track_id)
+        track_id = int(track_id)
+        if track_id not in self._visible_ids():
+            return
+        self._selected_ids = {track_id}
+        self._selected_id = track_id
+        self._selection_anchor_id = track_id
+        self._pending_tree_click_id = None
         if self._view_mode == "grid":
-            self._scroll_grid_to(int(track_id))
+            self._scroll_grid_to(track_id)
             self._schedule_grid_redraw()
             return
         if self._uses_details_canvas():
-            self._scroll_details_to(int(track_id))
+            self._scroll_details_to(track_id)
             self._draw_details_canvas()
             return
+        self._sync_tree_selection()
         iid = str(track_id)
-        if not self.tree.exists(iid):
-            return
-        self.tree.selection_set(iid)
-        self.tree.focus(iid)
-        self.tree.see(iid)
+        if self.tree.exists(iid):
+            self.tree.see(iid)
 
     def _scroll_details_to(self, track_id: int) -> None:
         top = 0
@@ -1924,13 +2260,19 @@ class LibraryView(ttk.Frame):
 
     # ------------------------------------------------------------------ actions
 
-    def _double_click(self, event) -> None:
+    def _double_click(self, event) -> str:
+        if getattr(event, "state", 0) & (self._SHIFT_MASK | self._CONTROL_MASK):
+            self._tree_press(event)
+            # Stop the Treeview class double-click binding from toggling the
+            # row again after our modifier-aware selection handler ran.
+            return "break"
         iid = self.tree.identify_row(event.y)
         if iid:
             try:
                 self._play_id(int(iid))
             except ValueError:
-                return
+                pass
+        return "break"
 
     def _play_selected(self) -> None:
         track = self.selected_track()
@@ -1967,50 +2309,79 @@ class LibraryView(ttk.Frame):
         iid = self.tree.identify_row(event.y)
         if not iid:
             return None
-        self.tree.selection_set(iid)
         try:
             track_id = int(iid)
         except (TypeError, ValueError):
-            self.tree.selection_remove(iid)
             return "break"
         track = next((t for t in self._visible if t["id"] == track_id), None)
         if track:
+            self._context_select_track(track_id)
             self._open_track_menu(track, event.x_root, event.y_root)
         return None
 
     def _open_track_menu(self, track: dict[str, Any], x_root: int,
                          y_root: int) -> None:
         track_id = int(track["id"])
+        tracks = self.selected_tracks()
+        if not any(int(item["id"]) == track_id for item in tracks):
+            tracks = [track]
+        multiple = len(tracks) > 1
         menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
                        activebackground=theme.SELECT, activeforeground=theme.TEXT,
                        bd=1, relief="solid", font=theme.font(9))
-        menu.add_command(label="Play", command=lambda: self._play_id(track_id))
-        menu.add_command(label="Play next", command=lambda: self.app.play_next(track))
-        menu.add_command(
-            label="Add to queue",
-            command=lambda: self.app.enqueue_tracks([track]),
-        )
+        if multiple:
+            menu.add_command(
+                label=f"Play selected ({len(tracks):,})",
+                command=lambda items=list(tracks): self.app.play_tracks(items, 0),
+            )
+            menu.add_command(
+                label="Add selected to queue",
+                command=lambda items=list(tracks): self.app.enqueue_tracks(items),
+            )
+        else:
+            menu.add_command(label="Play", command=lambda: self._play_id(track_id))
+            menu.add_command(label="Play next", command=lambda: self.app.play_next(track))
+            menu.add_command(
+                label="Add to queue",
+                command=lambda: self.app.enqueue_tracks([track]),
+            )
         if self.app.favorites_enabled:
             menu.add_separator()
-            is_favorite = self.app.db.is_favorite("song", track_id)
-            menu.add_command(
-                label=("Remove from favourites" if is_favorite
-                       else "Add to favourites"),
-                command=lambda: self.app.toggle_favorite("song", track_id),
+            ids = [int(item["id"]) for item in tracks]
+            all_favorite = all(
+                self.app.db.is_favorite("song", item_id) for item_id in ids
             )
-        self._add_playlist_menu(menu, [track])
-        if len(self._visible) > 1:
+            if multiple:
+                label = (f"Remove {len(ids):,} from favourites" if all_favorite
+                         else f"Add {len(ids):,} to favourites")
+            else:
+                label = ("Remove from favourites" if all_favorite
+                         else "Add to favourites")
+            menu.add_command(
+                label=label,
+                command=lambda items=ids, favorite=not all_favorite:
+                    self.app.set_tracks_favorite(items, favorite),
+            )
+        self._add_playlist_menu(menu, tracks)
+        if not multiple and len(self._visible) > 1:
             self._add_playlist_menu(menu, list(self._visible), bulk=True)
-        menu.add_command(
-            label="Edit metadata\u2026",
-            command=lambda: self.app.edit_metadata(track),
-        )
+        if not multiple:
+            menu.add_command(
+                label="Edit metadata\u2026",
+                command=lambda: self.app.edit_metadata(track),
+            )
+            menu.add_separator()
+            menu.add_command(label="Show in File Explorer",
+                             command=lambda: self.app.reveal_path(track["path"]))
         menu.add_separator()
-        menu.add_command(label="Show in File Explorer",
-                         command=lambda: self.app.reveal_path(track["path"]))
-        menu.add_separator()
-        menu.add_command(label="Remove from library",
-                         command=lambda: self.app.remove_track(track))
+        if multiple:
+            menu.add_command(
+                label=f"Remove {len(tracks):,} from library",
+                command=lambda items=list(tracks): self.app.remove_tracks(items),
+            )
+        else:
+            menu.add_command(label="Remove from library",
+                             command=lambda item=track: self.app.remove_track(item))
         try:
             menu.tk_popup(x_root, y_root)
         finally:
@@ -2043,8 +2414,12 @@ class LibraryView(ttk.Frame):
             label="New playlist\u2026",
             command=lambda items=list(tracks): self.app.create_playlist_with(items),
         )
-        label = (f"Add all {len(tracks):,} shown to playlist"
-                 if bulk else "Add to playlist")
+        if bulk:
+            label = f"Add all {len(tracks):,} shown to playlist"
+        elif len(tracks) > 1:
+            label = f"Add selected {len(tracks):,} to playlist"
+        else:
+            label = "Add to playlist"
         menu.add_cascade(label=label, menu=sub)
 
     def set_now_playing(self, track_id: int | None) -> None:
@@ -2088,6 +2463,7 @@ class LibraryView(ttk.Frame):
                     track.get("art_key") if track else None,
                     is_playing, background,
                 )
+                self._tree_photos[value_id] = photo
                 self.tree.item(iid, text=title, image=photo,
                                tags=tuple(tags))
                 continue
@@ -2128,6 +2504,24 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._grid_redraw_after = None
+        if self._details_redraw_after is not None:
+            try:
+                self.after_cancel(self._details_redraw_after)
+            except tk.TclError:
+                pass
+            self._details_redraw_after = None
+        if self._scroll_after is not None:
+            try:
+                self.after_cancel(self._scroll_after)
+            except tk.TclError:
+                pass
+            self._scroll_after = None
+        self._art_cache.clear()
+        self._tree_photos.clear()
+        self._grid_photos.clear()
+        self._details_photos.clear()
+        self._empty_photo = None
+        self._search_icon = None
         if getattr(self, "_wheel_binding", None):
             try:
                 self._toplevel.unbind("<MouseWheel>", self._wheel_binding)

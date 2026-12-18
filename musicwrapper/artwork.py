@@ -1,6 +1,7 @@
 """Load cover art and the user-supplied application logo."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -10,8 +11,17 @@ from tkinter import ttk
 
 from . import config, icons, theme
 
-_ART_CACHE: dict[tuple[str, int], Image.Image | None] = {}
-_UNKNOWN_CACHE: dict[tuple[int, str], Image.Image] = {}
+_ART_CACHE: OrderedDict[tuple[str, int], Image.Image | None] = OrderedDict()
+_UNKNOWN_CACHE: OrderedDict[tuple[int, str], Image.Image] = OrderedDict()
+_CACHE_LIMIT = 256
+
+
+def _cache_put(cache: OrderedDict, key: Any, value: Any,
+               limit: int = _CACHE_LIMIT) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
 
 
 def load_art(art_key: str | None, size: int) -> Image.Image | None:
@@ -20,7 +30,8 @@ def load_art(art_key: str | None, size: int) -> Image.Image | None:
         return None
     key = (str(art_key), int(size))
     if key in _ART_CACHE:
-        cached = _ART_CACHE[key]
+        cached = _ART_CACHE.pop(key)
+        _ART_CACHE[key] = cached
         return cached.copy() if cached is not None else None
     path = config.ART_CACHE_DIR / f"{art_key}.img"
     image: Image.Image | None = None
@@ -31,7 +42,7 @@ def load_art(art_key: str | None, size: int) -> Image.Image | None:
                 image = ImageOps.fit(source.convert("RGB"), (size, size), Image.LANCZOS)
         except Exception:
             image = None
-    _ART_CACHE[key] = image
+    _cache_put(_ART_CACHE, key, image)
     return image.copy() if image is not None else None
 
 
@@ -42,6 +53,7 @@ def placeholder(size: int, bg: str | None = None) -> Image.Image:
     key = (size, background)
     cached = _UNKNOWN_CACHE.get(key)
     if cached is not None:
+        _UNKNOWN_CACHE.move_to_end(key)
         return cached.copy()
     image: Image.Image | None = None
     if config.UNKNOWN_ART_PNG.exists():
@@ -55,7 +67,7 @@ def placeholder(size: int, bg: str | None = None) -> Image.Image:
             image = None
     if image is None:
         image = Image.new("RGB", (size, size), background)
-    _UNKNOWN_CACHE[key] = image
+    _cache_put(_UNKNOWN_CACHE, key, image)
     return image.copy()
 
 

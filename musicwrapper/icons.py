@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 import tkinter as tk
 
 from PIL import Image, ImageDraw, ImageTk
@@ -9,7 +10,8 @@ from PIL import Image, ImageDraw, ImageTk
 from . import theme
 
 _SCALE = 4
-_CACHE: dict[tuple[str, int, str], Image.Image] = {}
+_CACHE: OrderedDict[tuple[str, int, str], Image.Image] = OrderedDict()
+_CACHE_LIMIT = 512
 
 
 def _line(draw: ImageDraw.ImageDraw, points, color: str, width: int) -> None:
@@ -194,9 +196,13 @@ def render(name: str, size: int = 18, color: str | None = None) -> Image.Image:
     colour = color or theme.ICON
     key = (name, int(size), colour)
     cached = _CACHE.get(key)
-    if cached is None:
+    if cached is not None:
+        _CACHE.move_to_end(key)
+    else:
         cached = _render(name, int(size), colour)
         _CACHE[key] = cached
+        while len(_CACHE) > _CACHE_LIMIT:
+            _CACHE.popitem(last=False)
     return cached.copy()
 
 

@@ -118,6 +118,13 @@ class Sidebar(tk.Frame):
                                     bd=0, highlightthickness=0)
         self.summary_sub.pack(anchor="w", pady=(1, 0))
 
+    def destroy(self) -> None:
+        self._row_images.clear()
+        self._values.clear()
+        self._cover_cache.clear()
+        self._logo_photo = None
+        super().destroy()
+
     def _sync_mode_buttons(self) -> None:
         self.add_button.pack_forget()
         self.new_button.pack_forget()

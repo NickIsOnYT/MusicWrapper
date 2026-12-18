@@ -9,6 +9,40 @@ from tkinter import ttk
 from . import theme
 
 
+def install_entry_arrow_navigation(root: tk.Misc) -> None:
+    """Make Up/Down jump to the start/end of single-line text boxes."""
+    try:
+        if int(root.tk.call("info", "exists", "::musicwrapper_entry_nav")):
+            return
+        root.tk.call("set", "::musicwrapper_entry_nav", 1)
+    except (tk.TclError, ValueError, TypeError):
+        return
+
+    def move(event, to_end: bool):
+        widget = event.widget
+        try:
+            if str(widget.cget("state")) == "disabled":
+                return None
+            widget.selection_clear()
+            widget.icursor("end" if to_end else 0)
+            widget.xview("end" if to_end else 0)
+        except tk.TclError:
+            return None
+        return "break"
+
+    def move_start(event):
+        return move(event, False)
+
+    def move_end(event):
+        return move(event, True)
+
+    for class_name in ("Entry", "TEntry"):
+        for sequence in ("<Up>", "<KP_Up>"):
+            root.bind_class(class_name, sequence, move_start)
+        for sequence in ("<Down>", "<KP_Down>"):
+            root.bind_class(class_name, sequence, move_end)
+
+
 class RoundButton(tk.Canvas):
     """A flat button with rounded corners (never a pill or a circle)."""
 
@@ -331,6 +365,7 @@ class ScrollFrame(ttk.Frame):
         self.canvas.bind("<Configure>", self._canvas_resized)
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.inner.bind("<MouseWheel>", self._wheel)
+        self.scrollbar.bind("<MouseWheel>", self._wheel)
 
     def _sync(self) -> None:
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
@@ -339,8 +374,17 @@ class ScrollFrame(ttk.Frame):
         self.canvas.itemconfigure(self._window, width=event.width)
         self._sync()
 
-    def _wheel(self, event) -> None:
-        self.canvas.yview_scroll(int(-event.delta / 120) * 3, "units")
+    def _wheel(self, event) -> str:
+        delta = getattr(event, "delta", 0)
+        if delta:
+            steps = int(-delta / 120) * 3
+            if steps == 0:
+                steps = 3 if delta < 0 else -3
+            self.canvas.yview_scroll(steps, "units")
+        # Stop child widgets (comboboxes, spinboxes, sliders, etc.) from
+        # handling the wheel themselves; in scrollable pages the wheel should
+        # only move the page.
+        return "break"
 
     def scroll_to_top(self) -> None:
         self.canvas.update_idletasks()

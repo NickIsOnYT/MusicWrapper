@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import io
 import os
@@ -52,7 +53,8 @@ except Exception:  # pragma: no cover
 
 _COVER_NAMES = ("cover", "folder", "front", "album", "artwork", "albumart", "cover_art")
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-_sibling_art_cache: dict[str, tuple[float, str | None]] = {}
+_sibling_art_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+_SIBLING_CACHE_LIMIT = 512
 
 
 def clean(value: Any) -> str:
@@ -177,6 +179,7 @@ def _sibling_art(path: str) -> str | None:
         return None
     cached = _sibling_art_cache.get(cache_key)
     if cached and cached[0] == stamp:
+        _sibling_art_cache.move_to_end(cache_key)
         return cached[1]
     found: str | None = None
     lowered = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
@@ -193,6 +196,9 @@ def _sibling_art(path: str) -> str | None:
         if found:
             break
     _sibling_art_cache[cache_key] = (stamp, found)
+    _sibling_art_cache.move_to_end(cache_key)
+    while len(_sibling_art_cache) > _SIBLING_CACHE_LIMIT:
+        _sibling_art_cache.popitem(last=False)
     return found
 
 

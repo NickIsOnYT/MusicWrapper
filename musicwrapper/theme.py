@@ -524,6 +524,8 @@ def _label(style: ttk.Style, name: str, background: str, foreground: str,
 
 
 def apply_ttk(root: tk.Misc) -> None:
+    from .ui_controls import install_entry_arrow_navigation
+    install_entry_arrow_navigation(root)
     style = ttk.Style(root)
     try:
         style.theme_use("clam")

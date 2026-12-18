@@ -14,6 +14,8 @@ Use the **View** dropdown in the library toolbar to switch between three layouts
 
 Right-click any column header in the table views to show or hide extra columns (**Year**, **Track**, **Disc**, **Date added**, or **Path**). Your layout, visible columns, and sorting preferences are saved automatically. You can also select any track and press `F2` (or use the right-click menu) to edit its metadata tags and embedded cover art.
 
+Select multiple tracks with **Ctrl+Click** (toggle individual tracks), **Shift+Click** (select a range from the last clicked track), **Ctrl+Shift+Click** (add a range), or **Ctrl+A** (select all shown tracks). The same modifiers work with arrow keys and in all three library views. Right-click a multiple selection to play, queue, add to a playlist or favourites, or remove the selected tracks together.
+
 ## Sidebar, Playlists & Queue
 
 - **Filtering:** Use the dropdown at the top of the sidebar to browse by **Folders**, **Artists**, **Genres**, **Years**, **Playlists**, or **Albums**.
