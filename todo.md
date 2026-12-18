@@ -5,6 +5,7 @@
 - Check for memory leaks.
 - Add selction of multiple tracks via using Shift or CTRL (same fuctionalities as Windows File Explorer).
 - The media keys don't work when trying to unpause a song.
+- Keep the scroll position in the library when removing a song.
 
 ### Later
 

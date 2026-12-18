@@ -442,6 +442,47 @@ class Database:
             self._conn.commit()
         return changed
 
+    def missing_tracks(self) -> list[dict[str, Any]]:
+        """Return tracks hidden because their files are no longer on disk."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM tracks
+                   WHERE missing=1
+                   ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE,
+                            title COLLATE NOCASE, path COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def remove_missing_tracks(self, track_ids: Iterable[int]) -> int:
+        """Permanently delete specific missing tracks and their play history."""
+        ids = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        removed = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                cur = self._conn.execute(
+                    f"DELETE FROM tracks WHERE missing=1 AND id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+                removed += int(cur.rowcount or 0)
+            self._conn.commit()
+        return removed
+
+    def clear_missing_tracks(self) -> int:
+        """Permanently delete every missing track and its play history."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM tracks WHERE missing=1")
+            self._conn.commit()
+        return int(cur.rowcount or 0)
+
     def remove_tracks_under(self, root: str) -> int:
         root = _norm(root)
         prefix = _normcase(root) + os.sep

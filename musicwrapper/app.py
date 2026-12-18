@@ -1911,6 +1911,43 @@ class MusicWrapperApp:
             self.mark_wrapped_dirty()
         return removed
 
+    def missing_tracks(self) -> list[dict[str, Any]]:
+        """Return tracks hidden because their audio files are missing."""
+        return self.db.missing_tracks()
+
+    def remove_missing_tracks(self, track_ids: list[int] | None = None) -> int:
+        """Permanently delete missing tracks (all when *track_ids* is None).
+
+        Associated listening history, playlist entries and metadata overrides
+        are removed as well.
+        """
+        if track_ids is None:
+            removed = self.db.clear_missing_tracks()
+        else:
+            removed = self.db.remove_missing_tracks(track_ids)
+        if not removed:
+            return 0
+        if self.player is not None and self.player.current:
+            try:
+                current_id = int(self.player.current.get("id"))
+                if self.db.get_track(current_id) is None:
+                    self.player.stop()
+            except (TypeError, ValueError):
+                pass
+        try:
+            existing = {
+                int(track["id"])
+                for track in self.db.all_tracks(include_missing=True)
+                if track.get("id") is not None
+            }
+            self.wav_meta.purge_orphans(existing)
+        except Exception:
+            log.exception("Could not clean up orphaned metadata for missing tracks")
+        self.library_view.refresh(preserve_scroll=True)
+        self.refresh_sidebar()
+        self.mark_wrapped_dirty()
+        return removed
+
     def hidden_tracks(self) -> list[dict[str, Any]]:
         """Return files the user removed from the library."""
         return self.db.hidden_tracks()

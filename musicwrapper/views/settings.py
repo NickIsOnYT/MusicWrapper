@@ -524,6 +524,33 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         self._refresh_removed_count()
 
+        missing_card = self._card(
+            tab, "Missing tracks",
+            "Songs whose files are no longer on disk are hidden from the "
+            "library but kept so Wrapped can include or exclude their history. "
+            "Clearing them permanently deletes those tracks and listening "
+            "history.",
+        )
+        self._missing_count_label = ttk.Label(
+            missing_card, text="", style="CardMuted.TLabel",
+        )
+        self._missing_count_label.pack(anchor="w", pady=(0, 8))
+        self._refresh_missing_count()
+        missing_buttons = ttk.Frame(missing_card, style="Card.TFrame")
+        missing_buttons.pack(anchor="w")
+        RoundButton(
+            missing_buttons, text="Manage missing tracks\u2026",
+            icon=icons.photo(missing_buttons, "edit", 14, theme.ICON),
+            command=self._manage_missing_tracks, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+        RoundButton(
+            missing_buttons, text="Clear all missing tracks\u2026",
+            icon=icons.photo(missing_buttons, "trash", 14, theme.RED),
+            command=self._clear_missing_tracks, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(8, 0))
+
         reset = self._card(
             tab, "Factory reset",
             "Deletes your library, playlists, listening history and settings. "
@@ -993,6 +1020,7 @@ class SettingsView(ttk.Frame):
         self._refresh_wrapped_years()
         self._refresh_wav_size()
         self._refresh_removed_count()
+        self._refresh_missing_count()
 
     def _refresh_wrapped_years(self) -> None:
         years = self._wrapped_data_years()
@@ -1444,6 +1472,22 @@ class SettingsView(ttk.Frame):
             except tk.TclError:
                 pass
 
+    def _refresh_missing_count(self) -> None:
+        try:
+            count = len(self.app.missing_tracks())
+        except Exception:
+            count = 0
+        label = getattr(self, "_missing_count_label", None)
+        if label is not None:
+            text = (
+                "No missing tracks" if count == 0
+                else f"{count:,} missing track{'' if count == 1 else 's'}"
+            )
+            try:
+                label.configure(text=text)
+            except tk.TclError:
+                pass
+
     def _manage_wav_metadata(self) -> None:
         entries = self.app.wav_metadata_entries()
         rows = [
@@ -1541,6 +1585,88 @@ class SettingsView(ttk.Frame):
             rows, "Restore selected", restore_selected,
             empty_text="No removed tracks.",
         )
+
+    def _manage_missing_tracks(self) -> None:
+        entries = self.app.missing_tracks()
+        rows = []
+        for entry in entries:
+            path = str(entry.get("path") or "")
+            title = str(entry.get("title") or "")
+            if not title:
+                title = os.path.basename(path) or "(unknown file)"
+            rows.append((
+                str(entry["id"]),
+                (title, entry.get("artist") or "", path),
+            ))
+        dialog_holder: list[ListDialog] = []
+
+        def remove_selected(selected: list[str]) -> bool:
+            ids: list[int] = []
+            for iid in selected:
+                try:
+                    ids.append(int(iid))
+                except ValueError:
+                    continue
+            if not ids:
+                return False
+            parent = dialog_holder[0] if dialog_holder else self
+            if not ask_confirm(
+                parent, "Remove missing tracks",
+                f"Permanently delete {len(ids):,} selected missing "
+                f"track{'' if len(ids) == 1 else 's'} and their listening "
+                "history?\n\nThis cannot be undone.",
+                confirm_text="Remove",
+            ):
+                return False
+            removed = self.app.remove_missing_tracks(ids)
+            self._refresh_missing_count()
+            if removed:
+                self.app.toast(
+                    f"Removed {removed:,} missing "
+                    f"track{'' if removed == 1 else 's'}."
+                )
+            return removed > 0
+
+        dialog = ListDialog(
+            self, "Missing tracks", "Missing tracks",
+            "These songs are hidden from the library because their files are "
+            "no longer on disk. Removing an entry permanently deletes the "
+            "track and its listening history.",
+            [
+                ("title", "Title", 210),
+                ("artist", "Artist", 170),
+                ("path", "File", 340),
+            ],
+            rows, "Remove selected\u2026", remove_selected,
+            empty_text="No missing tracks.",
+        )
+        dialog_holder.append(dialog)
+
+    def _clear_missing_tracks(self) -> None:
+        try:
+            count = len(self.app.missing_tracks())
+        except Exception:
+            count = 0
+        if count == 0:
+            self.app.toast("There are no missing tracks to clear.")
+            return
+        if not ask_confirm(
+            self, "Clear missing tracks",
+            f"Permanently delete all {count:,} missing "
+            f"track{'' if count == 1 else 's'} and their listening history?\n\n"
+            "This cannot be undone.",
+            confirm_text="Clear all",
+        ):
+            return
+        removed = self.app.remove_missing_tracks()
+        self._refresh_missing_count()
+        if removed:
+            self.app.toast(
+                f"Cleared {removed:,} missing "
+                f"track{'' if removed == 1 else 's'}."
+            )
+        else:
+            self.app.toast("There are no missing tracks to clear.")
 
     def _clear_wav_metadata(self) -> None:
         if not ask_confirm(
