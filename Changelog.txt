@@ -1,4 +1,4 @@
 1.0.5.1
 
-- Fixed some freezing issues introduced by the memory leak fixes
-- Fixed an issue with the database data files only saving in temporary files
+- Fixed some freezing issues introduced by the memory leak fixes.
+- Fixed an issue with the database data files only saving in temporary files.
