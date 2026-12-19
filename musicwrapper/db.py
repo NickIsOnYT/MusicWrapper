@@ -102,6 +102,10 @@ _UNKNOWN_ALBUM = "Unknown Album"
 _UNKNOWN_ARTIST = "Unknown Artist"
 _UNKNOWN_GENRE = "Unknown Genre"
 
+# Keep the write-ahead log small so committed data is folded into the main
+# database regularly instead of accumulating in a very large -wal file.
+_WAL_AUTOCHECKPOINT_PAGES = 256
+
 
 def _group_text(value: Any, unknown: str) -> str:
     """Return trimmed text, folding blanks and placeholder names together."""
@@ -221,10 +225,66 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute(
+            f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_PAGES}"
+        )
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
         self._migrate()
         self._conn.commit()
+        # Fold in any WAL left behind by a previous run or crash.
+        self.checkpoint()
+
+    def checkpoint(self, mode: str = "TRUNCATE") -> bool:
+        """Copy committed WAL pages into the main database file.
+
+        ``TRUNCATE`` also empties the WAL so its on-disk size cannot stay
+        larger than necessary.  Returns False if another connection prevented
+        a complete checkpoint.
+        """
+        mode = str(mode or "TRUNCATE").upper()
+        if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            mode = "TRUNCATE"
+        with self._lock:
+            try:
+                self._conn.commit()
+                previous_timeout = self._conn.execute(
+                    "PRAGMA busy_timeout"
+                ).fetchone()[0]
+                self._conn.execute("PRAGMA busy_timeout=250")
+                try:
+                    row = self._conn.execute(
+                        f"PRAGMA wal_checkpoint({mode})"
+                    ).fetchone()
+                finally:
+                    self._conn.execute(
+                        f"PRAGMA busy_timeout={int(previous_timeout)}"
+                    )
+            except (sqlite3.Error, TypeError, ValueError):
+                return False
+        if row is None:
+            return False
+        try:
+            return int(row[0]) == 0
+        except (TypeError, ValueError, IndexError):
+            return False
+
+    def wal_size(self) -> int:
+        """Return the current size of the write-ahead log in bytes."""
+        try:
+            return os.path.getsize(str(self.path) + "-wal")
+        except OSError:
+            return 0
+
+    def trim_wal(self, min_bytes: int = 256 * 1024) -> bool:
+        """Truncate an oversized WAL during normal operation."""
+        try:
+            main_size = self.path.stat().st_size
+        except OSError:
+            main_size = 0
+        if self.wal_size() <= max(int(min_bytes), main_size):
+            return False
+        return self.checkpoint("TRUNCATE")
 
     def _migrate(self) -> None:
         playlist_columns = {
@@ -1237,6 +1297,7 @@ class Database:
         with self._lock:
             try:
                 self._conn.commit()
+                self.checkpoint()
                 self._conn.close()
             except sqlite3.Error:
                 pass

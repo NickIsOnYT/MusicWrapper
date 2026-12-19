@@ -1,11 +1,4 @@
-1.0.4.2
+1.0.5.1
 
-- Improved shuffle.
-- Made the sidebar width persistent on restart.
-- Added a button to clear tracks marked as "missing".
-- Added a button and a window to manage tracks marked as "missing" (like the manage metadata overrides button/window).
-- Added track selection using Shift and CTRL.
-- Added pressing up and down arrows taking you to the start and end of text boxes.
-- Made the scroll wheel only scroll the page in settings.
-- Fixed a few memory leaks.
-- 
+- Fixed some freezing issues introduced by the memory leak fixes
+- Fixed an issue with the database data files only saving in temporary files

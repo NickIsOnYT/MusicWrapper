@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -61,6 +62,10 @@ class MusicWrapperApp:
             if not guard.claim(self._request_instance_activation):
                 try:
                     self.db.close()
+                except Exception:
+                    pass
+                try:
+                    self.wav_meta.close()
                 except Exception:
                     pass
                 raise single_instance.AlreadyRunning
@@ -119,6 +124,7 @@ class MusicWrapperApp:
         self._sidebar_restore_attempts = 0
         self._sidebar_saved_width: int | None = None
         self._misc_afters: set[str] = set()
+        self._db_maintenance_at = 0.0
         self._pending_toast: tuple[str, int] | None = None
         self._wrapped_popup_after: str | None = None
         self.settings_window: SettingsWindow | None = None
@@ -1373,9 +1379,17 @@ class MusicWrapperApp:
             self.db.set_setting("sidebar_mode", mode)
         except Exception:
             log.exception("Could not save the sidebar category")
+        had_filter = any(value is not None for value in (
+            self.folder_filter, self.playlist_filter, self.album_filter,
+            self.artist_filter, self.genre_filter, self.year_filter,
+        ))
         self._clear_library_filters()
         self.sidebar.set_mode(mode)
-        self.library_view.refresh(preserve_scroll=False)
+        # Switching sidebar categories only changes the library when a filter
+        # was active.  Avoid rebuilding every track row (and its artwork) just
+        # because the sidebar mode changed.
+        if had_filter:
+            self.library_view.refresh(preserve_scroll=False)
 
     def _schedule_sidebar_restore(self, delay: int = 0) -> None:
         if self._closing or self._sidebar_width_pending is None:
@@ -2454,6 +2468,11 @@ class MusicWrapperApp:
             self.wav_meta.purge_orphans(existing)
         except Exception:
             log.exception("Could not clean up orphaned metadata after scanning")
+        try:
+            self.db.checkpoint()
+            self.wav_meta.checkpoint()
+        except Exception:
+            log.exception("Could not checkpoint the library database")
         self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
@@ -2510,10 +2529,24 @@ class MusicWrapperApp:
         else:
             self.root.title(config.APP_NAME)
 
+    def _maintain_databases(self) -> None:
+        now = time.monotonic()
+        if now - self._db_maintenance_at < 5.0:
+            return
+        self._db_maintenance_at = now
+        for label, store in (
+            ("library", self.db), ("sidecar", self.wav_meta),
+        ):
+            try:
+                store.trim_wal()
+            except Exception:
+                log.exception("Could not trim the %s database WAL", label)
+
     def _tick(self) -> None:
         if self._closing:
             return
         try:
+            self._maintain_databases()
             for poll in (
                 self._poll_tray_events,
                 self._poll_instance_events,
@@ -2852,6 +2885,10 @@ class MusicWrapperApp:
                 self.player.shutdown()
             except Exception:
                 pass
+        try:
+            self.wav_meta.close()
+        except Exception:
+            pass
         try:
             self.db.close()
         except Exception:

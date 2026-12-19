@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -40,6 +41,9 @@ class Sidebar(tk.Frame):
         self._values: list[Any] = []
         self._row_images: list[Any] = []
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
+        self._photo_cache: OrderedDict[Any, Any] = OrderedDict()
+        self._photo_cache_weights: dict[Any, int] = {}
+        self._photo_cache_bytes = 0
         self._updating = False
         self._skip_favorite_album_select = False
         self._logo_photo = None
@@ -122,6 +126,9 @@ class Sidebar(tk.Frame):
         self._row_images.clear()
         self._values.clear()
         self._cover_cache.clear()
+        self._photo_cache.clear()
+        self._photo_cache_weights.clear()
+        self._photo_cache_bytes = 0
         self._logo_photo = None
         super().destroy()
 
@@ -390,25 +397,67 @@ class Sidebar(tk.Frame):
         self._cover_cache[playlist_id] = (updated, data)
         return data
 
+    _PHOTO_CACHE_LIMIT_BYTES = 32 * 1024 * 1024
+    _PHOTO_CACHE_LIMIT_ENTRIES = 4096
+
+    def _cached_photo(self, key: Any, factory):
+        cached = self._photo_cache.get(key)
+        if cached is not None:
+            self._photo_cache.move_to_end(key)
+            return cached
+        photo = factory()
+        weight = max(1, photo.width()) * max(1, photo.height()) * 4 + 512
+        if key in self._photo_cache:
+            self._photo_cache_bytes -= self._photo_cache_weights.pop(key, 0)
+        self._photo_cache[key] = photo
+        self._photo_cache_weights[key] = weight
+        self._photo_cache_bytes += weight
+        self._photo_cache.move_to_end(key)
+        while self._photo_cache and (
+            len(self._photo_cache) > self._PHOTO_CACHE_LIMIT_ENTRIES
+            or self._photo_cache_bytes > self._PHOTO_CACHE_LIMIT_BYTES
+        ):
+            old_key, _old_photo = self._photo_cache.popitem(last=False)
+            self._photo_cache_bytes -= self._photo_cache_weights.pop(old_key, 0)
+        if self._photo_cache_bytes < 0:
+            self._photo_cache_bytes = 0
+        return photo
+
+    def _icon_photo(self, name: str, size: int):
+        return self._cached_photo(
+            ("icon", name, size, theme.ICON),
+            lambda: icons.photo(self.item_list, name, size, theme.ICON),
+        )
+
     def _row_photo(self, value: Any, payload: Any):
         # Every row uses a 34px square so icons and cover art share the same
         # left edge, text column and vertical centre.
         size = 34
         if self._mode == "folders":
-            return icons.photo(self.item_list, payload or "folder", size, theme.ICON)
+            return self._icon_photo(payload or "folder", size)
         if self._mode in {"artists", "genres", "years"}:
-            return icons.photo(self.item_list, payload or "music", size, theme.ICON)
+            return self._icon_photo(payload or "music", size)
         if self._mode == "albums":
             if value is None:
-                return icons.photo(self.item_list, "library", size, theme.ICON)
-            return artwork.cover_photo(payload, size, self.item_list)
+                return self._icon_photo("library", size)
+            return self._cached_photo(
+                ("album", size, payload),
+                lambda: artwork.cover_photo(payload, size, self.item_list),
+            )
         if value is None:
-            return icons.photo(self.item_list, "library", size, theme.ICON)
+            return self._icon_photo("library", size)
         playlist = payload or {}
-        art_keys = self.app.db.playlist_cover_keys(int(value))
+        art_keys = tuple(self.app.db.playlist_cover_keys(int(value)))
         cover = self._playlist_cover_bytes(playlist)
-        return artwork.playlist_cover_photo(
-            art_keys, cover, size, self.item_list, theme.SIDEBAR
+        key = (
+            "playlist", int(value), float(playlist.get("updated_at") or 0),
+            art_keys, bool(cover), size,
+        )
+        return self._cached_photo(
+            key,
+            lambda: artwork.playlist_cover_photo(
+                list(art_keys), cover, size, self.item_list, theme.SIDEBAR
+            ),
         )
 
     def _render_list(self) -> None:
@@ -478,10 +527,15 @@ class Sidebar(tk.Frame):
                             label += f"  -  {artist}"
                         payload = int(item["track_id"])
                         art_key = item.get("song_art_key")
-                    photo = (
-                        artwork.cover_photo(art_key, 30, self.item_list)
-                        if art_key else icons.photo(self.item_list, icon, 30, theme.ICON)
-                    )
+                    if art_key:
+                        photo = self._cached_photo(
+                            ("cover", 30, art_key),
+                            lambda key=art_key: artwork.cover_photo(
+                                key, 30, self.item_list
+                            ),
+                        )
+                    else:
+                        photo = self._icon_photo(icon, 30)
                     self._values.append((kind, payload))
                     self._row_images.append(photo)
                     self.item_list.insert(parent, "end", iid=str(row),

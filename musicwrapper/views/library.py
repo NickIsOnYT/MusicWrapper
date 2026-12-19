@@ -128,6 +128,8 @@ class LibraryView(ttk.Frame):
         self._empty_photo: ImageTk.PhotoImage | None = None
         self._search_icon: ImageTk.PhotoImage | None = None
         self._art_cache: OrderedDict[Any, ImageTk.PhotoImage] = OrderedDict()
+        self._art_cache_weights: dict[Any, int] = {}
+        self._art_cache_bytes = 0
         self._tree_photos: dict[int, ImageTk.PhotoImage] = {}
         self._grid_photos: list[ImageTk.PhotoImage] = []
         self._scroll_after: str | None = None
@@ -146,7 +148,6 @@ class LibraryView(ttk.Frame):
         self._grid_rendering = False
         self._grid_first = 0.0
         self._build()
-        self.refresh()
 
     # ------------------------------------------------------------------ layout
     def _build(self) -> None:
@@ -936,13 +937,32 @@ class LibraryView(ttk.Frame):
             anchor="n", fill=theme.MUTED, font=theme.font(8),
         )
 
+    _ART_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+    _ART_CACHE_LIMIT_ENTRIES = 8192
+
     def _cache_photo(self, key: Any, photo: ImageTk.PhotoImage) -> ImageTk.PhotoImage:
         cache = self._art_cache
+        if key in cache:
+            self._art_cache_bytes -= self._art_cache_weights.pop(key, 0)
+        weight = max(1, photo.width()) * max(1, photo.height()) * 4 + 512
         cache[key] = photo
+        self._art_cache_weights[key] = weight
+        self._art_cache_bytes += weight
         cache.move_to_end(key)
-        while len(cache) > 256:
-            cache.popitem(last=False)
+        while cache and (
+            len(cache) > self._ART_CACHE_LIMIT_ENTRIES
+            or self._art_cache_bytes > self._ART_CACHE_LIMIT_BYTES
+        ):
+            old_key, _old_photo = cache.popitem(last=False)
+            self._art_cache_bytes -= self._art_cache_weights.pop(old_key, 0)
+        if self._art_cache_bytes < 0:
+            self._art_cache_bytes = 0
         return photo
+
+    def _clear_art_cache(self) -> None:
+        self._art_cache.clear()
+        self._art_cache_weights.clear()
+        self._art_cache_bytes = 0
 
     def _art_photo(self, art_key: str | None, size: int,
                    parent: tk.Misc) -> ImageTk.PhotoImage:
@@ -2516,7 +2536,7 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._scroll_after = None
-        self._art_cache.clear()
+        self._clear_art_cache()
         self._tree_photos.clear()
         self._grid_photos.clear()
         self._details_photos.clear()

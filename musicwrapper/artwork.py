@@ -11,9 +11,23 @@ from tkinter import ttk
 
 from . import config, icons, theme
 
-_ART_CACHE: OrderedDict[tuple[str, int], Image.Image | None] = OrderedDict()
+_ART_CACHE: OrderedDict[tuple[str, int], tuple[Image.Image | None, int]] = OrderedDict()
 _UNKNOWN_CACHE: OrderedDict[tuple[int, str], Image.Image] = OrderedDict()
 _CACHE_LIMIT = 256
+# Bound decoded artwork by memory instead of a small entry count.  Entry-count
+# limits make large libraries reload every cover on each redraw (the cache
+# thrashes), while a byte budget keeps memory in check and still holds
+# thousands of small thumbnails.
+_ART_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
+_ART_CACHE_LIMIT_ENTRIES = 8192
+_art_cache_bytes = 0
+
+
+def _image_weight(image: Image.Image | None) -> int:
+    if image is None:
+        return 64
+    bands = max(1, len(image.getbands()))
+    return image.width * image.height * bands + 512
 
 
 def _cache_put(cache: OrderedDict, key: Any, value: Any,
@@ -24,14 +38,32 @@ def _cache_put(cache: OrderedDict, key: Any, value: Any,
         cache.popitem(last=False)
 
 
+def _art_cache_put(key: tuple[str, int], image: Image.Image | None) -> None:
+    global _art_cache_bytes
+    old = _ART_CACHE.pop(key, None)
+    if old is not None:
+        _art_cache_bytes -= old[1]
+    weight = _image_weight(image)
+    _ART_CACHE[key] = (image, weight)
+    _art_cache_bytes += weight
+    while _ART_CACHE and (
+        len(_ART_CACHE) > _ART_CACHE_LIMIT_ENTRIES
+        or _art_cache_bytes > _ART_CACHE_LIMIT_BYTES
+    ):
+        _removed_key, (_removed_image, removed_weight) = _ART_CACHE.popitem(last=False)
+        _art_cache_bytes -= removed_weight
+    if _art_cache_bytes < 0:
+        _art_cache_bytes = 0
+
+
 def load_art(art_key: str | None, size: int) -> Image.Image | None:
     """Return square cover art from the metadata cache, or None."""
     if not art_key:
         return None
     key = (str(art_key), int(size))
     if key in _ART_CACHE:
-        cached = _ART_CACHE.pop(key)
-        _ART_CACHE[key] = cached
+        cached, weight = _ART_CACHE.pop(key)
+        _ART_CACHE[key] = (cached, weight)
         return cached.copy() if cached is not None else None
     path = config.ART_CACHE_DIR / f"{art_key}.img"
     image: Image.Image | None = None
@@ -42,7 +74,7 @@ def load_art(art_key: str | None, size: int) -> Image.Image | None:
                 image = ImageOps.fit(source.convert("RGB"), (size, size), Image.LANCZOS)
         except Exception:
             image = None
-    _cache_put(_ART_CACHE, key, image)
+    _art_cache_put(key, image)
     return image.copy() if image is not None else None
 
 
@@ -133,7 +165,9 @@ def radius_for(size: int, factor: float = 0.12) -> int:
 
 
 def clear_caches() -> None:
+    global _art_cache_bytes
     _ART_CACHE.clear()
+    _art_cache_bytes = 0
     _UNKNOWN_CACHE.clear()
 
 

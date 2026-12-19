@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS wav_art (
 );
 """
 
+_WAL_AUTOCHECKPOINT_PAGES = 256
+
 # Fields stored in the sidecar (all are nullable - None means "not overridden").
 _FIELDS = ("title", "artist", "album", "genre", "year",
            "track_number", "disc_number", "art_key")
@@ -53,9 +55,57 @@ class WavMetaStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute(
+            f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_PAGES}"
+        )
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        self.checkpoint()
         self._restore_art_cache()
+
+    def checkpoint(self, mode: str = "TRUNCATE") -> bool:
+        """Copy committed WAL pages into the sidecar database file."""
+        mode = str(mode or "TRUNCATE").upper()
+        if mode not in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}:
+            mode = "TRUNCATE"
+        with self._lock:
+            try:
+                self._conn.commit()
+                previous_timeout = self._conn.execute(
+                    "PRAGMA busy_timeout"
+                ).fetchone()[0]
+                self._conn.execute("PRAGMA busy_timeout=250")
+                try:
+                    row = self._conn.execute(
+                        f"PRAGMA wal_checkpoint({mode})"
+                    ).fetchone()
+                finally:
+                    self._conn.execute(
+                        f"PRAGMA busy_timeout={int(previous_timeout)}"
+                    )
+            except (sqlite3.Error, TypeError, ValueError):
+                return False
+        if row is None:
+            return False
+        try:
+            return int(row[0]) == 0
+        except (TypeError, ValueError, IndexError):
+            return False
+
+    def wal_size(self) -> int:
+        try:
+            return os.path.getsize(str(self._path) + "-wal")
+        except OSError:
+            return 0
+
+    def trim_wal(self, min_bytes: int = 256 * 1024) -> bool:
+        try:
+            main_size = self._path.stat().st_size
+        except OSError:
+            main_size = 0
+        if self.wal_size() <= max(int(min_bytes), main_size):
+            return False
+        return self.checkpoint("TRUNCATE")
 
     def _restore_art_cache(self) -> None:
         """Re-populate the main art cache from wav_art for any missing files."""
@@ -278,7 +328,10 @@ class WavMetaStore:
         return len(stale)
 
     def close(self) -> None:
-        try:
-            self._conn.close()
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                self._conn.commit()
+                self.checkpoint()
+                self._conn.close()
+            except Exception:
+                pass
