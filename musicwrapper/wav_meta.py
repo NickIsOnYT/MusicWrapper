@@ -10,7 +10,7 @@ import os
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from . import config
 
@@ -49,6 +49,7 @@ class WavMetaStore:
         self._path = Path(path) if path else _DB_PATH
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._revision = 0
         self._conn = sqlite3.connect(
             str(self._path), check_same_thread=False, timeout=30
         )
@@ -62,6 +63,14 @@ class WavMetaStore:
         self._conn.commit()
         self.checkpoint()
         self._restore_art_cache()
+
+    def revision(self) -> int:
+        """Return a counter that increments whenever overrides change."""
+        with self._lock:
+            return int(self._revision)
+
+    def _bump_revision(self) -> None:
+        self._revision = int(self._revision) + 1
 
     def checkpoint(self, mode: str = "TRUNCATE") -> bool:
         """Copy committed WAL pages into the sidecar database file."""
@@ -191,6 +200,7 @@ class WavMetaStore:
                 ),
             )
             self._conn.commit()
+            self._bump_revision()
 
         return art_key
 
@@ -257,6 +267,31 @@ class WavMetaStore:
 
     # ------------------------------------------------------------------ maintenance
 
+    def has_overrides(self) -> bool:
+        """Return whether any sidecar metadata row exists."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM wav_metadata LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def sidebar_overrides(self) -> dict[int, dict[str, Any]]:
+        """Return only override fields that can affect sidebar aggregates."""
+        fields = ("artist", "album", "genre", "year", "art_key")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_id, artist, album, genre, year, art_key "
+                "FROM wav_metadata"
+            ).fetchall()
+        result: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            if all(row[field] is None for field in fields):
+                continue
+            result[int(row["track_id"])] = {
+                field: row[field] for field in fields
+            }
+        return result
+
     def track_ids(self) -> list[int]:
         """Return all track IDs that have sidecar entries."""
         with self._lock:
@@ -280,7 +315,35 @@ class WavMetaStore:
                 "DELETE FROM wav_metadata WHERE track_id=?", (int(track_id),)
             )
             self._conn.commit()
-        return int(cur.rowcount or 0)
+            removed = int(cur.rowcount or 0)
+            if removed:
+                self._bump_revision()
+        return removed
+
+    def remove_many(self, track_ids: Iterable[int]) -> int:
+        """Delete several sidecar entries in one transaction."""
+        ids: list[int] = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        removed = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                cur = self._conn.execute(
+                    f"DELETE FROM wav_metadata WHERE track_id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+                removed += int(cur.rowcount or 0)
+            self._conn.commit()
+            if removed:
+                self._bump_revision()
+        return removed
 
     def size_bytes(self) -> int:
         """Return the on-disk size of the sidecar database, WAL included."""
@@ -306,6 +369,7 @@ class WavMetaStore:
             cur = self._conn.execute("DELETE FROM wav_metadata")
             self._conn.execute("DELETE FROM wav_art")
             self._conn.commit()
+            self._bump_revision()
         return cur.rowcount
 
     def purge_orphans(self, existing_ids: set[int]) -> int:
@@ -325,6 +389,7 @@ class WavMetaStore:
                     chunk,
                 )
             self._conn.commit()
+            self._bump_revision()
         return len(stale)
 
     def close(self) -> None:

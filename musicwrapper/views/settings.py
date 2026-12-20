@@ -1458,9 +1458,12 @@ class SettingsView(ttk.Frame):
 
     def _refresh_removed_count(self) -> None:
         try:
-            count = len(self.app.hidden_tracks())
+            count = self.app.db.hidden_track_count()
         except Exception:
-            count = 0
+            try:
+                count = len(self.app.hidden_tracks())
+            except Exception:
+                count = 0
         label = getattr(self, "_removed_count_label", None)
         if label is not None:
             text = (
@@ -1474,9 +1477,12 @@ class SettingsView(ttk.Frame):
 
     def _refresh_missing_count(self) -> None:
         try:
-            count = len(self.app.missing_tracks())
+            count = self.app.db.missing_track_count()
         except Exception:
-            count = 0
+            try:
+                count = len(self.app.missing_tracks())
+            except Exception:
+                count = 0
         label = getattr(self, "_missing_count_label", None)
         if label is not None:
             text = (
@@ -1644,9 +1650,12 @@ class SettingsView(ttk.Frame):
 
     def _clear_missing_tracks(self) -> None:
         try:
-            count = len(self.app.missing_tracks())
+            count = self.app.db.missing_track_count()
         except Exception:
-            count = 0
+            try:
+                count = len(self.app.missing_tracks())
+            except Exception:
+                count = 0
         if count == 0:
             self.app.toast("There are no missing tracks to clear.")
             return

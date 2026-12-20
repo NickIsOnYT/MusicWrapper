@@ -1,6 +1,7 @@
 """Library screen: a plain table of songs with search, sorting and folder tools."""
 from __future__ import annotations
 
+import bisect
 import json
 import os
 from collections import OrderedDict
@@ -8,12 +9,33 @@ import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
 from tkinter import ttk
-from typing import Any
+from typing import Any, Iterable
 
 from PIL import ImageTk
 
 from .. import artwork, formatting, icons, theme
 from ..ui_controls import RoundButton
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _path_under(path: str, root: str) -> bool:
+    norm_path = os.path.normcase(os.path.normpath(str(path)))
+    norm_root = os.path.normcase(os.path.normpath(str(root)))
+    prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+    return norm_path == norm_root or norm_path.startswith(prefix)
 
 # Every column the table can show. The order here is the order used on screen.
 COLUMN_SPECS: dict[str, tuple[str, int, str]] = {
@@ -130,11 +152,20 @@ class LibraryView(ttk.Frame):
         self._art_cache: OrderedDict[Any, ImageTk.PhotoImage] = OrderedDict()
         self._art_cache_weights: dict[Any, int] = {}
         self._art_cache_bytes = 0
+        self._art_generation = artwork.cache_generation()
         self._tree_photos: dict[int, ImageTk.PhotoImage] = {}
+        self._tree_row_iids: list[str] = []
+        self._tree_rows: dict[str, tuple[Any, ...]] = {}
+        self._tree_order: list[str] = []
         self._grid_photos: list[ImageTk.PhotoImage] = []
         self._scroll_after: str | None = None
         self._details_rows: list[tuple[str, Any, int, int]] = []
+        self._details_offsets: list[int] = []
+        self._details_total_height = 0
+        self._details_first = 0.0
+        self._details_rendering = False
         self._details_layout_after: str | None = None
+        self._details_track_rows: dict[int, int] = {}
         self._column_fit_after: str | None = None
         self._column_width_overrides: dict[str, int] = self._load_column_widths()
         self._widths_before_resize: dict[str, int] = {}
@@ -147,6 +178,26 @@ class LibraryView(ttk.Frame):
         self._grid_redraw_after: str | None = None
         self._grid_rendering = False
         self._grid_first = 0.0
+        self._grid_layout_cache: dict[int, list[tuple[str, Any]]] = {}
+        self._grid_row_cache: dict[int, Any] = {}
+        self._grid_hover_index: int | None = None
+        self._visible_ids_cache: set[int] = set()
+        self._visible_index: dict[int, int] = {}
+        self._playlist_ids_cache: dict[int, set[int]] = {}
+        self._rendered_signature: Any = None
+        self._tree_ids: list[int] = []
+        self._tree_photo_range: tuple[int, int] = (-1, -1)
+        self._tree_photo_after: str | None = None
+        self._tree_row_keys: dict[str, Any] = {}
+        self._tree_row_map: dict[int, int] = {}
+        self._tree_render_meta: Any = None
+        self._suppress_search = False
+        self._fit_cache: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._stats_cache: dict[str, Any] = {
+            "tracks": 0, "seconds": 0, "artists": 0, "albums": 0,
+        }
+        self._stats_loaded = False
+        self._visible_seconds = 0.0
         self._build()
 
     # ------------------------------------------------------------------ layout
@@ -249,7 +300,7 @@ class LibraryView(ttk.Frame):
             self.tree_frame, bg=theme.PANEL, highlightthickness=0, bd=0,
         )
         self.details_canvas.configure(yscrollcommand=self._on_details_yscroll)
-        self.details_canvas.bind("<Configure>", lambda _e: self._draw_details_canvas())
+        self.details_canvas.bind("<Configure>", lambda _e: self._schedule_details_redraw())
         self.details_canvas.bind("<Button-1>", self._details_click)
         self.details_canvas.bind("<Double-1>", self._details_double_click)
         self.details_canvas.bind("<Button-3>", self._details_context_menu)
@@ -623,6 +674,8 @@ class LibraryView(ttk.Frame):
                 self.tree.column(column, width=width, minwidth=minimum[column])
             else:
                 self.tree.column(column, width=width, minwidth=minimum[column])
+        if self._uses_details_canvas():
+            self._schedule_details_redraw()
 
     def _uses_details_canvas(self) -> bool:
         return self._view_mode == "details_plus" and self._sort_key == "track"
@@ -632,12 +685,27 @@ class LibraryView(ttk.Frame):
         view.yview(*args)
 
     def _on_tree_yscroll(self, first: str, last: str) -> None:
-        if not self._uses_details_canvas():
-            self.tree_scrollbar.set(first, last)
+        if self._uses_details_canvas():
+            return
+        self.tree_scrollbar.set(first, last)
+        if self._view_mode == "details_plus":
+            self._schedule_tree_photos()
 
     def _on_details_yscroll(self, first: str, last: str) -> None:
-        if self._uses_details_canvas():
-            self.tree_scrollbar.set(first, last)
+        if not self._uses_details_canvas():
+            return
+        self.tree_scrollbar.set(first, last)
+        try:
+            value = float(first)
+        except (TypeError, ValueError):
+            return
+        if self._details_rendering:
+            self._details_first = value
+            return
+        if abs(value - self._details_first) < 1e-9:
+            return
+        self._details_first = value
+        self._schedule_details_redraw()
 
     def _schedule_details_layout(self, _event=None) -> None:
         if self._details_layout_after is None:
@@ -794,6 +862,9 @@ class LibraryView(ttk.Frame):
         self._grid_redraw_after = self.after_idle(self._render_grid)
 
     def _grid_layout(self, columns: int) -> list[tuple[str, Any]]:
+        cached = self._grid_layout_cache.get(columns)
+        if cached is not None:
+            return cached
         rows: list[tuple[str, Any]] = []
         current: list[tuple[int, dict[str, Any]]] = []
         previous_group = None
@@ -812,27 +883,49 @@ class LibraryView(ttk.Frame):
                 current = []
         if current:
             rows.append(("tracks", current))
+        self._grid_layout_cache[columns] = rows
         return rows
+
+    def _grid_row_tops(self, columns: int) -> tuple[list[int], int, list[int]]:
+        cached = self._grid_row_cache.get(columns)
+        if cached is not None:
+            return cached  # type: ignore[return-value]
+        layout = self._grid_layout(columns)
+        tops: list[int] = []
+        index_tops = [GRID_PAD] * len(self._visible)
+        y = GRID_PAD
+        total_height = GRID_PAD * 2
+        for position, (kind, payload) in enumerate(layout):
+            tops.append(y)
+            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+            if kind == "tracks":
+                for track_index, _track in payload:
+                    if 0 <= track_index < len(index_tops):
+                        index_tops[track_index] = y
+            total_height += row_height
+            if position:
+                total_height += GRID_GAP
+            y += row_height + GRID_GAP
+        result = (tops, max(GRID_PAD * 2, total_height), index_tops)
+        self._grid_row_cache[columns] = result  # type: ignore[assignment]
+        return result
 
     @staticmethod
     def _disc_group(track: dict[str, Any]) -> tuple[tuple[Any, ...], str]:
-        artist = str(track.get("artist") or "Unknown Artist").strip()
-        album = str(track.get("album") or "Unknown Album").strip()
-        try:
-            disc = int(track.get("disc_number") or 0)
-        except (TypeError, ValueError):
-            disc = 0
+        artist = str(track.get("artist") or "Unknown Artist").strip() or "Unknown Artist"
+        album = str(track.get("album") or "Unknown Album").strip() or "Unknown Album"
+        disc = _to_int(track.get("disc_number"), 0)
+        album_key = album.casefold()
+        artist_key = artist.casefold()
+        if album_key == "unknown album":
+            base = (artist_key, album_key)
+            name = f"{artist} - Unknown Album"
+        else:
+            base = (album_key, artist_key)
+            name = album
         if disc <= 0:
-            return (("no-disc",), "No disc number")
-        if not album or album.casefold() == "unknown album":
-            return (
-                (album.casefold(), artist.casefold(), disc),
-                f"{artist} - Unknown Album · Disc {disc}",
-            )
-        return (
-            (album.casefold(), disc),
-            f"{album} · Disc {disc}",
-        )
+            return (("no-disc", *base), f"{name} · No disc number")
+        return (("disc", *base, disc), f"{name} · Disc {disc}")
 
     def _grid_metrics(self) -> tuple[int, int, int, int, int]:
         width = max(self.grid_canvas.winfo_width(), GRID_TILE_W + GRID_PAD * 2)
@@ -843,12 +936,7 @@ class LibraryView(ttk.Frame):
         left = max(GRID_PAD, (width - total_width) // 2)
         layout = self._grid_layout(columns)
         rows = len(layout)
-        total_height = (
-            GRID_PAD * 2
-            + sum(GRID_SECTION_H if kind == "separator" else GRID_TILE_H
-                  for kind, _items in layout)
-            + max(0, rows - 1) * GRID_GAP
-        )
+        _tops, total_height, _index_tops = self._grid_row_tops(columns)
         return width, columns, left, rows, total_height
 
     def _render_grid(self) -> None:
@@ -866,6 +954,7 @@ class LibraryView(ttk.Frame):
                 self._grid_first = 0.0
 
     def _draw_grid(self) -> None:
+        self._ensure_art_generation()
         canvas = self.grid_canvas
         canvas.delete("all")
         self._grid_photos = []
@@ -877,22 +966,23 @@ class LibraryView(ttk.Frame):
         view_top = canvas.canvasy(0)
         view_bottom = view_top + max(1, canvas.winfo_height())
         layout = self._grid_layout(columns)
-        y = GRID_PAD
-        for kind, payload in layout:
-            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
-            if y + row_height >= view_top - GRID_GAP and y <= view_bottom:
-                if kind == "separator":
-                    canvas.create_line(left, y + 4, width - left, y + 4,
-                                       fill=theme.BORDER, width=1)
-                    canvas.create_text(
-                        left, y + 7, text=payload, anchor="nw",
-                        fill=theme.MUTED, font=theme.font(8, "bold"),
-                    )
-                else:
-                    for column, (index, track) in enumerate(payload):
-                        x = left + column * (GRID_TILE_W + GRID_GAP)
-                        self._draw_grid_tile(canvas, x, y, index, track)
-            y += row_height + GRID_GAP
+        tops, _total, _index_tops = self._grid_row_tops(columns)
+        first = max(0, bisect.bisect_right(tops, view_top - GRID_GAP) - 1)
+        end = min(len(layout), bisect.bisect_left(tops, view_bottom + GRID_GAP) + 1)
+        for row in range(first, end):
+            kind, payload = layout[row]
+            y = tops[row]
+            if kind == "separator":
+                canvas.create_line(left, y + 4, width - left, y + 4,
+                                   fill=theme.BORDER, width=1)
+                canvas.create_text(
+                    left, y + 7, text=payload, anchor="nw",
+                    fill=theme.MUTED, font=theme.font(8, "bold"),
+                )
+            else:
+                for column, (index, track) in enumerate(payload):
+                    x = left + column * (GRID_TILE_W + GRID_GAP)
+                    self._draw_grid_tile(canvas, x, y, index, track)
 
     def _draw_grid_tile(self, canvas: tk.Canvas, x: int, y: int,
                         index: int, track: dict[str, Any]) -> None:
@@ -963,10 +1053,56 @@ class LibraryView(ttk.Frame):
         self._art_cache.clear()
         self._art_cache_weights.clear()
         self._art_cache_bytes = 0
+        self._fit_cache.clear()
+
+    def _forget_tree_photos(self) -> None:
+        first, last = self._tree_photo_range
+        if first >= 0 and self._tree_row_iids:
+            for row in range(max(0, first), min(len(self._tree_row_iids), last)):
+                try:
+                    self.tree.item(self._tree_row_iids[row], image="")
+                except tk.TclError:
+                    pass
+        self._tree_photos.clear()
+        self._tree_photo_range = (-1, -1)
+
+    def _ensure_art_generation(self) -> None:
+        generation = artwork.cache_generation()
+        if generation == self._art_generation:
+            return
+        self._art_generation = generation
+        self._clear_art_cache()
+        self._forget_tree_photos()
+        self._grid_photos.clear()
+        self._details_photos.clear()
+        if self._view_mode == "grid":
+            if not self._grid_rendering:
+                self._schedule_grid_redraw()
+        elif self._uses_details_canvas():
+            if not self._details_rendering:
+                self._schedule_details_redraw()
+        elif self._view_mode == "details_plus":
+            self._schedule_tree_photos()
+
+    def clear_caches(self) -> None:
+        """Drop widget-level image caches after artwork caches changed."""
+        self._art_generation = artwork.cache_generation()
+        self._clear_art_cache()
+        self._forget_tree_photos()
+        self._grid_photos.clear()
+        self._details_photos.clear()
+        self._empty_photo = None
+        if self._view_mode == "grid":
+            self._schedule_grid_redraw()
+        elif self._uses_details_canvas():
+            self._schedule_details_redraw()
+        elif self._view_mode == "details_plus":
+            self._schedule_tree_photos()
 
     def _art_photo(self, art_key: str | None, size: int,
                    parent: tk.Misc) -> ImageTk.PhotoImage:
-        key = (art_key, int(size))
+        self._ensure_art_generation()
+        key = (self._art_generation, art_key, int(size))
         photo = self._art_cache.get(key)
         if photo is not None:
             self._art_cache.move_to_end(key)
@@ -991,17 +1127,20 @@ class LibraryView(ttk.Frame):
         if x > cell_x + GRID_TILE_W:
             return None
         content_y = self.grid_canvas.canvasy(y)
-        top = GRID_PAD
-        for kind, payload in self._grid_layout(columns):
-            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
-            if top <= content_y <= top + row_height:
-                if kind != "tracks":
-                    return None
-                if column >= len(payload):
-                    return None
-                return payload[column][0]
-            top += row_height + GRID_GAP
-        return None
+        layout = self._grid_layout(columns)
+        tops, _total, _index_tops = self._grid_row_tops(columns)
+        row = bisect.bisect_right(tops, content_y) - 1
+        if row < 0 or row >= len(layout):
+            return None
+        kind, payload = layout[row]
+        row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
+        if not (tops[row] <= content_y <= tops[row] + row_height):
+            return None
+        if kind != "tracks":
+            return None
+        if column >= len(payload):
+            return None
+        return payload[column][0]
 
     def _grid_click(self, event) -> None:
         self.grid_canvas.focus_set()
@@ -1052,13 +1191,79 @@ class LibraryView(ttk.Frame):
 
     def _grid_motion(self, event) -> None:
         index = self._grid_index_at(event.x, event.y)
+        if index == self._grid_hover_index:
+            return
+        self._grid_hover_index = index
         self.grid_canvas.configure(cursor="hand2" if index is not None else "")
 
     # ------------------------------------------------------------------ data
+    def invalidate_playlist_cache(self, playlist_id: int | None = None) -> None:
+        if playlist_id is None:
+            self._playlist_ids_cache.clear()
+        else:
+            try:
+                self._playlist_ids_cache.pop(int(playlist_id), None)
+            except (TypeError, ValueError):
+                self._playlist_ids_cache.clear()
+
     def refresh(self, preserve_scroll: bool = True) -> None:
         previous = self._current_scroll() if preserve_scroll else 0.0
         self._all_tracks = self.app.apply_wav_overrides(self.app.db.all_tracks())
+        try:
+            self._stats_cache = self.app.db.library_stats() or self._stats_cache
+        except Exception:
+            pass
+        self._stats_loaded = True
+        self._playlist_ids_cache.clear()
         self._apply(preserve_scroll, previous)
+
+    def refresh_view(self, preserve_scroll: bool = True) -> None:
+        """Re-apply filters, search and sorting without reloading the library."""
+        previous = self._current_scroll() if preserve_scroll else 0.0
+        self._apply(preserve_scroll, previous)
+
+    def update_track(
+        self, old_id: Any, updated: dict[str, Any],
+        preserve_scroll: bool = True,
+    ) -> None:
+        """Replace one track in memory and re-apply without a full DB reload."""
+        wanted: set[int] = set()
+        for value in (old_id, updated.get("id")):
+            try:
+                wanted.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        replaced = False
+        if wanted:
+            for index, track in enumerate(self._all_tracks):
+                if _to_int(track.get("id"), -1) in wanted:
+                    self._all_tracks[index] = dict(updated)
+                    replaced = True
+                    break
+        if not replaced:
+            self.refresh(preserve_scroll=preserve_scroll)
+            return
+        self._stats_loaded = False
+        self.refresh_view(preserve_scroll=preserve_scroll)
+
+    def remove_tracks(
+        self, track_ids: Iterable[Any], preserve_scroll: bool = True,
+    ) -> None:
+        """Drop removed tracks from memory and re-apply without a full reload."""
+        ids: set[int] = set()
+        for value in track_ids:
+            try:
+                ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return
+        self._all_tracks = [
+            track for track in self._all_tracks
+            if _to_int(track.get("id"), -1) not in ids
+        ]
+        self._stats_loaded = False
+        self.refresh_view(preserve_scroll=preserve_scroll)
 
     def _current_scroll(self) -> float:
         try:
@@ -1073,6 +1278,8 @@ class LibraryView(ttk.Frame):
             return 0.0
 
     def _on_search(self, *_args) -> None:
+        if self._suppress_search:
+            return
         self._search = self.search_var.get()
         if self._search_after:
             try:
@@ -1115,111 +1322,171 @@ class LibraryView(ttk.Frame):
         artist = self._artist_filter()
         genre = self._genre_filter()
         year = self._year_filter()
+        query = self._search.strip().casefold()
+
+        playlist_ids: set[int] | None = None
         if playlist_id is not None:
             try:
-                ids = {
-                    int(item["id"])
-                    for item in self.app.db.playlist_tracks(int(playlist_id))
-                }
-            except Exception:
-                ids = set()
-            tracks = [t for t in tracks if int(t.get("id", 0)) in ids]
-        elif album:
-            key = str(album).casefold()
-            tracks = [
-                t for t in tracks
-                if (str(t.get("album") or "Unknown Album").strip()
-                    or "Unknown Album").casefold() == key
-            ]
-        if artist:
-            key = str(artist).casefold()
-            tracks = [
-                t for t in tracks
-                if (str(t.get("artist") or "Unknown Artist").strip()
-                    or "Unknown Artist").casefold() == key
-            ]
-        if genre:
-            key = str(genre).casefold()
-            tracks = [
-                t for t in tracks
-                if (str(t.get("genre") or "Unknown Genre").strip()
-                    or "Unknown Genre").casefold() == key
-            ]
-        if year is not None:
-            tracks = [
-                t for t in tracks if int(t.get("year") or 0) == year
-            ]
+                pid = int(playlist_id)
+            except (TypeError, ValueError):
+                pid = None
+            if pid is None:
+                playlist_ids = set()
+            else:
+                playlist_ids = self._playlist_ids_cache.get(pid)
+                if playlist_ids is None:
+                    try:
+                        playlist_ids = self.app.db.playlist_track_ids(pid)
+                    except Exception:
+                        playlist_ids = set()
+                    self._playlist_ids_cache[pid] = playlist_ids
+
+        album_key = str(album).strip().casefold() if album else None
+        artist_key = str(artist).strip().casefold() if artist else None
+        genre_key = str(genre).strip().casefold() if genre else None
+        folder_norm = folder_prefix = None
         if folder:
-            prefix = os.path.normcase(os.path.normpath(folder)) + os.sep
-            tracks = [t for t in tracks if os.path.normcase(t["path"]).startswith(prefix)]
-        query = self._search.casefold().strip()
-        if query:
-            tracks = [
-                t for t in tracks
-                if query in str(t.get("title", "")).casefold()
-                or query in str(t.get("artist", "")).casefold()
-                or query in str(t.get("album", "")).casefold()
-                or query in str(t.get("genre", "")).casefold()
-            ]
-        return tracks
+            folder_norm = os.path.normcase(os.path.normpath(str(folder)))
+            folder_prefix = (
+                folder_norm if folder_norm.endswith(os.sep)
+                else folder_norm + os.sep
+            )
+        if (playlist_ids is None and album_key is None and artist_key is None
+                and genre_key is None and year is None and folder_norm is None
+                and not query):
+            return list(tracks)
+
+        result: list[dict[str, Any]] = []
+        for track in tracks:
+            if playlist_ids is not None:
+                try:
+                    if int(track.get("id")) not in playlist_ids:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            if album_key is not None:
+                value = str(track.get("album") or "Unknown Album").strip()
+                if (value or "Unknown Album").casefold() != album_key:
+                    continue
+            if artist_key is not None:
+                value = str(track.get("artist") or "Unknown Artist").strip()
+                if (value or "Unknown Artist").casefold() != artist_key:
+                    continue
+            if genre_key is not None:
+                value = str(track.get("genre") or "Unknown Genre").strip()
+                if (value or "Unknown Genre").casefold() != genre_key:
+                    continue
+            if year is not None and _to_int(track.get("year"), 0) != year:
+                continue
+            if folder_norm is not None:
+                path = str(track.get("path") or "")
+                if not path:
+                    continue
+                norm_path = os.path.normcase(os.path.normpath(path))
+                if not (norm_path == folder_norm
+                        or norm_path.startswith(folder_prefix)):
+                    continue
+            if query:
+                if (query not in str(track.get("title", "")).casefold()
+                        and query not in str(track.get("artist", "")).casefold()
+                        and query not in str(track.get("album", "")).casefold()
+                        and query not in str(track.get("genre", "")).casefold()):
+                    continue
+            result.append(track)
+        return result
 
     def _sort_tracks(self, tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        def key(track: dict[str, Any]):
-            title = str(track.get("title", "")).casefold()
-            artist = str(track.get("artist", "")).casefold()
-            album = str(track.get("album", "")).casefold()
-            number = track.get("track_number") or 0
-            disc = track.get("disc_number") or 0
-            if self._sort_key == "title":
-                return (title, artist)
-            if self._sort_key == "artist":
-                return (artist, album, disc, number, title)
-            if self._sort_key == "album":
-                return (album, disc, number, title)
-            if self._sort_key == "track":
-                try:
-                    track_number = int(number or 0)
-                except (TypeError, ValueError):
-                    track_number = 0
-                try:
-                    disc_number = int(disc) if disc else 0
-                except (TypeError, ValueError):
-                    disc_number = 0
-                missing_track = track_number <= 0
-                unknown_album_artist = (
-                    artist if not album or album == "unknown album" else ""
-                )
-                return (album, unknown_album_artist, disc_number <= 0,
-                        disc_number, missing_track,
-                        title if missing_track else track_number, artist, title)
-            if self._sort_key == "genre":
-                return (str(track.get("genre", "")).casefold(), artist, title)
-            if self._sort_key == "year":
-                return (int(track.get("year") or 0), artist, album, disc, number,
-                        title)
-            if self._sort_key == "added":
-                return (float(track.get("added_at") or 0), artist, album, title)
-            if self._sort_key == "time":
-                return (float(track.get("duration") or 0), artist, title)
-            return (title,)
-
-        if self._sort_key == "track":
-            def has_disc(track: dict[str, Any]) -> bool:
-                try:
-                    return int(track.get("disc_number") or 0) > 0
-                except (TypeError, ValueError):
-                    return False
-
-            numbered = [t for t in tracks if has_disc(t)]
-            unnumbered_disc = [t for t in tracks if not has_disc(t)]
-            return (
-                sorted(numbered, key=key, reverse=not self._ascending)
-                + sorted(unnumbered_disc, key=key, reverse=not self._ascending)
+        sort_key = self._sort_key
+        reverse = not self._ascending
+        if sort_key == "title":
+            key = lambda t: (
+                str(t.get("title", "")).casefold(),
+                str(t.get("artist", "")).casefold(),
             )
-        return sorted(tracks, key=key, reverse=not self._ascending)
+        elif sort_key == "artist":
+            key = lambda t: (
+                str(t.get("artist", "")).casefold(),
+                str(t.get("album", "")).casefold(),
+                _to_int(t.get("disc_number"), 0),
+                _to_int(t.get("track_number"), 0),
+                str(t.get("title", "")).casefold(),
+            )
+        elif sort_key == "album":
+            key = lambda t: (
+                str(t.get("album", "")).casefold(),
+                _to_int(t.get("disc_number"), 0),
+                _to_int(t.get("track_number"), 0),
+                str(t.get("title", "")).casefold(),
+            )
+        elif sort_key == "track":
+            def key(t):
+                artist = (
+                    str(t.get("artist", "")).strip().casefold()
+                    or "unknown artist"
+                )
+                album = (str(t.get("album", "")).strip().casefold()
+                         or "unknown album")
+                disc = _to_int(t.get("disc_number"), 0)
+                track_number = _to_int(t.get("track_number"), 0)
+                title = str(t.get("title", "")).casefold()
+                missing_track = track_number <= 0
+                return (
+                    album, artist, disc <= 0, disc, missing_track,
+                    title if missing_track else track_number, artist, title,
+                )
+        elif sort_key == "genre":
+            key = lambda t: (
+                str(t.get("genre", "")).casefold(),
+                str(t.get("artist", "")).casefold(),
+                str(t.get("title", "")).casefold(),
+            )
+        elif sort_key == "year":
+            key = lambda t: (
+                _to_int(t.get("year"), 0),
+                str(t.get("artist", "")).casefold(),
+                str(t.get("album", "")).casefold(),
+                _to_int(t.get("disc_number"), 0),
+                _to_int(t.get("track_number"), 0),
+                str(t.get("title", "")).casefold(),
+            )
+        elif sort_key == "added":
+            key = lambda t: (
+                _to_float(t.get("added_at"), 0.0),
+                str(t.get("artist", "")).casefold(),
+                str(t.get("album", "")).casefold(),
+                str(t.get("title", "")).casefold(),
+            )
+        elif sort_key == "time":
+            key = lambda t: (
+                _to_float(t.get("duration"), 0.0),
+                str(t.get("artist", "")).casefold(),
+                str(t.get("title", "")).casefold(),
+            )
+        else:
+            key = lambda t: (str(t.get("title", "")).casefold(),)
+        return sorted(tracks, key=key, reverse=reverse)
 
     def _apply(self, preserve_scroll: bool = True, previous: float = 0.0) -> None:
         self._visible = self._sort_tracks(self._filtered())
+        visible_ids: set[int] = set()
+        visible_index: dict[int, int] = {}
+        seconds = 0.0
+        for index, track in enumerate(self._visible):
+            seconds += _to_float(track.get("duration"), 0.0)
+            if track.get("id") is None:
+                continue
+            try:
+                track_id = int(track["id"])
+            except (TypeError, ValueError):
+                continue
+            visible_ids.add(track_id)
+            visible_index[track_id] = index
+        self._visible_ids_cache = visible_ids
+        self._visible_index = visible_index
+        self._visible_seconds = seconds
+        self._grid_layout_cache.clear()
+        self._grid_row_cache.clear()
+        self._grid_hover_index = None
         self._prune_selection()
         if self._view_mode == "grid":
             if not preserve_scroll:
@@ -1270,8 +1537,9 @@ class LibraryView(ttk.Frame):
     # ------------------------------------------------------------------ render
     def _row_photo(self, art_key: str | None, playing: bool,
                    background: str) -> ImageTk.PhotoImage:
-        key = ("row", art_key, 40, background, bool(playing),
-               ROW_BADGE_GUTTER, ROW_TITLE_GAP)
+        self._ensure_art_generation()
+        key = (self._art_generation, "row", art_key, 40, background,
+               bool(playing), ROW_BADGE_GUTTER, ROW_TITLE_GAP)
         photo = self._art_cache.get(key)
         if photo is not None:
             self._art_cache.move_to_end(key)
@@ -1317,44 +1585,58 @@ class LibraryView(ttk.Frame):
             genre = str(track.get("genre", ""))
             return "" if genre == "Unknown Genre" else genre
         if column == "year":
-            try:
-                year = int(track.get("year") or 0)
-            except (TypeError, ValueError):
-                year = 0
+            year = _to_int(track.get("year"), 0)
             return str(year) if year > 0 else ""
         if column == "track":
-            value = track.get("track_number")
+            value = _to_int(track.get("track_number"), 0)
             return str(value) if value else ""
         if column == "disc":
-            value = track.get("disc_number")
+            value = _to_int(track.get("disc_number"), 0)
             return str(value) if value else ""
         if column == "added":
             return self._added_label(track.get("added_at"))
         if column == "path":
             return str(track.get("path", ""))
         if column == "time":
-            return formatting.duration(track.get("duration", 0))
+            return formatting.duration(_to_float(track.get("duration"), 0.0))
         return ""
 
     def _row_values(self, track: dict[str, Any], index: int,
-                    detail_plus: bool) -> tuple[str, ...]:
+                    detail_plus: bool,
+                    columns: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        if columns is None:
+            columns = self._display_columns()
         return tuple(
             "" if column == TIME_SPACER else self._cell(track, column, index)
-            for column in self._display_columns()
+            for column in columns
         )
 
     def _make_details_rows(self) -> list[tuple[str, Any, int, int]]:
         rows: list[tuple[str, Any, int, int]] = []
+        offsets: list[int] = []
+        track_rows: dict[int, int] = {}
         previous_group = None
+        total = 0
+        disc_height = self._details_disc_height()
         for index, track in enumerate(self._visible):
             group, label = self._disc_group(track)
             if group != previous_group:
-                rows.append((
-                    "separator", label,
-                    -1, self._details_disc_height(),
-                ))
+                offsets.append(total)
+                rows.append(("separator", label, -1, disc_height))
+                total += disc_height
             previous_group = group
+            offsets.append(total)
+            row_index = len(rows)
             rows.append(("track", track, index, DETAILS_TRACK_ROW_H))
+            if track.get("id") is not None:
+                try:
+                    track_rows[int(track["id"])] = row_index
+                except (TypeError, ValueError):
+                    pass
+            total += DETAILS_TRACK_ROW_H
+        self._details_offsets = offsets
+        self._details_total_height = total
+        self._details_track_rows = track_rows
         return rows
 
     def _details_disc_height(self) -> int:
@@ -1369,109 +1651,149 @@ class LibraryView(ttk.Frame):
         measure_font = font or self._details_font
         if not text or width <= 0 or measure_font is None:
             return "" if width <= 0 else text
+        cache_key = (id(measure_font), text, width)
+        cached = self._fit_cache.get(cache_key)
+        if cached is not None:
+            self._fit_cache.move_to_end(cache_key)
+            return cached
         if measure_font.measure(text) <= width:
-            return text
-        low, high = 0, len(text)
-        while low < high:
-            middle = (low + high + 1) // 2
-            if measure_font.measure(text[:middle].rstrip() + "…") <= width:
-                low = middle
-            else:
-                high = middle - 1
-        return text[:low].rstrip() + "…" if low else "…"
+            result = text
+        else:
+            low, high = 0, len(text)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if measure_font.measure(text[:middle].rstrip() + "…") <= width:
+                    low = middle
+                else:
+                    high = middle - 1
+            result = text[:low].rstrip() + "…" if low else "…"
+        self._fit_cache[cache_key] = result
+        self._fit_cache.move_to_end(cache_key)
+        while len(self._fit_cache) > 4096:
+            self._fit_cache.popitem(last=False)
+        return result
 
     def _draw_details_canvas(self) -> None:
         if not self._uses_details_canvas() or not self.details_canvas.winfo_exists():
             return
         canvas = self.details_canvas
-        canvas.delete("all")
-        self._details_photos = []
-        width = max(1, canvas.winfo_width())
-        total_height = sum(height for _kind, _value, _index, height
-                           in self._details_rows)
-        canvas.configure(scrollregion=(0, 0, width, max(1, total_height)))
+        self._details_rendering = True
+        try:
+            self._ensure_art_generation()
+            canvas.delete("all")
+            self._details_photos = []
+            width = max(1, canvas.winfo_width())
+            rows = self._details_rows
+            offsets = self._details_offsets
+            if len(offsets) != len(rows):
+                offsets = []
+                total = 0
+                for _kind, _value, _index, height in rows:
+                    offsets.append(total)
+                    total += height
+                self._details_offsets = offsets
+                self._details_total_height = total
+            total_height = self._details_total_height
+            canvas.configure(scrollregion=(0, 0, width, max(1, total_height)))
 
-        title_width = int(self.tree.column("#0", "width"))
-        columns = [
-            (column, int(self.tree.column(column, "width")))
-            for column in self._display_columns()
-        ]
-        y = 0
-        for kind, payload, index, row_height in self._details_rows:
-            if kind == "separator":
-                fill = theme.mix(theme.SURFACE_3, theme.WHITE, 0.08)
+            title_width = int(self.tree.column("#0", "width"))
+            columns = [
+                (column, int(self.tree.column(column, "width")))
+                for column in self._display_columns()
+            ]
+            view_top = max(0.0, canvas.canvasy(0))
+            view_height = max(1, canvas.winfo_height())
+            view_bottom = view_top + view_height
+            if rows:
+                first = max(0, bisect.bisect_right(offsets, view_top) - 1)
+                end = min(len(rows), bisect.bisect_left(offsets, view_bottom) + 1)
+            else:
+                first = end = 0
+            for row_index in range(first, end):
+                kind, payload, index, row_height = rows[row_index]
+                y = offsets[row_index]
+                if kind == "separator":
+                    fill = theme.mix(theme.SURFACE_3, theme.WHITE, 0.08)
+                    canvas.create_rectangle(
+                        0, y, width, y + row_height, fill=fill, outline="",
+                    )
+                    label = self._fit_details_text(
+                        str(payload), width - 16, self._details_separator_font,
+                    )
+                    canvas.create_text(
+                        8, y + row_height / 2, text=label, anchor="w",
+                        fill=theme.TEXT_SOFT,
+                        font=self._details_separator_font or theme.font(8, "bold"),
+                    )
+                    continue
+
+                track = payload
+                playing = track.get("id") == self._playing_id
+                selected = track.get("id") in self._selected_ids
+                if playing and selected:
+                    fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
+                    foreground = theme.contrast_text(fill)
+                elif playing:
+                    fill, foreground = theme.ACCENT_SOFT, theme.ACCENT_HOVER
+                elif selected:
+                    fill, foreground = theme.SELECT, theme.TEXT
+                else:
+                    fill = theme.PANEL if index % 2 == 0 else theme.ROW_ALT
+                    foreground = theme.TEXT
                 canvas.create_rectangle(
                     0, y, width, y + row_height, fill=fill, outline="",
                 )
-                label = self._fit_details_text(
-                    str(payload), width - 16, self._details_separator_font,
+                photo = self._row_photo(track.get("art_key"), playing, fill)
+                self._details_photos.append(photo)
+                image_x = 4
+                canvas.create_image(
+                    image_x, y + (row_height - 40) // 2, image=photo, anchor="nw",
+                )
+                title_x = image_x + photo.width()
+                title = self._fit_details_text(
+                    str(track.get("title") or ""), title_width - title_x - 8,
                 )
                 canvas.create_text(
-                    8, y + row_height / 2, text=label, anchor="w",
-                    fill=theme.TEXT_SOFT,
-                    font=self._details_separator_font or theme.font(8, "bold"),
-                )
-                y += row_height
-                continue
-
-            track = payload
-            playing = track.get("id") == self._playing_id
-            selected = track.get("id") in self._selected_ids
-            if playing and selected:
-                fill = theme.mix(theme.ACCENT_SOFT, theme.ACCENT, 0.28)
-                foreground = theme.contrast_text(fill)
-            elif playing:
-                fill, foreground = theme.ACCENT_SOFT, theme.ACCENT_HOVER
-            elif selected:
-                fill, foreground = theme.SELECT, theme.TEXT
-            else:
-                fill = theme.PANEL if index % 2 == 0 else theme.ROW_ALT
-                foreground = theme.TEXT
-            canvas.create_rectangle(
-                0, y, width, y + row_height, fill=fill, outline="",
-            )
-            photo = self._row_photo(track.get("art_key"), playing, fill)
-            self._details_photos.append(photo)
-            image_x = 4
-            canvas.create_image(
-                image_x, y + (row_height - 40) // 2, image=photo, anchor="nw",
-            )
-            title_x = image_x + photo.width()
-            title = self._fit_details_text(
-                str(track.get("title") or ""), title_width - title_x - 8,
-            )
-            canvas.create_text(
-                title_x, y + row_height / 2, text=title, anchor="w",
-                fill=foreground, font=self._details_font or theme.font(9),
-            )
-
-            x = title_width
-            for column, column_width in columns:
-                if column == TIME_SPACER:
-                    x += column_width
-                    continue
-                value = self._fit_details_text(
-                    self._cell(track, column, index), column_width - 16,
-                )
-                anchor = COLUMN_SPECS[column][2]
-                text_x = (x + 8 if anchor == "w" else
-                          x + column_width - 8 if anchor == "e" else
-                          x + column_width / 2)
-                canvas.create_text(
-                    text_x, y + row_height / 2, text=value, anchor=anchor,
+                    title_x, y + row_height / 2, text=title, anchor="w",
                     fill=foreground, font=self._details_font or theme.font(9),
                 )
-                x += column_width
-            y += row_height
+
+                x = title_width
+                for column, column_width in columns:
+                    if column == TIME_SPACER:
+                        x += column_width
+                        continue
+                    value = self._fit_details_text(
+                        self._cell(track, column, index), column_width - 16,
+                    )
+                    anchor = COLUMN_SPECS[column][2]
+                    text_x = (x + 8 if anchor == "w" else
+                              x + column_width - 8 if anchor == "e" else
+                              x + column_width / 2)
+                    canvas.create_text(
+                        text_x, y + row_height / 2, text=value, anchor=anchor,
+                        fill=foreground, font=self._details_font or theme.font(9),
+                    )
+                    x += column_width
+        finally:
+            self._details_rendering = False
+            try:
+                self._details_first = float(self.details_canvas.yview()[0])
+            except (tk.TclError, IndexError):
+                pass
 
     def _details_row_at(self, y: int) -> int | None:
+        if not self._details_rows or len(self._details_offsets) != len(self._details_rows):
+            return None
         content_y = self.details_canvas.canvasy(y)
-        top = 0
-        for kind, _value, index, height in self._details_rows:
-            if top <= content_y < top + height:
-                return index if kind == "track" else None
-            top += height
-        return None
+        index = bisect.bisect_right(self._details_offsets, content_y) - 1
+        if index < 0 or index >= len(self._details_rows):
+            return None
+        kind, _value, track_index, height = self._details_rows[index]
+        top = self._details_offsets[index]
+        if not (top <= content_y < top + height):
+            return None
+        return track_index if kind == "track" else None
 
     def _details_click(self, event) -> None:
         self.details_canvas.focus_set()
@@ -1503,10 +1825,9 @@ class LibraryView(ttk.Frame):
     def _move_details_selection(self, direction: int, event=None) -> str:
         if not self._visible:
             return "break"
-        current = next(
-            (index for index, track in enumerate(self._visible)
-             if track.get("id") == self._selected_id),
-            None,
+        current = (
+            self._visible_index.get(self._selected_id)
+            if self._selected_id is not None else None
         )
         if current is None:
             index = 0 if direction > 0 else len(self._visible) - 1
@@ -1526,10 +1847,19 @@ class LibraryView(ttk.Frame):
         return "break"
 
     def _render_tree(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        self._tree_photos = {}
+        self._ensure_art_generation()
         detail_plus = self._view_mode == "details_plus"
         if self._uses_details_canvas():
+            children = self.tree.get_children()
+            if children:
+                self.tree.delete(*children)
+            self._tree_photos = {}
+            self._tree_photo_range = (-1, -1)
+            self._tree_row_iids = []
+            self._tree_ids = []
+            self._tree_row_map = {}
+            self._tree_row_keys = {}
+            self._tree_render_meta = None
             self._details_rows = self._make_details_rows()
             selection = self.tree.selection()
             if selection:
@@ -1538,53 +1868,274 @@ class LibraryView(ttk.Frame):
             self._apply_selection_style()
             return
         self.details_canvas.place_forget()
-        self.tree_scrollbar.set(0, 1)
+        display_columns = self._display_columns()
+        sort_by_track = self._sort_key == "track"
+        row_specs: list[tuple[str, Any, int, str, int | None]] = []
+        iids: list[str] = []
+        ids: list[int | None] = []
         previous_group = None
         separator_index = 0
         for index, track in enumerate(self._visible):
-            if self._sort_key == "track":
+            if sort_by_track:
                 group, label = self._disc_group(track)
                 if group != previous_group:
-                    separator_values = tuple(
-                        label if column == "title" else ""
-                        for column in self._display_columns()
-                    )
-                    self.tree.insert(
-                        "", "end", iid=f"disc-separator-{separator_index}",
-                        text=label if detail_plus else "",
-                        values=separator_values, tags=("disc_separator",),
-                    )
+                    iid = f"disc-separator-{separator_index}"
                     separator_index += 1
+                    row_specs.append(("separator", label, -1, iid, None))
+                    iids.append(iid)
+                    ids.append(None)
                 previous_group = group
-            is_playing = track.get("id") == self._playing_id
-            if is_playing:
-                tags = ["playing"]
-                background = theme.ACCENT_SOFT
+            try:
+                track_id = int(track["id"]) if track.get("id") is not None else None
+            except (TypeError, ValueError):
+                track_id = None
+            if track_id is None:
+                continue
+            iid = str(track_id)
+            row_specs.append(("track", track, index, iid, track_id))
+            iids.append(iid)
+            ids.append(track_id)
+        meta = (self._view_mode, self._sort_key, display_columns)
+        same_structure = (
+            self._tree_render_meta == meta
+            and self._tree_row_iids == iids
+            and self._tree_ids == ids
+        )
+        if same_structure:
+            for kind, payload, index, iid, track_id in row_specs:
+                if kind == "separator":
+                    label = str(payload)
+                    values = tuple(
+                        label if column == "title" else ""
+                        for column in display_columns
+                    )
+                    key = ("sep", label, values)
+                    if self._tree_row_keys.get(iid) == key:
+                        continue
+                    self._tree_row_keys[iid] = key
+                    try:
+                        self.tree.item(
+                            iid, text=label if detail_plus else "",
+                            values=values, tags=("disc_separator",),
+                        )
+                    except tk.TclError:
+                        pass
+                    continue
+                track = payload
+                playing = track_id == self._playing_id
+                if playing:
+                    tags: tuple[str, ...] = ("playing",)
+                    background = theme.ACCENT_SOFT
+                else:
+                    odd = index % 2 == 0
+                    tags = ("odd" if odd else "even",)
+                    background = theme.PANEL if odd else theme.ROW_ALT
+                values = self._row_values(
+                    track, index, detail_plus, display_columns
+                )
+                title = self._detail_plus_title(track, playing) if detail_plus else ""
+                key = (
+                    values, tags,
+                    (title, track.get("art_key")) if detail_plus else None,
+                )
+                if self._tree_row_keys.get(iid) == key:
+                    continue
+                self._tree_row_keys[iid] = key
+                try:
+                    if detail_plus:
+                        if track_id in self._tree_photos:
+                            photo = self._row_photo(
+                                track.get("art_key"), playing, background
+                            )
+                            self._tree_photos[track_id] = photo
+                            self.tree.item(
+                                iid, text=title, image=photo,
+                                values=values, tags=tags,
+                            )
+                        else:
+                            self.tree.item(
+                                iid, text=title, values=values, tags=tags,
+                                image="",
+                            )
+                    else:
+                        self.tree.item(iid, values=values, tags=tags)
+                except tk.TclError:
+                    pass
+            self._sync_tree_selection()
+            return
+
+        # Reconcile the existing Treeview rows instead of deleting and
+        # re-inserting the whole list on every filter, search or sort.
+        self._forget_tree_photos()
+        children = list(self.tree.get_children())
+        desired = set(iids)
+        obsolete = [child for child in children if child not in desired]
+        if obsolete:
+            self.tree.delete(*obsolete)
+            for child in obsolete:
+                self._tree_row_keys.pop(child, None)
+        existing = {child for child in children if child in desired}
+        desired_existing = [iid for iid in iids if iid in existing]
+        current_existing = [child for child in children if child in existing]
+        if desired_existing != current_existing:
+            for iid in desired_existing:
+                try:
+                    self.tree.move(iid, "", "end")
+                except tk.TclError:
+                    pass
+
+        for position, (kind, payload, index, iid, track_id) in enumerate(row_specs):
+            is_new = iid not in existing
+            if kind == "separator":
+                label = str(payload)
+                values = tuple(
+                    label if column == "title" else ""
+                    for column in display_columns
+                )
+                key = ("sep", label, values)
+                if not is_new and self._tree_row_keys.get(iid) == key:
+                    continue
+                self._tree_row_keys[iid] = key
+                try:
+                    if is_new:
+                        self.tree.insert(
+                            "", position, iid=iid,
+                            text=label if detail_plus else "",
+                            values=values, tags=("disc_separator",),
+                        )
+                    else:
+                        self.tree.item(
+                            iid, text=label if detail_plus else "",
+                            values=values, tags=("disc_separator",),
+                            image="",
+                        )
+                except tk.TclError:
+                    pass
+                continue
+            track = payload
+            playing = track_id == self._playing_id
+            if playing:
+                tags = ("playing",)
             else:
                 odd = index % 2 == 0
-                tags = ["odd" if odd else "even"]
-                background = theme.PANEL if odd else theme.ROW_ALT
-            values = self._row_values(track, index, detail_plus)
-            if detail_plus:
-                title = self._detail_plus_title(track, is_playing)
-                photo = self._row_photo(
-                    track.get("art_key"), is_playing, background
-                )
-                track_id = int(track["id"])
-                self._tree_photos[track_id] = photo
-                self.tree.insert(
-                    "", "end", iid=str(track_id), text=title, image=photo,
-                    values=values, tags=tuple(tags),
-                )
-            else:
-                self.tree.insert(
-                    "", "end", iid=str(track["id"]), values=values,
-                    tags=tuple(tags),
-                )
+                tags = ("odd" if odd else "even",)
+            values = self._row_values(track, index, detail_plus, display_columns)
+            title = self._detail_plus_title(track, playing) if detail_plus else ""
+            key = (
+                values, tags,
+                (title, track.get("art_key")) if detail_plus else None,
+            )
+            if not is_new and self._tree_row_keys.get(iid) == key:
+                continue
+            self._tree_row_keys[iid] = key
+            try:
+                if is_new:
+                    if detail_plus:
+                        self.tree.insert(
+                            "", position, iid=iid, text=title,
+                            values=values, tags=tags,
+                        )
+                    else:
+                        self.tree.insert(
+                            "", position, iid=iid, values=values, tags=tags,
+                        )
+                elif detail_plus:
+                    self.tree.item(
+                        iid, text=title, values=values, tags=tags, image="",
+                    )
+                else:
+                    self.tree.item(iid, values=values, tags=tags)
+            except tk.TclError:
+                pass
+        self._tree_row_iids = iids
+        self._tree_ids = ids
+        self._tree_row_map = {
+            track_id: position for position, track_id in enumerate(ids)
+            if track_id is not None
+        }
+        self._tree_render_meta = meta
+        try:
+            self.tree.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+        self.tree_scrollbar.set(0, 1)
+        if detail_plus:
+            self._schedule_tree_photos()
         self._sync_tree_selection()
 
+    def _schedule_tree_photos(self) -> None:
+        if self._view_mode != "details_plus" or self._uses_details_canvas():
+            return
+        if self._tree_photo_after is not None:
+            return
+        try:
+            self._tree_photo_after = self.after_idle(self._update_tree_photos)
+        except tk.TclError:
+            self._tree_photo_after = None
+
+    def _update_tree_photos(self) -> None:
+        self._ensure_art_generation()
+        self._tree_photo_after = None
+        if self._view_mode != "details_plus" or self._uses_details_canvas():
+            self._tree_photos.clear()
+            self._tree_photo_range = (-1, -1)
+            return
+        total_rows = len(self._tree_row_iids)
+        if total_rows <= 0:
+            self._tree_photos.clear()
+            self._tree_photo_range = (-1, -1)
+            return
+        try:
+            first_fraction, last_fraction = self.tree.yview()
+        except tk.TclError:
+            return
+        start = max(0, int(first_fraction * total_rows) - 4)
+        end = min(total_rows, int(last_fraction * total_rows) + 6)
+        old_start, old_end = self._tree_photo_range
+        if (start, end) == (old_start, old_end):
+            return
+        if old_start >= 0:
+            for row in range(old_start, min(old_end, total_rows)):
+                if start <= row < end:
+                    continue
+                track_id = self._tree_ids[row]
+                if track_id is None or track_id not in self._tree_photos:
+                    continue
+                try:
+                    self.tree.item(self._tree_row_iids[row], image="")
+                except tk.TclError:
+                    pass
+                self._tree_photos.pop(track_id, None)
+        for row in range(start, end):
+            track_id = self._tree_ids[row]
+            if track_id is None or track_id in self._tree_photos:
+                continue
+            index = self._visible_index.get(track_id)
+            if index is None:
+                continue
+            track = self._visible[index]
+            playing = track_id == self._playing_id
+            background = (
+                theme.ACCENT_SOFT if playing
+                else (theme.PANEL if index % 2 == 0 else theme.ROW_ALT)
+            )
+            photo = self._row_photo(track.get("art_key"), playing, background)
+            self._tree_photos[track_id] = photo
+            try:
+                self.tree.item(self._tree_row_iids[row], image=photo)
+            except tk.TclError:
+                pass
+        self._tree_photo_range = (start, end)
+
     def _update_labels(self) -> None:
-        stats = self.app.db.library_stats()
+        if not self._stats_loaded:
+            try:
+                stats = self.app.db.library_stats() or self._stats_cache
+            except Exception:
+                stats = self._stats_cache
+            self._stats_cache = stats
+            self._stats_loaded = True
+        stats = self._stats_cache
         total = int(stats.get("tracks", 0))
         visible = len(self._visible)
         folder = self._folder_filter()
@@ -1593,6 +2144,7 @@ class LibraryView(ttk.Frame):
         artist = self._artist_filter()
         genre = self._genre_filter()
         year = self._year_filter()
+        search_active = bool(self._search.strip())
         chip = ""
         filtered = bool(
             folder or playlist_id is not None or album or artist or genre
@@ -1636,10 +2188,9 @@ class LibraryView(ttk.Frame):
             self.filter_chip.pack_forget()
 
         parts = [f"{visible:,} of {total:,} songs"
-                 if (self._search or filtered) else f"{total:,} songs"]
+                 if (search_active or filtered) else f"{total:,} songs"]
         if visible:
-            shown_seconds = sum(float(t.get("duration") or 0) for t in self._visible)
-            parts.append(formatting.duration_long(shown_seconds))
+            parts.append(formatting.duration_long(self._visible_seconds))
         self.footer_label.configure(text="  \u00b7  ".join(parts))
 
         label = SORT_LABELS.get(self._sort_key, self._sort_key.title())
@@ -1715,7 +2266,7 @@ class LibraryView(ttk.Frame):
         if total == 0:
             mode = "library"
         elif visible == 0:
-            mode = "search" if self._search else "folder"
+            mode = "search" if self._search.strip() else "folder"
         else:
             mode = ""
         if mode:
@@ -1800,20 +2351,19 @@ class LibraryView(ttk.Frame):
     _CONTROL_MASK = 0x0004
 
     def _visible_ids(self) -> set[int]:
-        return {
-            int(track["id"]) for track in self._visible
-            if track.get("id") is not None
-        }
+        return self._visible_ids_cache
 
     def _prune_selection(self) -> None:
-        visible_ids = self._visible_ids()
+        visible_ids = self._visible_ids_cache
         self._selected_ids.intersection_update(visible_ids)
         if self._selected_id not in self._selected_ids:
-            self._selected_id = next(
-                (int(track["id"]) for track in self._visible
-                 if track.get("id") in self._selected_ids),
-                None,
-            )
+            if self._selected_ids:
+                self._selected_id = min(
+                    self._selected_ids,
+                    key=lambda tid: self._visible_index.get(tid, len(self._visible)),
+                )
+            else:
+                self._selected_id = None
         if self._selection_anchor_id not in visible_ids:
             self._selection_anchor_id = self._selected_id
         if self._pending_tree_click_id not in visible_ids:
@@ -1823,18 +2373,21 @@ class LibraryView(ttk.Frame):
         self._syncing_tree_selection = True
         try:
             current = self.tree.selection()
-            if current:
-                self.tree.selection_remove(*current)
+            desired = {
+                str(track_id) for track_id in self._selected_ids
+                if track_id in self._visible_ids_cache
+            }
             iids = [
-                str(track["id"]) for track in self._visible
-                if track.get("id") in self._selected_ids
-                and self.tree.exists(str(track["id"]))
+                iid for iid in self._tree_row_iids if iid in desired
             ]
-            if iids:
-                self.tree.selection_set(*iids)
+            if set(current) != set(iids) or len(current) != len(iids):
+                if current:
+                    self.tree.selection_remove(*current)
+                if iids:
+                    self.tree.selection_set(*iids)
             if self._selected_id is not None:
                 iid = str(self._selected_id)
-                if self.tree.exists(iid):
+                if iid in desired and self.tree.exists(iid):
                     self.tree.focus(iid)
         except tk.TclError:
             pass
@@ -1853,7 +2406,7 @@ class LibraryView(ttk.Frame):
     def _on_tree_select(self, _event=None) -> None:
         if self._uses_details_canvas() or self._syncing_tree_selection:
             return
-        visible_ids = self._visible_ids()
+        visible_ids = self._visible_ids_cache
         selected_ids: set[int] = set()
         for iid in self.tree.selection():
             try:
@@ -1880,9 +2433,9 @@ class LibraryView(ttk.Frame):
         elif focus_id in selected_ids:
             self._selected_id = focus_id
         elif self._selected_id not in selected_ids:
-            self._selected_id = next(
-                int(track["id"]) for track in self._visible
-                if track.get("id") in selected_ids
+            self._selected_id = min(
+                selected_ids,
+                key=lambda tid: self._visible_index.get(tid, len(self._visible)),
             )
         if self._selection_anchor_id is None:
             self._selection_anchor_id = self._selected_id
@@ -1910,23 +2463,20 @@ class LibraryView(ttk.Frame):
         return "break"
 
     def _handle_click_selection(self, track_id: int, state: int = 0) -> None:
-        visible_ids = self._visible_ids()
+        visible_ids = self._visible_ids_cache
         if track_id not in visible_ids:
             return
         ctrl = bool(state & self._CONTROL_MASK)
         shift = bool(state & self._SHIFT_MASK)
         if shift and self._selection_anchor_id in visible_ids:
-            anchor_index = next(
-                index for index, track in enumerate(self._visible)
-                if track.get("id") == self._selection_anchor_id
+            anchor_index = self._visible_index.get(
+                self._selection_anchor_id, 0
             )
-            target_index = next(
-                index for index, track in enumerate(self._visible)
-                if track.get("id") == track_id
-            )
+            target_index = self._visible_index.get(track_id, 0)
             low, high = sorted((anchor_index, target_index))
             range_ids = {
                 int(track["id"]) for track in self._visible[low:high + 1]
+                if track.get("id") is not None
             }
             if ctrl:
                 self._selected_ids.update(range_ids)
@@ -1937,11 +2487,15 @@ class LibraryView(ttk.Frame):
             if track_id in self._selected_ids:
                 self._selected_ids.discard(track_id)
                 if self._selected_id == track_id:
-                    self._selected_id = next(
-                        (int(track["id"]) for track in self._visible
-                         if track.get("id") in self._selected_ids),
-                        None,
-                    )
+                    if self._selected_ids:
+                        self._selected_id = min(
+                            self._selected_ids,
+                            key=lambda tid: self._visible_index.get(
+                                tid, len(self._visible)
+                            ),
+                        )
+                    else:
+                        self._selected_id = None
             else:
                 self._selected_ids.add(track_id)
                 self._selected_id = track_id
@@ -1966,10 +2520,9 @@ class LibraryView(ttk.Frame):
     def _move_tree_selection(self, direction: int, event=None) -> str:
         if not self._visible:
             return "break"
-        current = next(
-            (index for index, track in enumerate(self._visible)
-             if track.get("id") == self._selected_id),
-            None,
+        current = (
+            self._visible_index.get(self._selected_id)
+            if self._selected_id is not None else None
         )
         if current is None:
             index = 0 if direction > 0 else len(self._visible) - 1
@@ -1993,10 +2546,9 @@ class LibraryView(ttk.Frame):
     def _move_grid_selection(self, direction: int, event=None) -> str:
         if not self._visible:
             return "break"
-        current = next(
-            (index for index, track in enumerate(self._visible)
-             if track.get("id") == self._selected_id),
-            None,
+        current = (
+            self._visible_index.get(self._selected_id)
+            if self._selected_id is not None else None
         )
         last = len(self._visible) - 1
         if current is None:
@@ -2023,7 +2575,7 @@ class LibraryView(ttk.Frame):
         return "break"
 
     def _context_select_track(self, track_id: int) -> None:
-        if track_id not in self._visible_ids():
+        if track_id not in self._visible_ids_cache:
             return
         self._pending_tree_click_id = None
         if track_id not in self._selected_ids:
@@ -2188,27 +2740,34 @@ class LibraryView(ttk.Frame):
 
     def selected_tracks(self) -> list[dict[str, Any]]:
         """Return all selected tracks in their current display order."""
-        return [
-            track for track in self._visible
-            if track.get("id") in self._selected_ids
-        ]
+        selected = self._selected_ids
+        if not selected:
+            return []
+        visible = self._visible
+        if len(selected) * 2 >= len(visible):
+            return [
+                track for track in visible
+                if track.get("id") in selected
+            ]
+        index_map = self._visible_index
+        indices = sorted(
+            index for track_id in selected
+            if (index := index_map.get(track_id)) is not None
+        )
+        return [visible[index] for index in indices]
 
     def selected_track(self) -> dict[str, Any] | None:
         track_id = self._selected_id
         if track_id is not None:
-            track = next(
-                (track for track in self._visible
-                 if track.get("id") == track_id),
-                None,
-            )
-            if track is not None:
-                return track
+            index = self._visible_index.get(track_id)
+            if index is not None and 0 <= index < len(self._visible):
+                return self._visible[index]
         selected = self.selected_tracks()
         return selected[0] if selected else None
 
     def select_track(self, track_id: int) -> None:
         track_id = int(track_id)
-        if track_id not in self._visible_ids():
+        if track_id not in self._visible_ids_cache:
             return
         self._selected_ids = {track_id}
         self._selected_id = track_id
@@ -2228,47 +2787,35 @@ class LibraryView(ttk.Frame):
             self.tree.see(iid)
 
     def _scroll_details_to(self, track_id: int) -> None:
-        top = 0
-        for kind, payload, _index, height in self._details_rows:
-            if kind == "track" and int(payload.get("id", 0)) == track_id:
-                break
-            top += height
-        else:
+        row_index = self._details_track_rows.get(track_id)
+        if row_index is None or row_index >= len(self._details_rows):
             return
-        total = sum(height for _kind, _payload, _index, height
-                    in self._details_rows)
+        if row_index >= len(self._details_offsets):
+            return
+        top = self._details_offsets[row_index]
+        total = self._details_total_height
+        row_height = self._details_rows[row_index][3]
         view_top = self.details_canvas.canvasy(0)
         view_height = max(1, self.details_canvas.winfo_height())
         if top < view_top:
             self.details_canvas.yview_moveto(top / max(1, total))
-        elif top + DETAILS_TRACK_ROW_H > view_top + view_height:
+        elif top + row_height > view_top + view_height:
             self.details_canvas.yview_moveto(
-                max(0.0, (top + DETAILS_TRACK_ROW_H - view_height)
+                max(0.0, (top + row_height - view_height)
                     / max(1, total))
             )
 
     def _scroll_grid_to(self, track_id: int) -> None:
-        index = next(
-            (i for i, track in enumerate(self._visible)
-             if track.get("id") == track_id),
-            None,
-        )
+        index = self._visible_index.get(track_id)
         if index is None:
             return
         _width, columns, _left, _rows, total_height = self._grid_metrics()
         if total_height <= 0:
             return
-        top = GRID_PAD
-        tile_top = None
-        for kind, payload in self._grid_layout(columns):
-            row_height = GRID_SECTION_H if kind == "separator" else GRID_TILE_H
-            if kind == "tracks" and any(track_index == index
-                                        for track_index, _track in payload):
-                tile_top = top
-                break
-            top += row_height + GRID_GAP
-        if tile_top is None:
+        _tops, _height, index_tops = self._grid_row_tops(columns)
+        if index < 0 or index >= len(index_tops):
             return
+        tile_top = index_tops[index]
         view_top = self.grid_canvas.canvasy(0)
         view_height = max(1, self.grid_canvas.winfo_height())
         if tile_top < view_top:
@@ -2300,21 +2847,44 @@ class LibraryView(ttk.Frame):
             self._play_id(int(track["id"]))
 
     def _play_id(self, track_id: int) -> None:
-        for index, track in enumerate(self._visible):
-            if track["id"] == track_id:
-                self.app.play_tracks(self._visible, index)
-                return
+        index = self._visible_index.get(track_id)
+        if index is not None:
+            self.app.play_tracks(self._visible, index)
 
     def _play_all(self) -> None:
         if self._visible:
             self.app.play_tracks(self._visible, 0)
 
     def _clear_search(self) -> None:
-        self.search_var.set("")
+        if self._search_after is not None:
+            try:
+                self.after_cancel(self._search_after)
+            except tk.TclError:
+                pass
+            self._search_after = None
+        had_search = bool(self._search or self.search_var.get())
+        self._suppress_search = True
+        try:
+            self.search_var.set("")
+        finally:
+            self._suppress_search = False
+        self._search = ""
         self.search_entry.focus_set()
+        if had_search:
+            self._apply(preserve_scroll=False)
 
     def set_search_text(self, text: str) -> None:
-        self.search_var.set(text)
+        if self._search_after is not None:
+            try:
+                self.after_cancel(self._search_after)
+            except tk.TclError:
+                pass
+            self._search_after = None
+        self._suppress_search = True
+        try:
+            self.search_var.set(text)
+        finally:
+            self._suppress_search = False
         self._search = text
         self._apply(preserve_scroll=False)
         self.search_entry.focus_set()
@@ -2333,8 +2903,9 @@ class LibraryView(ttk.Frame):
             track_id = int(iid)
         except (TypeError, ValueError):
             return "break"
-        track = next((t for t in self._visible if t["id"] == track_id), None)
-        if track:
+        index = self._visible_index.get(track_id)
+        if index is not None:
+            track = self._visible[index]
             self._context_select_track(track_id)
             self._open_track_menu(track, event.x_root, event.y_root)
         return None
@@ -2368,9 +2939,11 @@ class LibraryView(ttk.Frame):
         if self.app.favorites_enabled:
             menu.add_separator()
             ids = [int(item["id"]) for item in tracks]
-            all_favorite = all(
-                self.app.db.is_favorite("song", item_id) for item_id in ids
-            )
+            try:
+                favorite_ids = self.app.db.favorite_values("song")
+            except Exception:
+                favorite_ids = set()
+            all_favorite = all(str(item_id) in favorite_ids for item_id in ids)
             if multiple:
                 label = (f"Remove {len(ids):,} from favourites" if all_favorite
                          else f"Add {len(ids):,} to favourites")
@@ -2384,7 +2957,7 @@ class LibraryView(ttk.Frame):
             )
         self._add_playlist_menu(menu, tracks)
         if not multiple and len(self._visible) > 1:
-            self._add_playlist_menu(menu, list(self._visible), bulk=True)
+            self._add_playlist_menu(menu, self._visible, bulk=True)
         if not multiple:
             menu.add_command(
                 label="Edit metadata\u2026",
@@ -2424,7 +2997,7 @@ class LibraryView(ttk.Frame):
             for item in playlists:
                 sub.add_command(
                     label=str(item.get("name") or "Playlist"),
-                    command=(lambda pid=int(item["id"]), items=list(tracks):
+                    command=(lambda pid=int(item["id"]), items=tracks:
                              self.app.add_to_playlist(pid, items)),
                 )
         else:
@@ -2432,7 +3005,7 @@ class LibraryView(ttk.Frame):
         sub.add_separator()
         sub.add_command(
             label="New playlist\u2026",
-            command=lambda items=list(tracks): self.app.create_playlist_with(items),
+            command=lambda items=tracks: self.app.create_playlist_with(items),
         )
         if bulk:
             label = f"Add all {len(tracks):,} shown to playlist"
@@ -2449,55 +3022,68 @@ class LibraryView(ttk.Frame):
             self._schedule_grid_redraw()
             return
         if self._uses_details_canvas():
-            self._draw_details_canvas()
+            self._schedule_details_redraw()
             return
+        number_index: int | None = None
+        if self._view_mode != "details_plus":
+            try:
+                number_index = self._display_columns().index("num")
+            except ValueError:
+                number_index = None
+        changed = False
         for value_id in {old, track_id}:
             if value_id is None:
+                continue
+            index = self._visible_index.get(value_id)
+            if index is None:
                 continue
             iid = str(value_id)
             if not self.tree.exists(iid):
                 continue
-            index = next(
-                (i for i, t in enumerate(self._visible) if t["id"] == value_id),
-                None,
-            )
-            if index is None:
-                continue
-            track = next(
-                (t for t in self._visible if t["id"] == value_id), None,
-            )
+            track = self._visible[index]
             is_playing = value_id == track_id
             if is_playing:
-                tags = ["playing"]
+                tags = ("playing",)
                 background = theme.ACCENT_SOFT
             else:
                 odd = index % 2 == 0
-                tags = ["odd" if odd else "even"]
+                tags = ("odd" if odd else "even",)
                 background = theme.PANEL if odd else theme.ROW_ALT
             if self._view_mode == "details_plus":
-                title = (
-                    self._detail_plus_title(track, is_playing)
-                    if track else ""
+                title = self._detail_plus_title(track, is_playing)
+                values = tuple(self.tree.item(iid, "values") or ())
+                row_map = self._tree_row_map.get(value_id)
+                first_row, last_row = self._tree_photo_range
+                visible_row = (
+                    row_map is not None and first_row >= 0
+                    and first_row <= row_map < last_row
                 )
-                photo = self._row_photo(
-                    track.get("art_key") if track else None,
-                    is_playing, background,
+                if visible_row:
+                    photo = self._row_photo(
+                        track.get("art_key"), is_playing, background,
+                    )
+                    self._tree_photos[value_id] = photo
+                    self.tree.item(
+                        iid, text=title, image=photo, tags=tags,
+                    )
+                else:
+                    self.tree.item(iid, text=title, tags=tags)
+                self._tree_row_keys[iid] = (
+                    values, tags, (title, track.get("art_key")),
                 )
-                self._tree_photos[value_id] = photo
-                self.tree.item(iid, text=title, image=photo,
-                               tags=tuple(tags))
+                changed = True
                 continue
+            row_key = self._tree_row_keys.get(iid)
             values = list(self.tree.item(iid, "values"))
             if not values:
                 continue
-            try:
-                number_index = list(self._columns).index("num")
-            except ValueError:
-                number_index = None
             if number_index is not None and number_index < len(values):
                 values[number_index] = "\u25b6" if is_playing else str(index + 1)
-            self.tree.item(iid, values=values, tags=tuple(tags))
-        self._apply_selection_style()
+            self.tree.item(iid, values=values, tags=tags)
+            self._tree_row_keys[iid] = (tuple(values), tags, None)
+            changed = True
+        if changed:
+            self._apply_selection_style()
 
     def destroy(self) -> None:
         if self._search_after is not None:
@@ -2530,6 +3116,12 @@ class LibraryView(ttk.Frame):
             except tk.TclError:
                 pass
             self._details_redraw_after = None
+        if self._tree_photo_after is not None:
+            try:
+                self.after_cancel(self._tree_photo_after)
+            except tk.TclError:
+                pass
+            self._tree_photo_after = None
         if self._scroll_after is not None:
             try:
                 self.after_cancel(self._scroll_after)

@@ -39,12 +39,20 @@ class Sidebar(tk.Frame):
         self._years: list[dict[str, Any]] = []
         self._favorites: list[dict[str, Any]] = []
         self._values: list[Any] = []
-        self._row_images: list[Any] = []
+        self._photo_specs: list[Any] = []
+        self._row_images: dict[str, Any] = {}
+        self._photo_range: tuple[int, int] = (-1, -1)
+        self._photo_after: str | None = None
+        self._lookup: dict[Any, int] = {}
+        self._rendered_signature: Any = None
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
+        self._cover_keys_cache: dict[int, tuple[float, tuple[Any, ...]]] = {}
         self._photo_cache: OrderedDict[Any, Any] = OrderedDict()
         self._photo_cache_weights: dict[Any, int] = {}
         self._photo_cache_bytes = 0
+        self._photo_generation = artwork.cache_generation()
         self._updating = False
+        self._ignore_next_select = False
         self._skip_favorite_album_select = False
         self._logo_photo = None
         self._build()
@@ -101,10 +109,13 @@ class Sidebar(tk.Frame):
         )
         self.item_list.grid(row=0, column=0, sticky="nsew")
         self.item_list.column("#0", width=176, stretch=True)
-        scrollbar = ttk.Scrollbar(list_row, orient="vertical",
-                                  command=self.item_list.yview)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        self.item_list.configure(yscrollcommand=scrollbar.set)
+        self.list_scrollbar = ttk.Scrollbar(list_row, orient="vertical",
+                                            command=self.item_list.yview)
+        self.list_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.item_list.configure(yscrollcommand=self._on_list_yscroll)
+        self.item_list.bind(
+            "<Configure>", lambda _e: self._schedule_visible_photos(), add="+"
+        )
         self.item_list.bind("<<TreeviewSelect>>", self._on_select)
         self.item_list.bind("<Button-1>", self._on_favorite_album_click, add="+")
         self.item_list.bind("<Button-3>", self._item_menu)
@@ -123,9 +134,17 @@ class Sidebar(tk.Frame):
         self.summary_sub.pack(anchor="w", pady=(1, 0))
 
     def destroy(self) -> None:
+        if self._photo_after is not None:
+            try:
+                self.after_cancel(self._photo_after)
+            except tk.TclError:
+                pass
+            self._photo_after = None
         self._row_images.clear()
         self._values.clear()
+        self._photo_specs.clear()
         self._cover_cache.clear()
+        self._cover_keys_cache.clear()
         self._photo_cache.clear()
         self._photo_cache_weights.clear()
         self._photo_cache_bytes = 0
@@ -211,76 +230,48 @@ class Sidebar(tk.Frame):
         if self._mode == "folders":
             current = getattr(self.app, "folder_filter", None)
             if current:
-                normal = os.path.normcase(os.path.normpath(current))
-                for index, value in enumerate(self._values):
-                    if value is None:
-                        continue
-                    if os.path.normcase(os.path.normpath(str(value))) == normal:
-                        target = index
-                        break
+                normal = os.path.normcase(os.path.normpath(str(current)))
+                target = self._lookup.get(normal, 0)
         elif self._mode == "playlists":
             current = getattr(self.app, "playlist_filter", None)
-            for index, value in enumerate(self._values):
-                if current is not None and value == current:
-                    target = index
-                    break
+            if current is not None:
+                target = self._lookup.get(current, 0)
         elif self._mode == "artists":
             current = getattr(self.app, "artist_filter", None)
             if current:
-                key = str(current).casefold()
-                for index, value in enumerate(self._values):
-                    if value is not None and str(value).casefold() == key:
-                        target = index
-                        break
+                target = self._lookup.get(str(current).casefold(), 0)
         elif self._mode == "genres":
             current = getattr(self.app, "genre_filter", None)
             if current:
-                key = str(current).casefold()
-                for index, value in enumerate(self._values):
-                    if value is not None and str(value).casefold() == key:
-                        target = index
-                        break
+                target = self._lookup.get(str(current).casefold(), 0)
         elif self._mode == "years":
             current = getattr(self.app, "year_filter", None)
-            for index, value in enumerate(self._values):
-                if current is not None and value is not None:
-                    try:
-                        if int(value) == int(current):
-                            target = index
-                            break
-                    except (TypeError, ValueError):
-                        continue
+            if current is not None:
+                try:
+                    target = self._lookup.get(int(current), 0)
+                except (TypeError, ValueError):
+                    target = 0
         elif self._mode == "favorites":
             folder = getattr(self.app, "folder_filter", None)
             album = getattr(self.app, "album_filter", None)
-            for index, value in enumerate(self._values):
-                if not isinstance(value, tuple) or len(value) != 2:
-                    continue
-                kind, item_value = value
-                if folder:
-                    matches = (
-                        kind == "folder"
-                        and os.path.normcase(os.path.normpath(str(item_value)))
-                        == os.path.normcase(os.path.normpath(str(folder)))
-                    )
-                elif album:
-                    matches = kind == "album" and str(item_value).casefold() == str(album).casefold()
-                else:
-                    matches = False
-                if matches:
-                    target = index
-                    break
+            if folder:
+                normal = os.path.normcase(os.path.normpath(str(folder)))
+                target = self._lookup.get(("folder", normal), 0)
+            elif album:
+                target = self._lookup.get(
+                    ("album", str(album).casefold()), 0
+                )
         else:
             current = getattr(self.app, "album_filter", None)
             if current:
-                key = str(current).casefold()
-                for index, value in enumerate(self._values):
-                    if value is not None and str(value).casefold() == key:
-                        target = index
-                        break
+                target = self._lookup.get(str(current).casefold(), 0)
         if not self._values:
             return
-        target = min(target, len(self._values) - 1)
+        try:
+            target = int(target)
+        except (TypeError, ValueError):
+            target = 0
+        target = max(0, min(target, len(self._values) - 1))
         iid = str(target)
         if not self.item_list.exists(iid):
             return
@@ -317,7 +308,7 @@ class Sidebar(tk.Frame):
 
     def _playlist_items(self) -> list[tuple[Any, str, Any]]:
         items: list[tuple[Any, str, Any]] = [(None, "All songs", None)]
-        used: set[str] = set()
+        used: set[str] = {"All songs"}
         for playlist in self._playlists:
             playlist_id = int(playlist["id"])
             name = str(playlist.get("name") or "Playlist")
@@ -400,19 +391,79 @@ class Sidebar(tk.Frame):
     _PHOTO_CACHE_LIMIT_BYTES = 32 * 1024 * 1024
     _PHOTO_CACHE_LIMIT_ENTRIES = 4096
 
+    def _forget_visible_photos(self) -> None:
+        old_start, old_end = self._photo_range
+        if old_start >= 0:
+            for row in range(old_start, min(old_end, len(self._values))):
+                iid = str(row)
+                if iid not in self._row_images:
+                    continue
+                self._row_images.pop(iid, None)
+                try:
+                    self.item_list.item(iid, image="")
+                except tk.TclError:
+                    pass
+        else:
+            self._row_images.clear()
+        self._photo_range = (-1, -1)
+
+    def _ensure_photo_generation(self) -> None:
+        generation = artwork.cache_generation()
+        if generation == self._photo_generation:
+            return
+        self._photo_generation = generation
+        self._photo_cache.clear()
+        self._photo_cache_weights.clear()
+        self._photo_cache_bytes = 0
+        self._cover_cache.clear()
+        self._cover_keys_cache.clear()
+        self._forget_visible_photos()
+
+    def clear_caches(self) -> None:
+        """Drop widget-level image caches after the artwork caches changed."""
+        self._photo_generation = artwork.cache_generation()
+        self._photo_cache.clear()
+        self._photo_cache_weights.clear()
+        self._photo_cache_bytes = 0
+        self._cover_cache.clear()
+        self._cover_keys_cache.clear()
+        self._forget_visible_photos()
+        self._rendered_signature = None
+        if self._values:
+            self._render_list()
+
+    def invalidate_playlist_covers(self) -> None:
+        """Refresh playlist covers after a track's artwork key changed."""
+        self._cover_keys_cache.clear()
+        for full_key in list(self._photo_cache.keys()):
+            if not (isinstance(full_key, tuple) and len(full_key) == 2):
+                continue
+            key = full_key[1]
+            if not (isinstance(key, tuple) and key and key[0] == "playlist"):
+                continue
+            self._photo_cache.pop(full_key, None)
+            self._photo_cache_bytes -= self._photo_cache_weights.pop(full_key, 0)
+        if self._photo_cache_bytes < 0:
+            self._photo_cache_bytes = 0
+        self._forget_visible_photos()
+        if self._values:
+            self._schedule_visible_photos()
+
     def _cached_photo(self, key: Any, factory):
-        cached = self._photo_cache.get(key)
+        self._ensure_photo_generation()
+        full_key = (self._photo_generation, key)
+        cached = self._photo_cache.get(full_key)
         if cached is not None:
-            self._photo_cache.move_to_end(key)
+            self._photo_cache.move_to_end(full_key)
             return cached
         photo = factory()
         weight = max(1, photo.width()) * max(1, photo.height()) * 4 + 512
-        if key in self._photo_cache:
-            self._photo_cache_bytes -= self._photo_cache_weights.pop(key, 0)
-        self._photo_cache[key] = photo
-        self._photo_cache_weights[key] = weight
+        if full_key in self._photo_cache:
+            self._photo_cache_bytes -= self._photo_cache_weights.pop(full_key, 0)
+        self._photo_cache[full_key] = photo
+        self._photo_cache_weights[full_key] = weight
         self._photo_cache_bytes += weight
-        self._photo_cache.move_to_end(key)
+        self._photo_cache.move_to_end(full_key)
         while self._photo_cache and (
             len(self._photo_cache) > self._PHOTO_CACHE_LIMIT_ENTRIES
             or self._photo_cache_bytes > self._PHOTO_CACHE_LIMIT_BYTES
@@ -423,42 +474,175 @@ class Sidebar(tk.Frame):
             self._photo_cache_bytes = 0
         return photo
 
-    def _icon_photo(self, name: str, size: int):
-        return self._cached_photo(
-            ("icon", name, size, theme.ICON),
-            lambda: icons.photo(self.item_list, name, size, theme.ICON),
-        )
+    def _photo_from_spec(self, spec: Any):
+        if spec is None:
+            return None
+        kind = spec[0]
+        if kind == "icon":
+            _kind, name, size = spec
+            return self._cached_photo(
+                ("icon", name, size, theme.ICON),
+                lambda: icons.photo(
+                    self.item_list, name, size, theme.ICON
+                ),
+            )
+        if kind == "album":
+            _kind, art_key, size = spec
+            return self._cached_photo(
+                ("album", size, art_key),
+                lambda: artwork.cover_photo(art_key, size, self.item_list),
+            )
+        if kind == "cover":
+            _kind, art_key, size = spec
+            return self._cached_photo(
+                ("cover", size, art_key),
+                lambda key=art_key: artwork.cover_photo(
+                    key, size, self.item_list
+                ),
+            )
+        if kind == "playlist":
+            _kind, playlist, size = spec
+            playlist_id = int(playlist["id"])
+            updated = float(playlist.get("updated_at") or 0)
+            cached = self._cover_keys_cache.get(playlist_id)
+            if cached is not None and cached[0] == updated:
+                art_keys = cached[1]
+            else:
+                try:
+                    art_keys = tuple(
+                        self.app.db.playlist_cover_keys(playlist_id)
+                    )
+                except Exception:
+                    art_keys = ()
+                self._cover_keys_cache[playlist_id] = (updated, art_keys)
+            cover = self._playlist_cover_bytes(playlist)
+            key = (
+                "playlist", playlist_id, updated, art_keys, bool(cover), size,
+            )
+            return self._cached_photo(
+                key,
+                lambda: artwork.playlist_cover_photo(
+                    list(art_keys), cover, size, self.item_list, theme.SIDEBAR
+                ),
+            )
+        return None
 
-    def _row_photo(self, value: Any, payload: Any):
-        # Every row uses a 34px square so icons and cover art share the same
-        # left edge, text column and vertical centre.
+    def _on_list_yscroll(self, first: str, last: str) -> None:
+        self.list_scrollbar.set(first, last)
+        self._schedule_visible_photos()
+
+    def _schedule_visible_photos(self) -> None:
+        if self._photo_after is not None:
+            return
+        try:
+            self._photo_after = self.after_idle(self._update_visible_photos)
+        except tk.TclError:
+            self._photo_after = None
+
+    def _update_visible_photos(self) -> None:
+        self._photo_after = None
+        self._ensure_photo_generation()
+        total = len(self._values)
+        if total <= 0:
+            self._row_images.clear()
+            self._photo_range = (-1, -1)
+            return
+        try:
+            height = self.item_list.winfo_height()
+        except tk.TclError:
+            return
+        if height <= 1:
+            start, end = 0, min(total, 40)
+        else:
+            try:
+                first, last = self.item_list.yview()
+            except tk.TclError:
+                return
+            start = max(0, int(first * total) - 4)
+            end = min(total, int(last * total) + 6)
+        old_start, old_end = self._photo_range
+        if (start, end) == (old_start, old_end):
+            return
+        if old_start >= 0:
+            for row in range(old_start, min(old_end, total)):
+                if start <= row < end:
+                    continue
+                iid = str(row)
+                if iid in self._row_images:
+                    self._row_images.pop(iid, None)
+                    try:
+                        self.item_list.item(iid, image="")
+                    except tk.TclError:
+                        pass
+        for row in range(start, end):
+            iid = str(row)
+            if iid in self._row_images:
+                continue
+            if row >= len(self._photo_specs):
+                continue
+            spec = self._photo_specs[row]
+            if spec is None:
+                continue
+            try:
+                photo = self._photo_from_spec(spec)
+            except Exception:
+                photo = None
+            if photo is None:
+                continue
+            self._row_images[iid] = photo
+            try:
+                self.item_list.item(iid, image=photo)
+            except tk.TclError:
+                pass
+        self._photo_range = (start, end)
+
+    def _spec_for_item(self, value: Any, payload: Any) -> Any:
         size = 34
         if self._mode == "folders":
-            return self._icon_photo(payload or "folder", size)
+            return ("icon", payload or "folder", size)
         if self._mode in {"artists", "genres", "years"}:
-            return self._icon_photo(payload or "music", size)
+            return ("icon", payload or "music", size)
         if self._mode == "albums":
             if value is None:
-                return self._icon_photo("library", size)
-            return self._cached_photo(
-                ("album", size, payload),
-                lambda: artwork.cover_photo(payload, size, self.item_list),
-            )
+                return ("icon", "library", size)
+            return ("album", payload, size)
         if value is None:
-            return self._icon_photo("library", size)
-        playlist = payload or {}
-        art_keys = tuple(self.app.db.playlist_cover_keys(int(value)))
-        cover = self._playlist_cover_bytes(playlist)
-        key = (
-            "playlist", int(value), float(playlist.get("updated_at") or 0),
-            art_keys, bool(cover), size,
-        )
-        return self._cached_photo(
-            key,
-            lambda: artwork.playlist_cover_photo(
-                list(art_keys), cover, size, self.item_list, theme.SIDEBAR
-            ),
-        )
+            return ("icon", "library", size)
+        return ("playlist", payload or {}, size)
+
+    def _build_lookup(self) -> None:
+        lookup: dict[Any, int] = {}
+        mode = self._mode
+        for index, value in enumerate(self._values):
+            if mode == "folders":
+                if value is None:
+                    continue
+                lookup[os.path.normcase(os.path.normpath(str(value)))] = index
+            elif mode == "playlists":
+                if value is not None:
+                    lookup[value] = index
+            elif mode == "years":
+                if value is None:
+                    continue
+                try:
+                    lookup[int(value)] = index
+                except (TypeError, ValueError):
+                    continue
+            elif mode == "favorites":
+                if not isinstance(value, tuple) or len(value) != 2:
+                    continue
+                kind, item_value = value
+                if kind == "folder":
+                    key = ("folder", os.path.normcase(
+                        os.path.normpath(str(item_value))
+                    ))
+                    lookup[key] = index
+                elif kind == "album":
+                    lookup[("album", str(item_value).casefold())] = index
+            else:
+                if value is not None:
+                    lookup[str(value).casefold()] = index
+        self._lookup = lookup
 
     def _render_list(self) -> None:
         if self._mode == "favorites":
@@ -476,78 +660,131 @@ class Sidebar(tk.Frame):
             items = self._year_items()
         else:
             items = self._folder_items()
+        if self._mode == "playlists":
+            sig_items = tuple(
+                (
+                    value, label,
+                    float(payload.get("updated_at") or 0) if payload else 0.0,
+                    bool(payload.get("has_cover")) if payload else False,
+                    int(payload.get("track_count") or 0) if payload else 0,
+                )
+                for value, label, payload in items
+            )
+        else:
+            sig_items = tuple(
+                (value, label, payload) for value, label, payload in items
+            )
+        signature = (self._mode, sig_items)
+        if signature == self._rendered_signature:
+            self.sync_selection()
+            return
         self._values = [value for value, _label, _payload in items]
+        self._photo_specs = [
+            self._spec_for_item(value, payload)
+            for value, _label, payload in items
+        ]
+        self._build_lookup()
         self._updating = True
         try:
-            self.item_list.delete(*self.item_list.get_children())
-            self._row_images = []
-            for index, (value, label, payload) in enumerate(items):
-                photo = self._row_photo(value, payload)
-                self._row_images.append(photo)
+            children = self.item_list.get_children()
+            if children:
+                self.item_list.delete(*children)
+            self._row_images = {}
+            self._photo_range = (-1, -1)
+            for index, (_value, label, _payload) in enumerate(items):
                 self.item_list.insert(
-                    "", "end", iid=str(index), text="  " + label, image=photo,
+                    "", "end", iid=str(index), text="  " + label,
                 )
         finally:
             self._updating = False
+        self._rendered_signature = signature
+        self._schedule_visible_photos()
         self.sync_selection()
 
     def _render_favorites(self) -> None:
-        self._updating = True
-        self._values = []
-        self._row_images = []
-        try:
-            self.item_list.delete(*self.item_list.get_children())
-            groups = (
-                ("folder", "Folders", "folder"),
-                ("album", "Albums", "library"),
-                ("song", "Songs", "music"),
-            )
-            row = 0
-            for kind, title, icon in groups:
-                members = [item for item in self._favorites if item["kind"] == kind]
-                parent = str(row)
-                self._values.append(None)
-                self._row_images.append(None)
-                self.item_list.insert("", "end", iid=parent, text=title,
-                                      open=True, tags=("favorite_heading",))
+        signature = (
+            "favorites",
+            tuple(
+                (
+                    item.get("kind"), item.get("value"), item.get("title"),
+                    item.get("artist"), item.get("path"), item.get("track_id"),
+                    item.get("folder_art_key"), item.get("album_art_key"),
+                    item.get("song_art_key"),
+                )
+                for item in self._favorites
+            ),
+        )
+        if signature == self._rendered_signature:
+            self.sync_selection()
+            return
+        new_values: list[Any] = []
+        new_specs: list[Any] = []
+        rows: list[tuple[str, str, str, bool, tuple[str, ...]]] = []
+        groups = (
+            ("folder", "Folders", "folder"),
+            ("album", "Albums", "library"),
+            ("song", "Songs", "music"),
+        )
+        row = 0
+        for kind, title, icon in groups:
+            members = [item for item in self._favorites if item["kind"] == kind]
+            parent = str(row)
+            new_values.append(None)
+            new_specs.append(None)
+            rows.append(("", parent, title, True, ("favorite_heading",)))
+            row += 1
+            for item in members:
+                value = str(item["value"])
+                if kind == "folder":
+                    label = Path(value).name or value
+                    payload = value
+                    art_key = item.get("folder_art_key")
+                elif kind == "album":
+                    label, payload = value, value
+                    art_key = item.get("album_art_key")
+                else:
+                    label = str(
+                        item.get("title")
+                        or Path(str(item.get("path") or "")).stem
+                        or "Unknown title"
+                    )
+                    artist = str(item.get("artist") or "")
+                    if artist:
+                        label += f"  -  {artist}"
+                    payload = int(item["track_id"])
+                    art_key = item.get("song_art_key")
+                spec = (
+                    ("cover", art_key, 30) if art_key
+                    else ("icon", icon, 30)
+                )
+                new_values.append((kind, payload))
+                new_specs.append(spec)
+                rows.append((parent, str(row), "   " + label, False, ()))
                 row += 1
-                for item in members:
-                    value = str(item["value"])
-                    if kind == "folder":
-                        label = Path(value).name or value
-                        payload = value
-                        art_key = item.get("folder_art_key")
-                    elif kind == "album":
-                        label, payload = value, value
-                        art_key = item.get("album_art_key")
-                    else:
-                        label = str(item.get("title") or Path(str(item.get("path") or "")).stem or "Unknown title")
-                        artist = str(item.get("artist") or "")
-                        if artist:
-                            label += f"  -  {artist}"
-                        payload = int(item["track_id"])
-                        art_key = item.get("song_art_key")
-                    if art_key:
-                        photo = self._cached_photo(
-                            ("cover", 30, art_key),
-                            lambda key=art_key: artwork.cover_photo(
-                                key, 30, self.item_list
-                            ),
-                        )
-                    else:
-                        photo = self._icon_photo(icon, 30)
-                    self._values.append((kind, payload))
-                    self._row_images.append(photo)
-                    self.item_list.insert(parent, "end", iid=str(row),
-                                          text="   " + label, image=photo)
-                    row += 1
-            if not self._favorites:
-                self._values.append(None)
-                self._row_images.append(None)
-                self.item_list.insert("", "end", iid=str(row),
-                                      text="No favourites yet")
+        if not self._favorites:
+            new_values.append(None)
+            new_specs.append(None)
+            rows.append(("", str(row), "No favourites yet", False, ()))
+        self._updating = True
+        try:
+            children = self.item_list.get_children()
+            if children:
+                self.item_list.delete(*children)
+            self._row_images = {}
+            self._photo_range = (-1, -1)
+            for parent, iid, text, is_open, tags in rows:
+                self.item_list.insert(
+                    parent, "end", iid=iid, text=text,
+                    open=is_open, tags=tags,
+                )
         finally:
             self._updating = False
+        self._values = new_values
+        self._photo_specs = new_specs
+        self._build_lookup()
+        self._rendered_signature = signature
+        self._schedule_visible_photos()
+        self.sync_selection()
 
     # ------------------------------------------------------------------ events
     def _on_mode_change(self, _event=None) -> None:
@@ -558,6 +795,9 @@ class Sidebar(tk.Frame):
             self.app.set_sidebar_mode(mode)
 
     def _on_select(self, _event=None) -> None:
+        if self._ignore_next_select:
+            self._ignore_next_select = False
+            return
         if self._updating:
             return
         if self._skip_favorite_album_select:
@@ -578,9 +818,20 @@ class Sidebar(tk.Frame):
                 return
             kind, payload = value
             if kind == "folder":
+                current = getattr(self.app, "folder_filter", None)
+                if current and (
+                    os.path.normcase(os.path.normpath(str(current)))
+                    == os.path.normcase(os.path.normpath(str(payload)))
+                ):
+                    return
                 self.app.set_folder_filter(str(payload), toggle=False)
                 self.app.show_view("library")
             elif kind == "album":
+                current = getattr(self.app, "album_filter", None)
+                if current and (
+                    str(current).casefold() == str(payload).casefold()
+                ):
+                    return
                 self.app.set_album_filter(str(payload), toggle=False)
                 self.app.show_view("library")
             return
@@ -589,15 +840,27 @@ class Sidebar(tk.Frame):
                 return
             self.app.set_playlist_filter(value)
         elif self._mode == "albums":
-            if value == getattr(self.app, "album_filter", None):
+            current = getattr(self.app, "album_filter", None)
+            if value is None:
+                if not current:
+                    return
+            elif current and str(current).casefold() == str(value).casefold():
                 return
             self.app.set_album_filter(value)
         elif self._mode == "artists":
-            if value == getattr(self.app, "artist_filter", None):
+            current = getattr(self.app, "artist_filter", None)
+            if value is None:
+                if not current:
+                    return
+            elif current and str(current).casefold() == str(value).casefold():
                 return
             self.app.set_artist_filter(value)
         elif self._mode == "genres":
-            if value == getattr(self.app, "genre_filter", None):
+            current = getattr(self.app, "genre_filter", None)
+            if value is None:
+                if not current:
+                    return
+            elif current and str(current).casefold() == str(value).casefold():
                 return
             self.app.set_genre_filter(value)
         elif self._mode == "years":
@@ -609,7 +872,14 @@ class Sidebar(tk.Frame):
                 return
             self.app.set_year_filter(value)
         else:
-            if value == getattr(self.app, "folder_filter", None):
+            current = getattr(self.app, "folder_filter", None)
+            if value is None:
+                if not current:
+                    return
+            elif current and (
+                os.path.normcase(os.path.normpath(str(current)))
+                == os.path.normcase(os.path.normpath(str(value)))
+            ):
                 return
             self.app.set_folder_filter(value)
         self.app.show_view("library")
@@ -634,6 +904,9 @@ class Sidebar(tk.Frame):
 
     def _clear_favorite_album_select_skip(self) -> None:
         self._skip_favorite_album_select = False
+
+    def _clear_ignore_select(self) -> None:
+        self._ignore_next_select = False
 
     def _on_double_click(self, event) -> str | None:
         if self._mode != "favorites":
@@ -663,7 +936,14 @@ class Sidebar(tk.Frame):
         value = self._values[index]
         if value is None:
             return "break"
-        self.item_list.selection_set(iid)
+        self._ignore_next_select = True
+        self._updating = True
+        try:
+            self.item_list.selection_set(iid)
+            self.item_list.focus(iid)
+        finally:
+            self._updating = False
+        self.after_idle(self._clear_ignore_select)
         if self._mode == "favorites":
             if value:
                 kind, payload = value

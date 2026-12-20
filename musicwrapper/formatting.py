@@ -4,13 +4,20 @@ from __future__ import annotations
 from datetime import datetime
 
 
+def _total_seconds(seconds: float | int | None) -> int:
+    try:
+        return max(0, int(round(float(seconds or 0))))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def duration(seconds: float | int | None) -> str:
-    total = max(0, int(round(float(seconds or 0))))
+    total = _total_seconds(seconds)
     return f"{total // 60}:{total % 60:02d}"
 
 
 def duration_long(seconds: float | int | None) -> str:
-    total = max(0, int(round(float(seconds or 0))))
+    total = _total_seconds(seconds)
     if total < 60:
         return f"{total} sec"
     minutes = total / 60
@@ -24,11 +31,14 @@ def duration_long(seconds: float | int | None) -> str:
 
 
 def number(value: float | int | None) -> str:
-    return f"{int(value or 0):,}"
+    try:
+        return f"{int(value or 0):,}"
+    except (TypeError, ValueError, OverflowError):
+        return "0"
 
 
 def minutes(seconds: float | int | None) -> str:
-    return f"{int(round(float(seconds or 0) / 60)):,}"
+    return f"{int(round(_total_seconds(seconds) / 60)):,}"
 
 
 def plays_label(count: int) -> str:

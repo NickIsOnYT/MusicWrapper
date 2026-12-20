@@ -34,6 +34,9 @@ class PlayerScreen(ttk.Frame):
         self._updating_speed = False
         self._updating_shuffle = False
         self._queue_signature: Any = None
+        self._queue_dirty = False
+        self._queue_row_ids: list[Any] = []
+        self._queue_row_keys: list[Any] = []
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
         self._art_photo: ImageTk.PhotoImage | None = None
         self._position = 0
@@ -416,7 +419,10 @@ class PlayerScreen(ttk.Frame):
         )
         self._length = int(float(track.get("duration") or 0) * 1000) if track else 0
         self._spectrum.reset_gain()
-        self.refresh_queue(force=True)
+        if self.winfo_manager():
+            self.refresh_queue()
+        else:
+            self.mark_queue_dirty()
 
     def set_playing(self, playing: bool) -> None:
         self._playing = bool(playing)
@@ -927,8 +933,47 @@ class PlayerScreen(ttk.Frame):
             self.app.player_bar.set_repeat(mode)
 
     # ------------------------------------------------------------------ queue
+    def mark_queue_dirty(self) -> None:
+        """Defer queue refresh while the player screen is hidden."""
+        self._queue_dirty = True
+
+    def _queue_row_spec(self, position: int, track: dict[str, Any],
+                        index: int | None) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        is_playing = position == index
+        tags = ("playing",) if is_playing else (
+            "even" if position % 2 else "odd",
+        )
+        values = (
+            "\u25b6" if is_playing else str(position + 1),
+            str(track.get("title", "") or ""),
+            str(track.get("artist", "") or ""),
+            formatting.duration(track.get("duration", 0)),
+        )
+        return values, tags
+
+    def _rebuild_queue_rows(self, queue: list[dict[str, Any]],
+                            index: int | None) -> None:
+        tree = self.queue_tree
+        children = tree.get_children()
+        if children:
+            tree.delete(*children)
+        row_ids: list[Any] = []
+        row_keys: list[Any] = []
+        for position, track in enumerate(queue):
+            values, tags = self._queue_row_spec(position, track, index)
+            tree.insert(
+                "", "end", iid=str(position), values=values, tags=tags,
+            )
+            row_ids.append(track.get("id"))
+            row_keys.append((values, tags))
+        self._queue_row_ids = row_ids
+        self._queue_row_keys = row_keys
+
     def refresh_queue(self, force: bool = False,
                       preserve_scroll: bool = False) -> None:
+        if not force and not self.winfo_manager():
+            self._queue_dirty = True
+            return
         player = self._player()
         queue = list(player.queue) if player is not None else []
         index = player.index if player is not None else None
@@ -938,6 +983,7 @@ class PlayerScreen(ttk.Frame):
             index,
         )
         if not force and signature == self._queue_signature:
+            self._queue_dirty = False
             return
         previous = None
         previous_selection = None
@@ -948,32 +994,90 @@ class PlayerScreen(ttk.Frame):
                 previous = None
             previous_selection = self._selected_index()
         self._queue_signature = signature
-        self.queue_tree.delete(*self.queue_tree.get_children())
-        for position, track in enumerate(queue):
-            is_playing = position == index
-            tags = ["playing"] if is_playing else [
-                "even" if position % 2 else "odd"
-            ]
-            self.queue_tree.insert(
-                "", "end", iid=str(position),
-                values=(
-                    "\u25b6" if is_playing else str(position + 1),
-                    track.get("title", ""), track.get("artist", ""),
-                    formatting.duration(track.get("duration", 0)),
-                ),
-                tags=tuple(tags),
-            )
-        if preserve_scroll:
-            if previous is not None:
+        self._queue_dirty = False
+
+        new_ids = [track.get("id") for track in queue]
+        new_specs = [
+            self._queue_row_spec(position, track, index)
+            for position, track in enumerate(queue)
+        ]
+        old_ids = self._queue_row_ids
+        old_keys = self._queue_row_keys
+        children = self.queue_tree.get_children()
+        synced = len(children) == len(old_ids)
+        appended = (
+            synced and len(new_ids) > len(old_ids)
+            and new_ids[:len(old_ids)] == old_ids
+        )
+        truncated = (
+            synced and len(new_ids) <= len(old_ids)
+            and old_ids[:len(new_ids)] == new_ids
+        )
+        full_rebuild = not (appended or truncated)
+        if full_rebuild:
+            self._rebuild_queue_rows(queue, index)
+        else:
+            keep = len(old_ids) if appended else len(new_ids)
+            for position in range(keep):
+                values, tags = new_specs[position]
+                key = (values, tags)
+                if position < len(old_keys) and old_keys[position] == key:
+                    continue
                 try:
-                    self.queue_tree.update_idletasks()
-                    self.queue_tree.yview_moveto(previous)
+                    self.queue_tree.item(
+                        str(position), values=values, tags=tags,
+                    )
                 except tk.TclError:
-                    pass
-            if previous_selection is not None and queue:
-                target = min(previous_selection, len(queue) - 1)
+                    full_rebuild = True
+                    break
+                if position < len(old_keys):
+                    old_keys[position] = key
+            if full_rebuild:
+                self._rebuild_queue_rows(queue, index)
+            elif appended:
+                for position in range(len(old_ids), len(new_ids)):
+                    values, tags = new_specs[position]
+                    try:
+                        self.queue_tree.insert(
+                            "", "end", iid=str(position),
+                            values=values, tags=tags,
+                        )
+                    except tk.TclError:
+                        full_rebuild = True
+                        break
+                    old_keys.append((values, tags))
+                self._queue_row_ids = new_ids
+                if full_rebuild:
+                    self._rebuild_queue_rows(queue, index)
+            else:
+                if len(new_ids) < len(old_ids):
+                    try:
+                        self.queue_tree.delete(*[
+                            str(position)
+                            for position in range(len(new_ids), len(old_ids))
+                        ])
+                    except tk.TclError:
+                        self._rebuild_queue_rows(queue, index)
+                del old_keys[len(new_ids):]
+                self._queue_row_ids = new_ids
+
+        if full_rebuild or preserve_scroll:
+            if preserve_scroll:
+                if previous is not None:
+                    try:
+                        self.queue_tree.update_idletasks()
+                        self.queue_tree.yview_moveto(previous)
+                    except tk.TclError:
+                        pass
+                if previous_selection is not None and queue:
+                    target = min(previous_selection, len(queue) - 1)
+                    try:
+                        self.queue_tree.selection_set(str(target))
+                    except tk.TclError:
+                        pass
+            elif index is not None and 0 <= index < len(queue):
                 try:
-                    self.queue_tree.selection_set(str(target))
+                    self.queue_tree.see(str(index))
                 except tk.TclError:
                     pass
         elif index is not None and 0 <= index < len(queue):

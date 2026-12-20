@@ -98,6 +98,9 @@ def _normcase(path: str) -> str:
     return os.path.normcase(path)
 
 
+_PATH_NOCASE = os.path.normcase("A") == "a"
+
+
 _UNKNOWN_ALBUM = "Unknown Album"
 _UNKNOWN_ARTIST = "Unknown Artist"
 _UNKNOWN_GENRE = "Unknown Genre"
@@ -148,8 +151,12 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 "album": album, "artist": artist, "track_count": 0,
                 "art_key": None,
             }
+        elif album < entry["album"]:
+            entry["album"] = album
         entry["track_count"] += 1
-        if not entry["artist"] or artist.casefold() < entry["artist"].casefold():
+        if (not entry["artist"]
+                or (artist.casefold(), artist)
+                < (entry["artist"].casefold(), entry["artist"])):
             entry["artist"] = artist
         if art_key and (not entry["art_key"] or str(art_key) > str(entry["art_key"])):
             entry["art_key"] = art_key
@@ -161,6 +168,8 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
                 "name": artist, "track_count": 0, "albums": set(),
                 "art_key": None,
             }
+        elif artist < entry["name"]:
+            entry["name"] = artist
         entry["track_count"] += 1
         entry["albums"].add(album_key)
         if art_key and (not entry["art_key"] or str(art_key) > str(entry["art_key"])):
@@ -172,6 +181,8 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
             entry = genres[genre_key] = {
                 "name": genre, "track_count": 0,
             }
+        elif genre < entry["name"]:
+            entry["name"] = genre
         entry["track_count"] += 1
 
         try:
@@ -209,6 +220,28 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+class _CasefoldMin:
+    """SQL aggregate returning the value with the smallest casefold key."""
+
+    __slots__ = ("_best_key", "_value")
+
+    def __init__(self) -> None:
+        self._best_key: tuple[str, str] | None = None
+        self._value: Any = None
+
+    def step(self, value: Any) -> None:
+        if value is None:
+            return
+        key = (str(value).casefold(), str(value))
+        if (self._best_key is None
+                or key < self._best_key):
+            self._best_key = key
+            self._value = value
+
+    def finalize(self) -> Any:
+        return self._value
+
+
 class Database:
     """Thread-safe little wrapper around SQLite.
 
@@ -221,8 +254,18 @@ class Database:
         self.path = Path(path) if path else config.DB_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._revisions = {
+            "tracks": 0,
+            "folders": 0,
+            "playlists": 0,
+            "favorites": 0,
+        }
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function(
+            "casefold", 1, lambda value: str(value or "").casefold()
+        )
+        self._conn.create_aggregate("casefold_min", 1, _CasefoldMin)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute(
@@ -234,6 +277,16 @@ class Database:
         self._conn.commit()
         # Fold in any WAL left behind by a previous run or crash.
         self.checkpoint()
+
+    def revision(self, scope: str) -> int:
+        """Return a monotonically increasing revision for a data category."""
+        with self._lock:
+            return int(self._revisions.get(str(scope), 0))
+
+    def _bump_revision(self, *scopes: str) -> None:
+        """Invalidate cached views for the given data categories."""
+        for scope in scopes:
+            self._revisions[scope] = int(self._revisions.get(scope, 0)) + 1
 
     def checkpoint(self, mode: str = "TRUNCATE") -> bool:
         """Copy committed WAL pages into the main database file.
@@ -308,7 +361,7 @@ class Database:
         )
 
     # ------------------------------------------------------------------ library
-    def upsert_track(self, meta: dict[str, Any]) -> int:
+    def _upsert_one(self, meta: dict[str, Any], *, commit: bool) -> tuple[int, bool]:
         path = _norm(meta["path"])
         now = time.time()
         values = (
@@ -324,45 +377,168 @@ class Database:
             meta.get("size"),
             meta.get("mtime"),
         )
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT id, mtime, missing FROM tracks WHERE path = ?", (path,)
-            ).fetchone()
-            if row:
-                incoming_mtime = meta.get("mtime")
-                stored_mtime = row["mtime"]
-                # A scan may have read tags just before an edit and reach the
-                # database after the editor's newer row update. Ignore that
-                # stale snapshot instead of restoring the old tags.
-                if incoming_mtime is not None and stored_mtime is not None:
-                    try:
-                        if float(incoming_mtime) <= float(stored_mtime):
-                            if row["missing"]:
-                                self._conn.execute(
-                                    "UPDATE tracks SET missing=0 WHERE id=?",
-                                    (row["id"],),
-                                )
+        match = "path = ? COLLATE NOCASE" if _PATH_NOCASE else "path = ?"
+        row = self._conn.execute(
+            f"SELECT id, mtime, missing FROM tracks WHERE {match}", (path,)
+        ).fetchone()
+        if row:
+            incoming_mtime = meta.get("mtime")
+            stored_mtime = row["mtime"]
+            # A scan may have read tags just before an edit and reach the
+            # database after the editor's newer row update. Ignore that
+            # stale snapshot instead of restoring the old tags.  Equal
+            # timestamps are not treated as stale: filesystems with coarse
+            # resolution can change metadata without changing mtime.
+            if incoming_mtime is not None and stored_mtime is not None:
+                try:
+                    if float(incoming_mtime) < float(stored_mtime):
+                        if row["missing"]:
+                            self._conn.execute(
+                                "UPDATE tracks SET missing=0 WHERE id=?",
+                                (row["id"],),
+                            )
+                            if commit:
                                 self._conn.commit()
-                            return int(row["id"])
-                    except (TypeError, ValueError):
-                        pass
-                self._conn.execute(
-                    """UPDATE tracks SET title=?, artist=?, album=?, genre=?, duration=?,
-                           track_number=?, disc_number=?, year=?, art_key=?, size=?,
-                           mtime=?, missing=0 WHERE id=?""",
-                    (*values, row["id"]),
-                )
-                self._conn.commit()
-                return int(row["id"])
-            cur = self._conn.execute(
-                """INSERT INTO tracks
-                   (path, title, artist, album, genre, duration, track_number,
-                    disc_number, year, art_key, size, mtime, added_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (path, *values, now),
+                        return int(row["id"]), False
+                except (TypeError, ValueError):
+                    pass
+            self._conn.execute(
+                """UPDATE tracks SET path=?, title=?, artist=?, album=?, genre=?,
+                       duration=?, track_number=?, disc_number=?, year=?, art_key=?,
+                       size=?, mtime=?, missing=0 WHERE id=?""",
+                (path, *values, row["id"]),
             )
+            if commit:
+                self._conn.commit()
+            return int(row["id"]), False
+        cur = self._conn.execute(
+            """INSERT INTO tracks
+               (path, title, artist, album, genre, duration, track_number,
+                disc_number, year, art_key, size, mtime, added_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (path, *values, now),
+        )
+        if commit:
             self._conn.commit()
-            return int(cur.lastrowid)
+        return int(cur.lastrowid), True
+
+    def upsert_track(self, meta: dict[str, Any]) -> int:
+        with self._lock:
+            track_id, _new = self._upsert_one(meta, commit=True)
+            self._bump_revision("tracks", "playlists")
+            return track_id
+
+    def upsert_tracks(
+        self, metas: Iterable[dict[str, Any]]
+    ) -> tuple[list[int], int, int]:
+        """Upsert several tracks in one transaction; returns (ids, added, updated)."""
+        ids: list[int] = []
+        added = 0
+        updated = 0
+        with self._lock:
+            try:
+                for meta in metas:
+                    track_id, is_new = self._upsert_one(meta, commit=False)
+                    ids.append(track_id)
+                    if is_new:
+                        added += 1
+                    else:
+                        updated += 1
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            if ids:
+                self._bump_revision("tracks", "playlists")
+        return ids, added, updated
+
+    def mark_tracks_present(self, track_ids: Iterable[int]) -> int:
+        ids = [
+            int(value) for value in track_ids
+            if value is not None
+        ]
+        if not ids:
+            return 0
+        changed = 0
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                cur = self._conn.execute(
+                    f"UPDATE tracks SET missing=0 WHERE missing=1 AND id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+                changed += int(cur.rowcount or 0)
+            self._conn.commit()
+            if changed:
+                self._bump_revision("tracks", "playlists", "favorites")
+        return changed
+
+    def track_signatures(self) -> dict[str, tuple[int, Any, Any, bool]]:
+        """Map normcased paths to (id, size, mtime, missing) for fast scans."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, path, size, mtime, missing FROM tracks"
+            ).fetchall()
+        return {
+            _normcase(r["path"]): (
+                int(r["id"]), r["size"], r["mtime"], bool(r["missing"])
+            )
+            for r in rows
+        }
+
+    def track_ids(self, include_missing: bool = False) -> set[int]:
+        where = "" if include_missing else "WHERE missing=0"
+        with self._lock:
+            rows = self._conn.execute(f"SELECT id FROM tracks {where}").fetchall()
+        return {int(r["id"]) for r in rows}
+
+    def track_ids_by_path(self, include_missing: bool = False) -> dict[str, int]:
+        where = "" if include_missing else "WHERE missing=0"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, path FROM tracks {where}"
+            ).fetchall()
+        return {_normcase(r["path"]): int(r["id"]) for r in rows}
+
+    def tracks_by_ids(self, track_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        ids = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        result: dict[int, dict[str, Any]] = {}
+        if not ids:
+            return result
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows = self._conn.execute(
+                    f"SELECT * FROM tracks WHERE id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    result[int(row["id"])] = dict(row)
+        return result
+
+    @staticmethod
+    def _under_clause() -> tuple[str, bool]:
+        if _PATH_NOCASE:
+            return "casefold(substr(path, 1, ?)) = ?", True
+        return "substr(path, 1, ?) = ?", False
+
+    def track_ids_under(self, root: str) -> list[int]:
+        root = _norm(root)
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        clause, fold = self._under_clause()
+        param = prefix.casefold() if fold else prefix
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM tracks WHERE {clause}", (len(prefix), param)
+            ).fetchall()
+        return [int(row["id"]) for row in rows]
 
     def update_track_metadata(self, track_id: int, meta: dict[str, Any]) -> int:
         """Update a track row in place, preserving its play-history identity."""
@@ -392,6 +568,7 @@ class Database:
             if cur.rowcount == 0:
                 raise KeyError(f"Track {track_id} no longer exists.")
             self._conn.commit()
+            self._bump_revision("tracks")
         return int(track_id)
 
     def all_tracks(self, include_missing: bool = False) -> list[dict[str, Any]]:
@@ -414,37 +591,104 @@ class Database:
 
     def favorites(self) -> list[dict[str, Any]]:
         with self._lock:
-            self._conn.execute(
-                """DELETE FROM favorites
-                   WHERE kind='song' AND NOT EXISTS (
-                       SELECT 1 FROM tracks t
-                       WHERE t.id=CAST(favorites.value AS INTEGER)
-                   )"""
-            )
-            self._conn.commit()
             rows = self._conn.execute(
                 """SELECT f.kind, f.value, f.created_at,
                           t.id AS track_id, t.title, t.artist, t.album, t.path,
-                          t.art_key AS song_art_key,
-                          (SELECT ta.art_key FROM tracks ta
-                            WHERE f.kind='album' AND ta.album=f.value
-                              AND ta.missing=0
-                              AND ta.art_key IS NOT NULL AND ta.art_key!=''
-                            ORDER BY ta.id LIMIT 1) AS album_art_key,
-                          (SELECT tf.art_key FROM tracks tf
-                            WHERE f.kind='folder' AND tf.art_key IS NOT NULL
-                              AND tf.art_key!='' AND tf.missing=0 AND (
-                                tf.path=f.value OR
-                                substr(tf.path, 1, length(f.value)+1)=f.value || ?
-                              ) ORDER BY tf.id LIMIT 1) AS folder_art_key
+                          t.art_key AS song_art_key
                    FROM favorites f
                    LEFT JOIN tracks t
                      ON f.kind='song' AND t.id=CAST(f.value AS INTEGER)
                     AND t.missing=0
-                   ORDER BY f.created_at, f.id""",
-                (os.sep,),
+                   ORDER BY f.created_at, f.id"""
             ).fetchall()
-        return [dict(row) for row in rows if row["kind"] != "song" or row["track_id"] is not None]
+            result = [
+                dict(row) for row in rows
+                if row["kind"] != "song" or row["track_id"] is not None
+            ]
+            album_art: dict[str, str] = {}
+            folder_art: dict[str, str] = {}
+            for item in result:
+                if item["kind"] == "album":
+                    key = str(item["value"]).casefold()
+                    if key in album_art:
+                        item["album_art_key"] = album_art[key]
+                        continue
+                    row = self._conn.execute(
+                        """SELECT art_key FROM tracks
+                           WHERE album = ? COLLATE NOCASE AND missing=0
+                             AND art_key IS NOT NULL AND art_key!=''
+                           ORDER BY id LIMIT 1""",
+                        (item["value"],),
+                    ).fetchone()
+                    art_key = row["art_key"] if row else None
+                    album_art[key] = art_key
+                    item["album_art_key"] = art_key
+                elif item["kind"] == "folder":
+                    folder = _norm(item["value"])
+                    if folder in folder_art:
+                        item["folder_art_key"] = folder_art[folder]
+                        continue
+                    prefix = folder if folder.endswith(os.sep) else folder + os.sep
+                    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1) if prefix else prefix
+                    row = self._conn.execute(
+                        """SELECT art_key FROM tracks
+                           WHERE missing=0 AND art_key IS NOT NULL AND art_key!=''
+                             AND (path = ? OR (path >= ? AND path < ?))
+                           ORDER BY id LIMIT 1""",
+                        (folder, prefix, upper),
+                    ).fetchone()
+                    art_key = row["art_key"] if row else None
+                    folder_art[folder] = art_key
+                    item["folder_art_key"] = art_key
+                else:
+                    item["album_art_key"] = None
+                    item["folder_art_key"] = None
+        return result
+
+    def favorite_values(self, kind: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT value FROM favorites WHERE kind=?", (str(kind),)
+            ).fetchall()
+        return {str(row["value"]) for row in rows}
+
+    def set_tracks_favorite(self, track_ids: Iterable[int], favorite: bool) -> int:
+        ids: list[int] = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        changed = 0
+        now = time.time()
+        with self._lock:
+            try:
+                if favorite:
+                    for track_id in ids:
+                        cur = self._conn.execute(
+                            "INSERT OR IGNORE INTO favorites "
+                            "(kind, value, created_at) VALUES ('song', ?, ?)",
+                            (str(track_id), now),
+                        )
+                        changed += int(cur.rowcount or 0)
+                else:
+                    for i in range(0, len(ids), 500):
+                        chunk = [str(v) for v in ids[i:i + 500]]
+                        cur = self._conn.execute(
+                            f"DELETE FROM favorites WHERE kind='song' AND value IN "
+                            f"({','.join('?' * len(chunk))})",
+                            chunk,
+                        )
+                        changed += int(cur.rowcount or 0)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            if changed:
+                self._bump_revision("favorites")
+        return changed
 
     def is_favorite(self, kind: str, value: Any) -> bool:
         with self._lock:
@@ -460,6 +704,7 @@ class Database:
                 (str(kind), str(value), time.time()),
             )
             self._conn.commit()
+            self._bump_revision("favorites")
 
     def remove_favorite(self, kind: str, value: Any) -> None:
         with self._lock:
@@ -468,11 +713,51 @@ class Database:
                 (str(kind), str(value)),
             )
             self._conn.commit()
+            self._bump_revision("favorites")
 
     def remove_track(self, track_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
+            self._conn.execute(
+                "DELETE FROM favorites WHERE kind='song' AND value=?",
+                (str(int(track_id)),),
+            )
             self._conn.commit()
+            self._bump_revision("tracks", "playlists", "favorites")
+
+    def remove_tracks_bulk(self, track_ids: Iterable[int]) -> int:
+        ids: list[int] = []
+        for value in track_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not ids:
+            return 0
+        removed = 0
+        with self._lock:
+            try:
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i:i + 500]
+                    cur = self._conn.execute(
+                        f"DELETE FROM tracks WHERE id IN "
+                        f"({','.join('?' * len(chunk))})",
+                        chunk,
+                    )
+                    removed += int(cur.rowcount or 0)
+                    values = [str(v) for v in chunk]
+                    self._conn.execute(
+                        f"DELETE FROM favorites WHERE kind='song' AND value IN "
+                        f"({','.join('?' * len(values))})",
+                        values,
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            if removed:
+                self._bump_revision("tracks", "playlists", "favorites")
+        return removed
 
     def mark_tracks_missing(self, track_ids: Iterable[int]) -> int:
         """Hide several tracks from the library, keeping their play history.
@@ -500,6 +785,8 @@ class Database:
                 )
                 changed += int(cur.rowcount or 0)
             self._conn.commit()
+            if changed:
+                self._bump_revision("tracks", "playlists", "favorites")
         return changed
 
     def missing_tracks(self) -> list[dict[str, Any]]:
@@ -534,6 +821,8 @@ class Database:
                 )
                 removed += int(cur.rowcount or 0)
             self._conn.commit()
+            if removed:
+                self._bump_revision("tracks", "playlists", "favorites")
         return removed
 
     def clear_missing_tracks(self) -> int:
@@ -541,21 +830,25 @@ class Database:
         with self._lock:
             cur = self._conn.execute("DELETE FROM tracks WHERE missing=1")
             self._conn.commit()
-        return int(cur.rowcount or 0)
+            removed = int(cur.rowcount or 0)
+            if removed:
+                self._bump_revision("tracks", "playlists", "favorites")
+        return removed
 
     def remove_tracks_under(self, root: str) -> int:
         root = _norm(root)
-        prefix = _normcase(root) + os.sep
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        clause, fold = self._under_clause()
+        param = prefix.casefold() if fold else prefix
         with self._lock:
-            rows = self._conn.execute("SELECT id, path FROM tracks").fetchall()
-            ids = [r["id"] for r in rows if _normcase(r["path"]).startswith(prefix)]
-            for i in range(0, len(ids), 500):
-                chunk = ids[i:i + 500]
-                self._conn.execute(
-                    f"DELETE FROM tracks WHERE id IN ({','.join('?' * len(chunk))})", chunk
-                )
+            cur = self._conn.execute(
+                f"DELETE FROM tracks WHERE {clause}", (len(prefix), param)
+            )
+            removed = int(cur.rowcount or 0)
             self._conn.commit()
-        return len(ids)
+            if removed:
+                self._bump_revision("tracks", "playlists", "favorites")
+        return removed
 
     # ------------------------------------------------------------------ hidden tracks
     def hide_track(self, path: str, title: str = "", artist: str = "",
@@ -568,6 +861,11 @@ class Database:
         """
         norm = _norm(path)
         with self._lock:
+            if _PATH_NOCASE:
+                self._conn.execute(
+                    "DELETE FROM hidden_tracks WHERE path = ? COLLATE NOCASE",
+                    (norm,),
+                )
             self._conn.execute(
                 """INSERT INTO hidden_tracks
                        (path, title, artist, size, mtime, hidden_at)
@@ -582,6 +880,52 @@ class Database:
                  time.time()),
             )
             self._conn.commit()
+
+    def hide_tracks(
+        self, entries: Iterable[tuple[str, str, str, Any, Any]]
+    ) -> None:
+        """Record several removed files in one transaction."""
+        now = time.time()
+        with self._lock:
+            try:
+                for path, title, artist, size, mtime in entries:
+                    norm = _norm(path)
+                    if _PATH_NOCASE:
+                        self._conn.execute(
+                            "DELETE FROM hidden_tracks WHERE path = ? COLLATE NOCASE",
+                            (norm,),
+                        )
+                    self._conn.execute(
+                        """INSERT INTO hidden_tracks
+                               (path, title, artist, size, mtime, hidden_at)
+                           VALUES (?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(path) DO UPDATE SET
+                               title=excluded.title,
+                               artist=excluded.artist,
+                               size=excluded.size,
+                               mtime=excluded.mtime,
+                               hidden_at=excluded.hidden_at""",
+                        (norm, str(title or ""), str(artist or ""), size,
+                         mtime, now),
+                    )
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def hidden_track_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM hidden_tracks"
+            ).fetchone()
+        return int(row["count"] or 0)
+
+    def missing_track_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS count FROM tracks WHERE missing=1"
+            ).fetchone()
+        return int(row["count"] or 0)
 
     def hidden_tracks(self) -> list[dict[str, Any]]:
         """Return removed tracks that scans currently skip, newest first."""
@@ -611,8 +955,9 @@ class Database:
                 removed = 0
                 for i in range(0, len(normalized), 500):
                     chunk = normalized[i:i + 500]
+                    column = "path COLLATE NOCASE" if _PATH_NOCASE else "path"
                     cur = self._conn.execute(
-                        f"DELETE FROM hidden_tracks WHERE path IN "
+                        f"DELETE FROM hidden_tracks WHERE {column} IN "
                         f"({','.join('?' * len(chunk))})",
                         chunk,
                     )
@@ -622,28 +967,197 @@ class Database:
             self._conn.commit()
         return int(cur.rowcount or 0)
 
+    @staticmethod
+    def _sidebar_aggregate_queries(use_overrides: bool) -> dict[str, str]:
+        source = "tracks t"
+        if use_overrides:
+            source += (
+                " LEFT JOIN temp._mw_sidebar_overrides w"
+                " ON w.track_id = t.id"
+            )
+            album_expr = "CASE WHEN w.album IS NULL THEN t.album ELSE w.album END"
+            artist_expr = "CASE WHEN w.artist IS NULL THEN t.artist ELSE w.artist END"
+            genre_expr = "CASE WHEN w.genre IS NULL THEN t.genre ELSE w.genre END"
+            year_expr = (
+                "CASE WHEN w.year IS NULL THEN t.year "
+                "WHEN w.year = -1 THEN NULL ELSE w.year END"
+            )
+            art_expr = (
+                "CASE WHEN w.art_key IS NULL THEN t.art_key "
+                "WHEN w.art_key = '' THEN NULL ELSE w.art_key END"
+            )
+        else:
+            album_expr = "t.album"
+            artist_expr = "t.artist"
+            genre_expr = "t.genre"
+            year_expr = "t.year"
+            art_expr = "t.art_key"
+
+        def normalise(expr: str, unknown: str) -> str:
+            return (
+                f"CASE WHEN TRIM(COALESCE({expr}, ''))='' "
+                f"OR casefold(TRIM({expr}))=casefold('{unknown}') "
+                f"THEN '{unknown}' ELSE TRIM({expr}) END"
+            )
+
+        album = normalise(album_expr, _UNKNOWN_ALBUM)
+        artist = normalise(artist_expr, _UNKNOWN_ARTIST)
+        genre = normalise(genre_expr, _UNKNOWN_GENRE)
+        album_key = f"casefold({album})"
+        artist_key = f"casefold({artist})"
+        genre_key = f"casefold({genre})"
+        year_value = f"CAST({year_expr} AS INTEGER)"
+        art_key = f"NULLIF({art_expr}, '')"
+
+        return {
+            "albums": f"""
+                SELECT MIN({album}) AS album,
+                       casefold_min({artist}) AS artist,
+                       COUNT(*) AS track_count,
+                       MAX({art_key}) AS art_key
+                FROM {source}
+                WHERE t.missing=0
+                GROUP BY {album_key}
+                ORDER BY {album_key}
+            """,
+            "artists": f"""
+                SELECT MIN({artist}) AS name,
+                       COUNT(*) AS track_count,
+                       COUNT(DISTINCT {album_key}) AS albums,
+                       MAX({art_key}) AS art_key
+                FROM {source}
+                WHERE t.missing=0
+                GROUP BY {artist_key}
+                ORDER BY {artist_key}
+            """,
+            "genres": f"""
+                SELECT MIN({genre}) AS name,
+                       COUNT(*) AS track_count
+                FROM {source}
+                WHERE t.missing=0
+                GROUP BY {genre_key}
+                ORDER BY {genre_key}
+            """,
+            "years": f"""
+                SELECT {year_value} AS year,
+                       COUNT(*) AS track_count
+                FROM {source}
+                WHERE t.missing=0
+                  AND {year_expr} IS NOT NULL
+                  AND {year_value} > 0
+                GROUP BY {year_value}
+                ORDER BY {year_value} DESC
+            """,
+            "stats": f"""
+                SELECT COUNT(*) AS tracks,
+                       COALESCE(SUM(CAST(COALESCE(t.duration, 0) AS REAL)), 0)
+                           AS seconds,
+                       COUNT(DISTINCT {artist_key}) AS artists,
+                       COUNT(DISTINCT {album_key}) AS albums
+                FROM {source}
+                WHERE t.missing=0
+            """,
+        }
+
+    def _fetch_sidebar_aggregate(self, query: str) -> Any:
+        rows = self._conn.execute(query).fetchall()
+        return [dict(row) for row in rows]
+
     def library_stats(self) -> dict[str, Any]:
+        query = self._sidebar_aggregate_queries(False)["stats"]
         with self._lock:
-            row = self._conn.execute(
-                """SELECT COUNT(*) AS tracks,
-                          COALESCE(SUM(duration), 0) AS seconds,
-                          COUNT(DISTINCT artist) AS artists,
-                          COUNT(DISTINCT album) AS albums
-                   FROM tracks WHERE missing=0"""
-            ).fetchone()
+            row = self._conn.execute(query).fetchone()
         return dict(row)
+
+    def sidebar_aggregates(
+        self, overrides: dict[int, dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Compute every sidebar aggregate in one locked pass.
+
+        *overrides* contains sidecar metadata rows keyed by track ID.  They are
+        copied into a tiny temporary table so SQLite can apply them while
+        grouping instead of loading the entire library into Python.
+        """
+        with self._lock:
+            if not overrides:
+                queries = self._sidebar_aggregate_queries(False)
+                return {
+                    "albums": self._fetch_sidebar_aggregate(queries["albums"]),
+                    "artists": self._fetch_sidebar_aggregate(queries["artists"]),
+                    "genres": self._fetch_sidebar_aggregate(queries["genres"]),
+                    "years": self._fetch_sidebar_aggregate(queries["years"]),
+                    "stats": dict(
+                        self._conn.execute(queries["stats"]).fetchone()
+                    ),
+                }
+            try:
+                self._conn.execute(
+                    "DROP TABLE IF EXISTS temp._mw_sidebar_overrides"
+                )
+                self._conn.execute(
+                    """CREATE TEMP TABLE _mw_sidebar_overrides (
+                           track_id INTEGER PRIMARY KEY,
+                           artist TEXT,
+                           album TEXT,
+                           genre TEXT,
+                           year,
+                           art_key TEXT
+                       )"""
+                )
+                rows = []
+                for raw_id, override in overrides.items():
+                    try:
+                        track_id = int(raw_id)
+                    except (TypeError, ValueError):
+                        continue
+                    rows.append((
+                        track_id,
+                        override.get("artist"),
+                        override.get("album"),
+                        override.get("genre"),
+                        override.get("year"),
+                        override.get("art_key"),
+                    ))
+                if rows:
+                    self._conn.executemany(
+                        """INSERT OR REPLACE INTO _mw_sidebar_overrides
+                               (track_id, artist, album, genre, year, art_key)
+                           VALUES (?, ?, ?, ?, ?, ?)""",
+                        rows,
+                    )
+                queries = self._sidebar_aggregate_queries(True)
+                return {
+                    "albums": self._fetch_sidebar_aggregate(queries["albums"]),
+                    "artists": self._fetch_sidebar_aggregate(queries["artists"]),
+                    "genres": self._fetch_sidebar_aggregate(queries["genres"]),
+                    "years": self._fetch_sidebar_aggregate(queries["years"]),
+                    "stats": dict(
+                        self._conn.execute(queries["stats"]).fetchone()
+                    ),
+                }
+            finally:
+                try:
+                    self._conn.execute(
+                        "DROP TABLE IF EXISTS temp._mw_sidebar_overrides"
+                    )
+                except sqlite3.Error:
+                    pass
 
     # ------------------------------------------------------------------ folders
     def add_folder(self, path: str | os.PathLike[str]) -> bool:
         path = _norm(path)
+        match = "path = ? COLLATE NOCASE" if _PATH_NOCASE else "path = ?"
         with self._lock:
-            exists = self._conn.execute("SELECT 1 FROM folders WHERE path=?", (path,)).fetchone()
+            exists = self._conn.execute(
+                f"SELECT 1 FROM folders WHERE {match}", (path,)
+            ).fetchone()
             if exists:
                 return False
             self._conn.execute(
                 "INSERT INTO folders (path, added_at) VALUES (?, ?)", (path, time.time())
             )
             self._conn.commit()
+            self._bump_revision("folders")
         return True
 
     def folders(self) -> list[dict[str, Any]]:
@@ -654,84 +1168,35 @@ class Database:
         return [dict(r) for r in rows]
 
     def remove_folder(self, path: str) -> None:
+        match = "path = ? COLLATE NOCASE" if _PATH_NOCASE else "path = ?"
         with self._lock:
-            self._conn.execute("DELETE FROM folders WHERE path=?", (_norm(path),))
+            cur = self._conn.execute(
+                f"DELETE FROM folders WHERE {match}", (_norm(path),)
+            )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump_revision("folders")
 
     # ------------------------------------------------------------------ albums
     def albums(self) -> list[dict[str, Any]]:
+        query = self._sidebar_aggregate_queries(False)["albums"]
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT CASE
-                              WHEN TRIM(COALESCE(album, ''))=''
-                                OR LOWER(TRIM(album))='unknown album'
-                              THEN 'Unknown Album' ELSE TRIM(album)
-                          END AS album,
-                          MIN(artist) AS artist, COUNT(*) AS track_count,
-                          MAX(art_key) AS art_key
-                   FROM tracks
-                   WHERE missing=0
-                   GROUP BY CASE
-                                WHEN TRIM(COALESCE(album, ''))=''
-                                  OR LOWER(TRIM(album))='unknown album'
-                                THEN 'Unknown Album' ELSE TRIM(album)
-                            END COLLATE NOCASE
-                   ORDER BY album COLLATE NOCASE"""
-            ).fetchall()
-        return [dict(r) for r in rows]
+            return self._fetch_sidebar_aggregate(query)
 
     def artists(self) -> list[dict[str, Any]]:
+        query = self._sidebar_aggregate_queries(False)["artists"]
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT CASE
-                              WHEN TRIM(COALESCE(artist, ''))=''
-                                OR LOWER(TRIM(artist))='unknown artist'
-                              THEN 'Unknown Artist' ELSE TRIM(artist)
-                          END AS name,
-                          COUNT(*) AS track_count,
-                          COUNT(DISTINCT album) AS albums,
-                          MAX(art_key) AS art_key
-                   FROM tracks
-                   WHERE missing=0
-                   GROUP BY CASE
-                                WHEN TRIM(COALESCE(artist, ''))=''
-                                  OR LOWER(TRIM(artist))='unknown artist'
-                                THEN 'Unknown Artist' ELSE TRIM(artist)
-                            END COLLATE NOCASE
-                   ORDER BY name COLLATE NOCASE"""
-            ).fetchall()
-        return [dict(r) for r in rows]
+            return self._fetch_sidebar_aggregate(query)
 
     def genres(self) -> list[dict[str, Any]]:
+        query = self._sidebar_aggregate_queries(False)["genres"]
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT CASE
-                              WHEN TRIM(COALESCE(genre, ''))=''
-                                OR LOWER(TRIM(genre))='unknown genre'
-                              THEN 'Unknown Genre' ELSE TRIM(genre)
-                          END AS name,
-                          COUNT(*) AS track_count
-                   FROM tracks
-                   WHERE missing=0
-                   GROUP BY CASE
-                                WHEN TRIM(COALESCE(genre, ''))=''
-                                  OR LOWER(TRIM(genre))='unknown genre'
-                                THEN 'Unknown Genre' ELSE TRIM(genre)
-                            END COLLATE NOCASE
-                   ORDER BY name COLLATE NOCASE"""
-            ).fetchall()
-        return [dict(r) for r in rows]
+            return self._fetch_sidebar_aggregate(query)
 
     def years(self) -> list[dict[str, Any]]:
+        query = self._sidebar_aggregate_queries(False)["years"]
         with self._lock:
-            rows = self._conn.execute(
-                """SELECT year, COUNT(*) AS track_count
-                   FROM tracks
-                   WHERE missing=0 AND year IS NOT NULL AND year > 0
-                   GROUP BY year
-                   ORDER BY year DESC"""
-            ).fetchall()
-        return [dict(r) for r in rows]
+            return self._fetch_sidebar_aggregate(query)
 
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: str | None = None) -> str | None:
@@ -791,6 +1256,7 @@ class Database:
                 (name, now, now),
             )
             self._conn.commit()
+            self._bump_revision("playlists")
             return int(cur.lastrowid)
 
     def rename_playlist(self, playlist_id: int, name: str) -> bool:
@@ -803,14 +1269,18 @@ class Database:
                 (name, time.time(), int(playlist_id)),
             )
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._bump_revision("playlists")
             return cur.rowcount > 0
 
     def delete_playlist(self, playlist_id: int) -> None:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "DELETE FROM playlists WHERE id=?", (int(playlist_id),)
             )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump_revision("playlists")
 
     def set_playlist_cover(self, playlist_id: int, data: bytes | None) -> bool:
         with self._lock:
@@ -819,6 +1289,8 @@ class Database:
                 (data, time.time(), int(playlist_id)),
             )
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._bump_revision("playlists")
             return cur.rowcount > 0
 
     def playlist_cover(self, playlist_id: int) -> bytes | None:
@@ -854,37 +1326,90 @@ class Database:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def playlist_track_ids(self, playlist_id: int) -> set[int]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT pt.track_id
+                   FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+                   WHERE pt.playlist_id = ? AND t.missing=0""",
+                (int(playlist_id),),
+            ).fetchall()
+        return {int(row["track_id"]) for row in rows}
+
     def add_to_playlist(self, playlist_id: int, track_id: int) -> bool:
         """Append a track once; returns False if it is already there."""
+        return self.add_tracks_to_playlist(playlist_id, [track_id]) > 0
+
+    def add_tracks_to_playlist(
+        self, playlist_id: int, track_ids: Iterable[int]
+    ) -> int:
+        """Append several tracks once each in a single transaction."""
+        pid = int(playlist_id)
+        wanted: list[int] = []
+        seen: set[int] = set()
+        for value in track_ids:
+            try:
+                track_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if track_id not in seen:
+                seen.add(track_id)
+                wanted.append(track_id)
+        if not wanted:
+            return 0
         with self._lock:
             exists = self._conn.execute(
-                "SELECT 1 FROM playlists WHERE id=?", (int(playlist_id),)
+                "SELECT 1 FROM playlists WHERE id=?", (pid,)
             ).fetchone()
             if not exists:
-                return False
-            duplicate = self._conn.execute(
-                "SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
-                (int(playlist_id), int(track_id)),
-            ).fetchone()
-            if duplicate:
-                return False
-            row = self._conn.execute(
-                "SELECT COALESCE(MAX(position), -1) AS last FROM playlist_tracks "
-                "WHERE playlist_id=?",
-                (int(playlist_id),),
-            ).fetchone()
-            position = int(row["last"] if row else -1) + 1
-            self._conn.execute(
-                """INSERT INTO playlist_tracks
-                   (playlist_id, track_id, position, added_at) VALUES (?, ?, ?, ?)""",
-                (int(playlist_id), int(track_id), position, time.time()),
-            )
-            self._conn.execute(
-                "UPDATE playlists SET updated_at=? WHERE id=?",
-                (time.time(), int(playlist_id)),
-            )
-            self._conn.commit()
-        return True
+                return 0
+            try:
+                valid: set[int] = set()
+                for i in range(0, len(wanted), 500):
+                    chunk = wanted[i:i + 500]
+                    rows = self._conn.execute(
+                        f"SELECT id FROM tracks WHERE id IN "
+                        f"({','.join('?' * len(chunk))})",
+                        chunk,
+                    ).fetchall()
+                    valid.update(int(row["id"]) for row in rows)
+                existing_rows = self._conn.execute(
+                    "SELECT track_id FROM playlist_tracks WHERE playlist_id=?",
+                    (pid,),
+                ).fetchall()
+                existing = {int(row["track_id"]) for row in existing_rows}
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(position), -1) AS last "
+                    "FROM playlist_tracks WHERE playlist_id=?",
+                    (pid,),
+                ).fetchone()
+                position = int(row["last"] if row else -1) + 1
+                now = time.time()
+                added = 0
+                for track_id in wanted:
+                    if track_id in existing or track_id not in valid:
+                        continue
+                    self._conn.execute(
+                        """INSERT INTO playlist_tracks
+                           (playlist_id, track_id, position, added_at)
+                           VALUES (?, ?, ?, ?)""",
+                        (pid, track_id, position, now),
+                    )
+                    existing.add(track_id)
+                    position += 1
+                    added += 1
+                if added:
+                    self._conn.execute(
+                        "UPDATE playlists SET updated_at=? WHERE id=?",
+                        (now, pid),
+                    )
+                self._conn.commit()
+                if added:
+                    self._bump_revision("playlists")
+                return added
+            except Exception:
+                self._conn.rollback()
+                raise
 
     def remove_from_playlist(self, playlist_id: int, track_id: int) -> bool:
         with self._lock:
@@ -893,12 +1418,13 @@ class Database:
                 (int(playlist_id), int(track_id)),
             )
             if cur.rowcount:
-                self._normalise_playlist(int(playlist_id))
                 self._conn.execute(
                     "UPDATE playlists SET updated_at=? WHERE id=?",
                     (time.time(), int(playlist_id)),
                 )
             self._conn.commit()
+            if cur.rowcount:
+                self._bump_revision("playlists")
             return cur.rowcount > 0
 
     def move_playlist_track(self, playlist_id: int, track_id: int,
@@ -907,11 +1433,12 @@ class Database:
         if not direction:
             return False
         step = -1 if direction < 0 else 1
+        pid = int(playlist_id)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT track_id FROM playlist_tracks WHERE playlist_id=? "
-                "ORDER BY position, id",
-                (int(playlist_id),),
+                "SELECT track_id, position FROM playlist_tracks "
+                "WHERE playlist_id=? ORDER BY position, id",
+                (pid,),
             ).fetchall()
             ids = [int(r["track_id"]) for r in rows]
             try:
@@ -921,18 +1448,24 @@ class Database:
             target = index + step
             if target < 0 or target >= len(ids):
                 return False
-            ids[index], ids[target] = ids[target], ids[index]
-            for position, value in enumerate(ids):
-                self._conn.execute(
-                    "UPDATE playlist_tracks SET position=? "
-                    "WHERE playlist_id=? AND track_id=?",
-                    (position, int(playlist_id), value),
-                )
+            first_id, first_pos = ids[index], int(rows[index]["position"])
+            second_id, second_pos = ids[target], int(rows[target]["position"])
+            self._conn.execute(
+                "UPDATE playlist_tracks SET position=? "
+                "WHERE playlist_id=? AND track_id=?",
+                (second_pos, pid, first_id),
+            )
+            self._conn.execute(
+                "UPDATE playlist_tracks SET position=? "
+                "WHERE playlist_id=? AND track_id=?",
+                (first_pos, pid, second_id),
+            )
             self._conn.execute(
                 "UPDATE playlists SET updated_at=? WHERE id=?",
-                (time.time(), int(playlist_id)),
+                (time.time(), pid),
             )
             self._conn.commit()
+            self._bump_revision("playlists")
         return True
 
     def _normalise_playlist(self, playlist_id: int) -> None:
@@ -941,12 +1474,14 @@ class Database:
             "ORDER BY position, id",
             (int(playlist_id),),
         ).fetchall()
-        for position, row in enumerate(rows):
-            self._conn.execute(
-                "UPDATE playlist_tracks SET position=? "
-                "WHERE playlist_id=? AND track_id=?",
-                (position, int(playlist_id), int(row["track_id"])),
-            )
+        self._conn.executemany(
+            "UPDATE playlist_tracks SET position=? "
+            "WHERE playlist_id=? AND track_id=?",
+            [
+                (position, int(playlist_id), int(row["track_id"]))
+                for position, row in enumerate(rows)
+            ],
+        )
 
     # ------------------------------------------------------------------ history
     def add_play(self, track_id: int, started_at: float | None = None) -> int:
@@ -981,10 +1516,17 @@ class Database:
                    FROM plays p JOIN tracks t ON t.id = p.track_id"""
             ).fetchall()
         years = set()
+        exists_cache: dict[str, bool] = {}
         for row in rows:
             if settings.ignore_missing:
                 path = str(row["path"] or "")
-                if not path or not os.path.exists(path):
+                if not path:
+                    continue
+                present = exists_cache.get(path)
+                if present is None:
+                    present = os.path.exists(path)
+                    exists_cache[path] = present
+                if not present:
                     continue
             stamp = float(row["started_at"])
             if wrapped_config.is_excluded(stamp, settings):
@@ -1076,6 +1618,22 @@ class Database:
             where = " AND ".join(clauses) if clauses else "1=1"
             params = tuple(params_list)
 
+            # Materialise the filtered play list once; every aggregate below
+            # reads this much smaller temporary table instead of re-scanning
+            # the full history with the same filters.
+            c.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _wrapped_plays "
+                "(track_id INTEGER, started_at REAL, listened_seconds REAL)"
+            )
+            c.execute("DELETE FROM _wrapped_plays")
+            c.execute(
+                f"""INSERT INTO _wrapped_plays
+                        (track_id, started_at, listened_seconds)
+                    SELECT p.track_id, p.started_at, p.listened_seconds
+                    FROM plays p WHERE {where}""",
+                params,
+            )
+
             totals = c.execute(
                 f"""SELECT COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
@@ -1084,117 +1642,95 @@ class Database:
                           COUNT(DISTINCT CASE
                               WHEN {album_expr} NOT IN ('', 'Unknown Album') THEN {album_expr}
                           END) AS albums
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
-                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}""",
-                params,
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id"""
             ).fetchone()
             top_artists = c.execute(
                 f"""SELECT {artist_expr} AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           COUNT(DISTINCT t.id) AS tracks
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
                    GROUP BY {artist_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC, name COLLATE NOCASE
-                   LIMIT 10""",
-                params,
+                   LIMIT 10"""
             ).fetchall()
             top_tracks = c.execute(
                 f"""SELECT t.id, {title_expr} AS title, {artist_expr} AS artist,
                           {album_expr} AS album, {genre_expr} AS genre, t.duration,
                           t.art_key, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
                    GROUP BY p.track_id
                    ORDER BY plays DESC, seconds DESC, title COLLATE NOCASE
-                   LIMIT 10""",
-                params,
+                   LIMIT 10"""
             ).fetchall()
             top_albums = c.execute(
                 f"""SELECT {album_expr} AS album, {artist_expr} AS artist, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
                           MIN(t.art_key) AS art_key
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
-                     AND {album_expr} NOT IN ('', 'Unknown Album')
+                   WHERE {album_expr} NOT IN ('', 'Unknown Album')
                    GROUP BY {album_expr} COLLATE NOCASE, {artist_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
-                   LIMIT 10""",
-                params,
+                   LIMIT 10"""
             ).fetchall()
             top_genres = c.execute(
                 f"""SELECT {genre_expr} AS name, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
-                     AND {genre_expr} NOT IN ('', 'Unknown Genre')
+                   WHERE {genre_expr} NOT IN ('', 'Unknown Genre')
                    GROUP BY {genre_expr} COLLATE NOCASE
                    ORDER BY plays DESC, seconds DESC
-                   LIMIT 8""",
-                params,
+                   LIMIT 8"""
             ).fetchall()
             monthly = c.execute(
-                f"""SELECT CAST(strftime('%m', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS m,
+                """SELECT CAST(strftime('%m', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS m,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
-                   FROM plays p
-                   WHERE {where}
-                   GROUP BY m""",
-                params,
+                   FROM _wrapped_plays p
+                   GROUP BY m"""
             ).fetchall()
             hourly = c.execute(
-                f"""SELECT CAST(strftime('%H', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS h,
+                """SELECT CAST(strftime('%H', p.started_at, 'unixepoch', 'localtime') AS INTEGER) AS h,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
-                   FROM plays p
-                   WHERE {where}
-                   GROUP BY h""",
-                params,
+                   FROM _wrapped_plays p
+                   GROUP BY h"""
             ).fetchall()
             days = c.execute(
-                f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
+                """SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
                           COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
-                   FROM plays p
-                   WHERE {where}
-                   GROUP BY d ORDER BY d""",
-                params,
+                   FROM _wrapped_plays p
+                   GROUP BY d ORDER BY d"""
             ).fetchall()
             top_day_track = c.execute(
                 f"""SELECT date(p.started_at, 'unixepoch', 'localtime') AS d,
                           {title_expr} AS title, {artist_expr} AS artist,
                           COUNT(*) AS plays
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
                    GROUP BY d, p.track_id
                    ORDER BY plays DESC, p.track_id
-                   LIMIT 1""",
-                params,
+                   LIMIT 1"""
             ).fetchone()
             first_play = c.execute(
                 f"""SELECT p.started_at, {title_expr} AS title,
                           {artist_expr} AS artist
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
-                   ORDER BY p.started_at ASC LIMIT 1""",
-                params,
+                   ORDER BY p.started_at ASC LIMIT 1"""
             ).fetchone()
             last_play = c.execute(
                 f"""SELECT p.started_at, {title_expr} AS title,
                           {artist_expr} AS artist
-                   FROM plays p JOIN tracks t ON t.id = p.track_id
+                   FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
-                   WHERE {where}
-                   ORDER BY p.started_at DESC LIMIT 1""",
-                params,
+                   ORDER BY p.started_at DESC LIMIT 1"""
             ).fetchone()
 
         month_plays = [0] * 12
@@ -1287,11 +1823,13 @@ class Database:
                 self._conn.execute("DELETE FROM sqlite_sequence")
             except sqlite3.Error:
                 pass
-            try:
-                self._conn.execute("DROP TABLE IF EXISTS _wrapped_keep")
-            except sqlite3.Error:
-                pass
+            for temp_table in ("_wrapped_keep", "_wrapped_meta", "_wrapped_plays"):
+                try:
+                    self._conn.execute(f"DROP TABLE IF EXISTS {temp_table}")
+                except sqlite3.Error:
+                    pass
             self._conn.commit()
+            self._bump_revision("tracks", "folders", "playlists", "favorites")
 
     def close(self) -> None:
         with self._lock:

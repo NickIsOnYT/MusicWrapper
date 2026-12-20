@@ -16,7 +16,7 @@ from typing import Any
 
 from . import (artwork, config, m3u, media_keys, metadata, single_instance,
                theme, thumbar, visualizer_config, win_theme, wrapped_config)
-from .db import Database, summarise_tracks
+from .db import Database
 from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .tray import TrayIcon
@@ -34,6 +34,14 @@ from .windows import SettingsWindow, WrappedWindow, center_geometry, fit_geometr
 log = logging.getLogger("musicwrapper")
 
 LIGHT_THEME = "light"
+
+
+def _path_under(path: str, root: str) -> bool:
+    """Return True when *path* equals or lives below *root* (case-insensitive)."""
+    norm_path = os.path.normcase(os.path.normpath(str(path)))
+    norm_root = os.path.normcase(os.path.normpath(str(root)))
+    prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
+    return norm_path == norm_root or norm_path.startswith(prefix)
 
 
 class MusicWrapperApp:
@@ -126,6 +134,8 @@ class MusicWrapperApp:
         self._misc_afters: set[str] = set()
         self._db_maintenance_at = 0.0
         self._pending_toast: tuple[str, int] | None = None
+        self._sidebar_cache: dict[str, tuple[Any, Any]] = {}
+        self._sidebar_refreshed_obj: Any = None
         self._wrapped_popup_after: str | None = None
         self.settings_window: SettingsWindow | None = None
         self.wrapped_window: WrappedWindow | None = None
@@ -713,7 +723,7 @@ class MusicWrapperApp:
             self.player_screen = screen
         screen.place(relx=0, rely=0, relwidth=1, relheight=1)
         screen.tkraise()
-        screen.refresh_queue(force=True)
+        screen.refresh_queue()
         screen.resume_visualizer()
         self.player_bar.set_expanded(True)
         self._player_expanded = True
@@ -971,7 +981,17 @@ class MusicWrapperApp:
 
         updated["id"] = new_id
         self._replace_track_metadata(track.get("id"), updated, new_id)
-        self.library_view.refresh(preserve_scroll=True)
+        library_track = dict(updated)
+        for field, unknown in (
+            ("artist", "Unknown Artist"),
+            ("album", "Unknown Album"),
+            ("genre", "Unknown Genre"),
+        ):
+            if not str(library_track.get(field) or "").strip():
+                library_track[field] = unknown
+        self.library_view.update_track(
+            track.get("id"), library_track, preserve_scroll=True
+        )
         self.library_view.select_track(new_id)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
@@ -1311,49 +1331,93 @@ class MusicWrapperApp:
 
     # ------------------------------------------------------------------ library actions
     def refresh_sidebar(self) -> None:
-        folders = self.db.folders()
-        playlists = self.db.playlists()
-        if self.wav_meta.track_ids():
-            summary = summarise_tracks(
-                self.apply_wav_overrides(self.db.all_tracks())
-            )
-            albums = summary["albums"]
-            artists = summary["artists"]
-            genres = summary["genres"]
-            years = summary["years"]
-            stats = summary["stats"]
-        else:
-            albums = self.db.albums()
-            artists = self.db.artists()
-            genres = self.db.genres()
-            years = self.db.years()
-            stats = self.db.library_stats()
-        favorites = self.db.favorites()
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is None:
+            return
+        cache = getattr(self, "_sidebar_cache", None)
+        if cache is None:
+            cache = self._sidebar_cache = {}
+        new_sidebar = getattr(self, "_sidebar_refreshed_obj", None) is not sidebar
+        self._sidebar_refreshed_obj = sidebar
 
-        playlist_ids = {int(item["id"]) for item in playlists}
-        if self.playlist_filter is not None and int(self.playlist_filter) not in playlist_ids:
-            self.playlist_filter = None
-        album_names = {str(item.get("album") or "").casefold() for item in albums}
-        if self.album_filter is not None and str(self.album_filter).casefold() not in album_names:
-            self.album_filter = None
-        artist_names = {str(item.get("name") or "").casefold() for item in artists}
-        if self.artist_filter is not None and str(self.artist_filter).casefold() not in artist_names:
-            self.artist_filter = None
-        genre_names = {str(item.get("name") or "").casefold() for item in genres}
-        if self.genre_filter is not None and str(self.genre_filter).casefold() not in genre_names:
-            self.genre_filter = None
-        year_values = {int(item["year"]) for item in years}
-        if self.year_filter is not None and int(self.year_filter) not in year_values:
-            self.year_filter = None
+        def resolve(key: str, revision: Any, loader):
+            entry = cache.get(key)
+            if entry is not None and entry[0] == revision:
+                return entry[1], new_sidebar
+            data = loader()
+            cache[key] = (revision, data)
+            return data, True
 
-        self.sidebar.refresh_folders(folders)
-        self.sidebar.refresh_playlists(playlists)
-        self.sidebar.refresh_albums(albums)
-        self.sidebar.refresh_artists(artists)
-        self.sidebar.refresh_genres(genres)
-        self.sidebar.refresh_years(years)
-        self.sidebar.refresh_favorites(favorites)
-        self.sidebar.refresh_stats(stats)
+        folders, folders_changed = resolve(
+            "folders", self.db.revision("folders"), self.db.folders
+        )
+        playlists, playlists_changed = resolve(
+            "playlists", self.db.revision("playlists"), self.db.playlists
+        )
+        favorites, favorites_changed = resolve(
+            "favorites", self.db.revision("favorites"), self.db.favorites
+        )
+
+        aggregate_revision = (
+            self.db.revision("tracks"), self.wav_meta.revision()
+        )
+
+        def load_aggregates():
+            overrides = None
+            if self.wav_meta.has_overrides():
+                overrides = self.wav_meta.sidebar_overrides()
+            return self.db.sidebar_aggregates(overrides)
+
+        aggregates, aggregates_changed = resolve(
+            "aggregates", aggregate_revision, load_aggregates
+        )
+        albums = aggregates["albums"]
+        artists = aggregates["artists"]
+        genres = aggregates["genres"]
+        years = aggregates["years"]
+        stats = aggregates["stats"]
+
+        if playlists_changed:
+            playlist_ids = {int(item["id"]) for item in playlists}
+            if (self.playlist_filter is not None
+                    and int(self.playlist_filter) not in playlist_ids):
+                self.playlist_filter = None
+        if aggregates_changed:
+            album_names = {
+                str(item.get("album") or "").casefold() for item in albums
+            }
+            if (self.album_filter is not None
+                    and str(self.album_filter).casefold() not in album_names):
+                self.album_filter = None
+            artist_names = {
+                str(item.get("name") or "").casefold() for item in artists
+            }
+            if (self.artist_filter is not None
+                    and str(self.artist_filter).casefold() not in artist_names):
+                self.artist_filter = None
+            genre_names = {
+                str(item.get("name") or "").casefold() for item in genres
+            }
+            if (self.genre_filter is not None
+                    and str(self.genre_filter).casefold() not in genre_names):
+                self.genre_filter = None
+            year_values = {int(item["year"]) for item in years}
+            if (self.year_filter is not None
+                    and int(self.year_filter) not in year_values):
+                self.year_filter = None
+
+        if folders_changed:
+            sidebar.refresh_folders(folders)
+        if playlists_changed:
+            sidebar.refresh_playlists(playlists)
+        if aggregates_changed:
+            sidebar.refresh_albums(albums)
+            sidebar.refresh_artists(artists)
+            sidebar.refresh_genres(genres)
+            sidebar.refresh_years(years)
+            sidebar.refresh_stats(stats)
+        if favorites_changed:
+            sidebar.refresh_favorites(favorites)
 
     def _clear_library_filters(self) -> None:
         self.folder_filter = None
@@ -1366,7 +1430,7 @@ class MusicWrapperApp:
     def clear_filters(self) -> None:
         self._clear_library_filters()
         self.sidebar.sync_selection()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
 
     def set_sidebar_mode(self, mode: str) -> None:
         if mode not in {"folders", "artists", "genres", "years",
@@ -1389,7 +1453,7 @@ class MusicWrapperApp:
         # was active.  Avoid rebuilding every track row (and its artwork) just
         # because the sidebar mode changed.
         if had_filter:
-            self.library_view.refresh(preserve_scroll=False)
+            self.library_view.refresh_view(preserve_scroll=False)
 
     def _schedule_sidebar_restore(self, delay: int = 0) -> None:
         if self._closing or self._sidebar_width_pending is None:
@@ -1474,19 +1538,7 @@ class MusicWrapperApp:
         """Add or remove several library songs from favourites in one go."""
         if not self.favorites_enabled:
             return
-        changed = False
-        for value in track_ids:
-            try:
-                track_id = int(value)
-            except (TypeError, ValueError):
-                continue
-            is_favorite = self.db.is_favorite("song", track_id)
-            if favorite and not is_favorite:
-                self.db.add_favorite("song", track_id)
-                changed = True
-            elif not favorite and is_favorite:
-                self.db.remove_favorite("song", track_id)
-                changed = True
+        changed = self.db.set_tracks_favorite(track_ids, favorite)
         if changed:
             self.refresh_sidebar()
 
@@ -1504,7 +1556,7 @@ class MusicWrapperApp:
             path = None
         self._clear_library_filters()
         self.folder_filter = path
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
         if toggle:
             self.sidebar.sync_selection()
 
@@ -1514,14 +1566,14 @@ class MusicWrapperApp:
         self._clear_library_filters()
         self.playlist_filter = playlist_id
         self.sidebar.sync_selection()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
 
     def set_album_filter(self, album: str | None, *, toggle: bool = True) -> None:
         if toggle and album is not None and self.album_filter == album:
             album = None
         self._clear_library_filters()
         self.album_filter = album
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
         if toggle:
             self.sidebar.sync_selection()
 
@@ -1531,7 +1583,7 @@ class MusicWrapperApp:
         self._clear_library_filters()
         self.artist_filter = artist
         self.sidebar.sync_selection()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
 
     def set_genre_filter(self, genre: str | None) -> None:
         if genre is not None and self.genre_filter == genre:
@@ -1539,7 +1591,7 @@ class MusicWrapperApp:
         self._clear_library_filters()
         self.genre_filter = genre
         self.sidebar.sync_selection()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
 
     def set_year_filter(self, year: int | None) -> None:
         if year is not None:
@@ -1552,7 +1604,7 @@ class MusicWrapperApp:
         self._clear_library_filters()
         self.year_filter = year
         self.sidebar.sync_selection()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
 
     def filter_library_by(self, text: str) -> None:
         self._clear_library_filters()
@@ -1612,11 +1664,18 @@ class MusicWrapperApp:
 
     def _refresh_queue_views(self) -> None:
         screen = self._screen()
-        if screen is not None:
+        if screen is None:
+            return
+        if not self._player_expanded:
             try:
-                screen.refresh_queue(force=True)
+                screen.mark_queue_dirty()
             except tk.TclError:
                 pass
+            return
+        try:
+            screen.refresh_queue()
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ playlists
     def refresh_playlist_views(self, select_id: int | None = None) -> None:
@@ -1673,8 +1732,12 @@ class MusicWrapperApp:
         if self.playlist_filter == int(playlist_id):
             self.playlist_filter = None
         self.db.delete_playlist(int(playlist_id))
+        try:
+            self.library_view.invalidate_playlist_cache()
+        except Exception:
+            pass
         self.refresh_sidebar()
-        self.library_view.refresh(preserve_scroll=False)
+        self.library_view.refresh_view(preserve_scroll=False)
         self.toast(f"Deleted playlist \u201c{name}\u201d.")
 
     def choose_playlist_cover(self, playlist_id: int) -> None:
@@ -1709,22 +1772,23 @@ class MusicWrapperApp:
     def add_to_playlist(self, playlist_id: int, tracks: list[dict[str, Any]]) -> None:
         if not tracks:
             return
-        added = 0
-        for track in tracks:
-            track_id = track.get("id")
-            if track_id is None:
-                continue
-            try:
-                if self.db.add_to_playlist(int(playlist_id), int(track_id)):
-                    added += 1
-            except Exception:
-                log.exception("Could not add track %s to playlist %s",
-                              track_id, playlist_id)
+        track_ids = [
+            track.get("id") for track in tracks if track.get("id") is not None
+        ]
+        try:
+            added = self.db.add_tracks_to_playlist(int(playlist_id), track_ids)
+        except Exception:
+            log.exception("Could not add tracks to playlist %s", playlist_id)
+            added = 0
+        try:
+            self.library_view.invalidate_playlist_cache(int(playlist_id))
+        except Exception:
+            pass
         item = self.db.get_playlist(int(playlist_id))
         name = item.get("name") if item else "playlist"
         self.refresh_playlist_views(select_id=int(playlist_id))
         if added and self.playlist_filter == int(playlist_id):
-            self.library_view.refresh(preserve_scroll=False)
+            self.library_view.refresh_view(preserve_scroll=False)
         if added:
             suffix = "" if added == 1 else "s"
             self.toast(f"Added {added:,} song{suffix} to \u201c{name}\u201d.")
@@ -1801,41 +1865,33 @@ class MusicWrapperApp:
         if not name:
             return
 
-        existing = {
-            os.path.normcase(os.path.normpath(str(t.get("path") or ""))): t
-            for t in self.db.all_tracks()
-        }
-        tracks: list[dict[str, Any]] = []
+        existing = self.db.track_ids_by_path()
+        track_ids: list[int] = []
         seen: set[int] = set()
         missing = unreadable = 0
         added_to_library = 0
         for entry in entries:
             key = os.path.normcase(os.path.normpath(entry))
-            track = existing.get(key)
-            if track is None:
+            track_id = existing.get(key)
+            if track_id is None:
                 if (not os.path.isfile(entry)
                         or Path(entry).suffix.lower() not in config.AUDIO_EXTENSIONS):
                     missing += 1
                     continue
                 try:
                     track = metadata.read_track(entry)
-                    track["id"] = self.db.upsert_track(track)
-                    existing[key] = track
+                    track_id = int(self.db.upsert_track(track))
+                    existing[key] = track_id
                     added_to_library += 1
                 except Exception:
                     unreadable += 1
                     continue
-            try:
-                track_id = int(track["id"])
-            except (KeyError, TypeError, ValueError):
-                unreadable += 1
-                continue
             if track_id in seen:
                 continue
             seen.add(track_id)
-            tracks.append(track)
+            track_ids.append(track_id)
 
-        if not tracks:
+        if not track_ids:
             self.toast("No playable songs from that playlist were found.")
             return
 
@@ -1845,11 +1901,10 @@ class MusicWrapperApp:
             log.exception("Could not create imported playlist")
             self.toast(f"Could not create the playlist: {exc}")
             return
-        for track in tracks:
-            try:
-                self.db.add_to_playlist(playlist_id, int(track["id"]))
-            except Exception:
-                log.exception("Could not add imported track %s", track.get("id"))
+        try:
+            self.db.add_tracks_to_playlist(playlist_id, track_ids)
+        except Exception:
+            log.exception("Could not add imported tracks to playlist %s", playlist_id)
         if added_to_library:
             self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
@@ -1858,7 +1913,7 @@ class MusicWrapperApp:
         skipped = missing + unreadable
         suffix = f" ({skipped:,} skipped)" if skipped else ""
         self.toast(
-            f"Imported {len(tracks):,} song{'' if len(tracks) == 1 else 's'} "
+            f"Imported {len(track_ids):,} song{'' if len(track_ids) == 1 else 's'} "
             f"into \u201c{name}\u201d{suffix}."
         )
 
@@ -1912,11 +1967,13 @@ class MusicWrapperApp:
             self.sidebar.sync_selection()
         except Exception:
             pass
-        try:
-            self.library_view.set_search_text("")
-        except Exception:
-            pass
-        self.library_view.refresh(preserve_scroll=False)
+        if self.library_view.search_var.get():
+            try:
+                self.library_view.set_search_text("")
+            except Exception:
+                self.library_view.refresh_view(preserve_scroll=False)
+        else:
+            self.library_view.refresh_view(preserve_scroll=False)
         self.library_view.select_track(int(track_id))
 
     def remove_track(self, track: dict[str, Any]) -> None:
@@ -1929,22 +1986,29 @@ class MusicWrapperApp:
         )
         if not confirmed:
             return
-        if (self.player is not None and self.player.current
-                and self.player.current.get("id") == track.get("id")):
-            self.player.stop()
         track_id = int(track["id"])
         path = str(track.get("path") or "")
         if path:
             # A later folder scan must not silently re-add a song the user
             # deliberately removed. Remember the file so it can be restored
             # from Settings later.
-            self.db.hide_track(
+            self.db.hide_tracks([(
                 path, track.get("title") or "", track.get("artist") or "",
                 track.get("size"), track.get("mtime"),
-            )
-        self.db.remove_track(track_id)
-        self.wav_meta.remove(track_id)
-        self.library_view.refresh(preserve_scroll=True)
+            )])
+        self.db.remove_tracks_bulk([track_id])
+        self.wav_meta.remove_many([track_id])
+        if self.player is not None:
+            try:
+                self.player.prune_missing(self.db)
+            except Exception:
+                log.exception("Could not prune the play queue after removal")
+        self._refresh_queue_views()
+        try:
+            self.library_view.invalidate_playlist_cache()
+        except Exception:
+            pass
+        self.library_view.remove_tracks([track_id], preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
         self.toast(f"Removed \u201c{title}\u201d from your library.")
@@ -1977,25 +2041,30 @@ class MusicWrapperApp:
         )
         if not confirmed:
             return
-        ids = {int(track["id"]) for track in unique}
-        if self.player is not None and self.player.current:
-            try:
-                current_id = int(self.player.current.get("id"))
-            except (TypeError, ValueError):
-                current_id = None
-            if current_id in ids:
-                self.player.stop()
+        ids = [int(track["id"]) for track in unique]
+        hidden_entries = []
         for track in unique:
-            track_id = int(track["id"])
             path = str(track.get("path") or "")
             if path:
-                self.db.hide_track(
+                hidden_entries.append((
                     path, track.get("title") or "", track.get("artist") or "",
                     track.get("size"), track.get("mtime"),
-                )
-            self.db.remove_track(track_id)
-            self.wav_meta.remove(track_id)
-        self.library_view.refresh(preserve_scroll=True)
+                ))
+        if hidden_entries:
+            self.db.hide_tracks(hidden_entries)
+        self.db.remove_tracks_bulk(ids)
+        self.wav_meta.remove_many(ids)
+        if self.player is not None:
+            try:
+                self.player.prune_missing(self.db)
+            except Exception:
+                log.exception("Could not prune the play queue after removal")
+        self._refresh_queue_views()
+        try:
+            self.library_view.invalidate_playlist_cache()
+        except Exception:
+            pass
+        self.library_view.remove_tracks(ids, preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
         self.toast(f"Removed {len(unique):,} songs from your library.")
@@ -2046,11 +2115,9 @@ class MusicWrapperApp:
 
     def purge_orphan_wav_metadata(self) -> None:
         """Delete sidecar entries whose track is no longer in the library."""
-        existing = {
-            t["id"] for t in self.db.all_tracks(include_missing=True)
-            if t.get("id") is not None
-        }
-        count = self.wav_meta.purge_orphans(existing)
+        count = self.wav_meta.purge_orphans(
+            self.db.track_ids(include_missing=True)
+        )
         if count:
             self.toast(f"Removed {count} orphaned metadata override{'s' if count != 1 else ''}.")
         else:
@@ -2058,13 +2125,12 @@ class MusicWrapperApp:
 
     def wav_metadata_entries(self) -> list[dict[str, Any]]:
         """Return sidecar rows enriched with whatever library data remains."""
-        tracks = {
-            int(track["id"]): track
-            for track in self.db.all_tracks(include_missing=True)
-            if track.get("id") is not None
-        }
+        entries = self.wav_meta.entries()
+        tracks = self.db.tracks_by_ids(
+            int(entry["track_id"]) for entry in entries
+        )
         result: list[dict[str, Any]] = []
-        for entry in self.wav_meta.entries():
+        for entry in entries:
             track_id = int(entry["track_id"])
             track = tracks.get(track_id, {})
             result.append({
@@ -2081,12 +2147,11 @@ class MusicWrapperApp:
 
     def remove_wav_metadata_entries(self, track_ids: list[int]) -> int:
         """Delete specific sidecar entries and refresh anything showing them."""
-        removed = 0
-        for track_id in track_ids:
-            try:
-                removed += self.wav_meta.remove(int(track_id))
-            except (TypeError, ValueError):
-                continue
+        try:
+            removed = self.wav_meta.remove_many(track_ids)
+        except Exception:
+            log.exception("Could not remove metadata overrides")
+            removed = 0
         if removed:
             self.library_view.refresh(preserve_scroll=True)
             self.refresh_sidebar()
@@ -2109,20 +2174,16 @@ class MusicWrapperApp:
             removed = self.db.remove_missing_tracks(track_ids)
         if not removed:
             return 0
-        if self.player is not None and self.player.current:
+        if self.player is not None:
             try:
-                current_id = int(self.player.current.get("id"))
-                if self.db.get_track(current_id) is None:
-                    self.player.stop()
-            except (TypeError, ValueError):
-                pass
+                self.player.prune_missing(self.db)
+            except Exception:
+                log.exception("Could not prune the queue for missing tracks")
+        self._refresh_queue_views()
         try:
-            existing = {
-                int(track["id"])
-                for track in self.db.all_tracks(include_missing=True)
-                if track.get("id") is not None
-            }
-            self.wav_meta.purge_orphans(existing)
+            self.wav_meta.purge_orphans(
+                self.db.track_ids(include_missing=True)
+            )
         except Exception:
             log.exception("Could not clean up orphaned metadata for missing tracks")
         self.library_view.refresh(preserve_scroll=True)
@@ -2146,26 +2207,39 @@ class MusicWrapperApp:
         if not normalized:
             return 0, 0
         self.db.unhide_tracks(normalized)
-        restored = 0
         missing = 0
+        metas: list[dict[str, Any]] = []
         for path in normalized:
             if not os.path.isfile(path):
                 missing += 1
                 continue
             try:
-                self.db.upsert_track(metadata.read_track(path))
-                restored += 1
+                metas.append(metadata.read_track(path))
             except Exception:
                 log.exception("Could not restore hidden track %s", path)
                 missing += 1
+        restored = 0
+        if metas:
+            try:
+                ids, _added, _updated = self.db.upsert_tracks(metas)
+                restored = len(ids)
+            except Exception:
+                log.exception("Could not restore hidden tracks in bulk")
+                for meta in metas:
+                    try:
+                        self.db.upsert_track(meta)
+                        restored += 1
+                    except Exception:
+                        log.exception(
+                            "Could not restore hidden track %s",
+                            meta.get("path"),
+                        )
+                        missing += 1
         if restored:
             try:
-                existing = {
-                    int(track["id"])
-                    for track in self.db.all_tracks(include_missing=True)
-                    if track.get("id") is not None
-                }
-                self.wav_meta.purge_orphans(existing)
+                self.wav_meta.purge_orphans(
+                    self.db.track_ids(include_missing=True)
+                )
             except Exception:
                 log.exception("Could not clean up orphaned metadata while restoring")
             self.library_view.refresh(preserve_scroll=True)
@@ -2194,6 +2268,7 @@ class MusicWrapperApp:
             *(f"wrapped_show_{key}" for key, _label in wrapped_config.COMPONENTS),
             "favorites_enabled", "sidebar_width", "sidebar_mode",
             "library_column_widths",
+            "volume", "shuffle", "repeat",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
             "viz_show_bars", "viz_show_peaks", "viz_show_baseline",
@@ -2216,7 +2291,7 @@ class MusicWrapperApp:
         self.favorites_enabled = True
         self.sidebar_mode = "folders"
         if self.player is not None:
-            self.player.set_speed(100.0)
+            self.player.reset_preferences()
         win_theme.prepare_app_mode(theme.MODE)
         if self._theme_after is not None:
             try:
@@ -2228,23 +2303,49 @@ class MusicWrapperApp:
 
     def factory_reset(self) -> None:
         """Erase library, playlists, history and settings, then start fresh."""
+        # Stop any running scan first so its worker cannot repopulate the
+        # freshly reset library after we clear it.
+        if self._scan_cancel is not None:
+            try:
+                self._scan_cancel.set()
+            except Exception:
+                pass
+        scan_thread = self._scan_thread
+        if scan_thread is not None and scan_thread.is_alive():
+            try:
+                scan_thread.join(timeout=15.0)
+            except Exception:
+                log.exception("Could not wait for the running scan to stop")
+        self.scanning = False
+        self._scan_thread = None
+        self._scan_cancel = None
+        self._scan_queue = None
+        if self._scan_after is not None:
+            try:
+                self.root.after_cancel(self._scan_after)
+            except tk.TclError:
+                pass
+            self._scan_after = None
+        try:
+            self.library_view.set_scan_status(None, False)
+        except Exception:
+            pass
+
         self.hide_player_screen()
         player = self.player
         if player is not None:
             try:
-                player.stop()
+                player.clear_queue()
             except Exception:
-                pass
-            player.queue = []
-            player.index = None
-            player.current = None
-            player.volume = 80
-            player.shuffle = False
-            player.repeat = "off"
+                log.exception("Could not clear playback during reset")
             try:
-                player.media_player.audio_set_volume(80)
+                player.reset_preferences()
             except Exception:
-                pass
+                log.exception("Could not reset player preferences")
+        try:
+            self.wav_meta.purge_all()
+        except Exception:
+            log.exception("Factory reset could not clear WAV sidecar data")
         try:
             self.db.reset_all()
         except Exception as exc:
@@ -2261,9 +2362,19 @@ class MusicWrapperApp:
                         continue
         except Exception:
             pass
+        try:
+            metadata.clear_sibling_art_cache()
+        except Exception:
+            pass
         artwork.clear_caches()
-        if player is not None:
-            player.set_speed(100.0)
+        try:
+            self.library_view.clear_caches()
+        except Exception:
+            pass
+        try:
+            self.sidebar.clear_caches()
+        except Exception:
+            pass
         theme.set_mode(LIGHT_THEME)
         theme.set_font_choice("atkinson")
         theme.set_font_scale(100)
@@ -2274,6 +2385,7 @@ class MusicWrapperApp:
         win_theme.prepare_app_mode(theme.MODE)
         self._clear_library_filters()
         self.sidebar_mode = "folders"
+        self.favorites_enabled = True
         try:
             self.settings_window.destroy()
         except Exception:
@@ -2343,27 +2455,27 @@ class MusicWrapperApp:
         )
         if not confirmed:
             return
-        if self.player is not None and self.player.current:
-            prefix = os.path.normcase(os.path.normpath(path)) + os.sep
-            if os.path.normcase(self.player.current.get("path", "")).startswith(prefix):
-                self.player.stop()
+        removed_ids = self.db.track_ids_under(path)
         removed = self.db.remove_tracks_under(path)
         self.db.remove_folder(path)
-        try:
-            existing = {
-                int(track["id"])
-                for track in self.db.all_tracks(include_missing=True)
-                if track.get("id") is not None
-            }
-            self.wav_meta.purge_orphans(existing)
-        except Exception:
-            log.exception("Could not clean up metadata for the removed folder")
-        if self.folder_filter:
-            prefix = os.path.normcase(os.path.normpath(path)) + os.sep
-            if (os.path.normcase(os.path.normpath(self.folder_filter)).startswith(prefix)
-                    or os.path.normcase(self.folder_filter) == os.path.normcase(path)):
-                self.folder_filter = None
+        if removed_ids:
+            try:
+                self.wav_meta.remove_many(removed_ids)
+            except Exception:
+                log.exception("Could not clean up metadata for the removed folder")
+        if self.player is not None:
+            try:
+                self.player.prune_missing(self.db)
+            except Exception:
+                log.exception("Could not prune the queue for the removed folder")
+        self._refresh_queue_views()
+        if self.folder_filter and _path_under(self.folder_filter, path):
+            self.folder_filter = None
         self.sidebar.set_filter(self.folder_filter)
+        try:
+            self.library_view.invalidate_playlist_cache()
+        except Exception:
+            pass
         self.library_view.refresh(preserve_scroll=False)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
@@ -2405,7 +2517,9 @@ class MusicWrapperApp:
                     result = metadata.scan_folder(
                         folder, self.db, progress=progress, cancel=cancel
                     )
-                    aggregate.tracks += result.tracks
+                    aggregate.added += result.added
+                    aggregate.updated += result.updated
+                    aggregate.unchanged += result.unchanged
                     aggregate.errors += result.errors
                     aggregate.removed += result.removed
                     if result.cancelled:
@@ -2460,12 +2574,9 @@ class MusicWrapperApp:
         self._scan_queue = None
         self.library_view.set_scan_status(None, False)
         try:
-            existing = {
-                int(track["id"])
-                for track in self.db.all_tracks(include_missing=True)
-                if track.get("id") is not None
-            }
-            self.wav_meta.purge_orphans(existing)
+            self.wav_meta.purge_orphans(
+                self.db.track_ids(include_missing=True)
+            )
         except Exception:
             log.exception("Could not clean up orphaned metadata after scanning")
         try:
@@ -2473,6 +2584,10 @@ class MusicWrapperApp:
             self.wav_meta.checkpoint()
         except Exception:
             log.exception("Could not checkpoint the library database")
+        try:
+            self.library_view.invalidate_playlist_cache()
+        except Exception:
+            pass
         self.library_view.refresh(preserve_scroll=True)
         self.refresh_sidebar()
         self.mark_wrapped_dirty()
@@ -2480,17 +2595,32 @@ class MusicWrapperApp:
             self.toast("Scan stopped.")
             return
         suffix = f" ({result.errors:,} unreadable)" if result.errors else ""
-        if result.tracks and result.removed:
+        added = result.added
+        updated = result.updated
+        removed = result.removed
+        if added and removed:
             self.toast(
-                f"Added {result.tracks:,} songs and removed "
-                f"{result.removed:,} missing from \u201c{label}\u201d{suffix}"
+                f"Added {added:,} songs and removed "
+                f"{removed:,} missing from \u201c{label}\u201d{suffix}"
             )
-        elif result.tracks:
-            self.toast(f"Added {result.tracks:,} songs from \u201c{label}\u201d{suffix}")
-        elif result.removed:
+        elif added:
+            self.toast(f"Added {added:,} songs from \u201c{label}\u201d{suffix}")
+        elif updated and removed:
             self.toast(
-                f"Removed {result.removed:,} missing song"
-                f"{'' if result.removed == 1 else 's'} from \u201c{label}\u201d{suffix}"
+                f"Updated {updated:,} songs and removed "
+                f"{removed:,} missing from \u201c{label}\u201d{suffix}"
+            )
+        elif updated:
+            self.toast(f"Updated {updated:,} songs in \u201c{label}\u201d{suffix}")
+        elif removed:
+            self.toast(
+                f"Removed {removed:,} missing song"
+                f"{'' if removed == 1 else 's'} from \u201c{label}\u201d{suffix}"
+            )
+        elif result.unchanged:
+            self.toast(
+                f"Scanned \u201c{label}\u201d: {result.unchanged:,} songs "
+                f"up to date{suffix}"
             )
         else:
             self.toast(f"No playable audio files found in \u201c{label}\u201d.", 4200)
@@ -2501,7 +2631,7 @@ class MusicWrapperApp:
             return
         self.player_bar.set_track(track)
         screen = self._screen()
-        if screen is not None:
+        if screen is not None and self._player_expanded:
             screen.set_track(track)
         self.library_view.set_now_playing(track.get("id") if track else None)
         self.mark_wrapped_dirty()
@@ -2511,7 +2641,7 @@ class MusicWrapperApp:
         if self.player_bar is not None:
             self.player_bar.set_playing(playing)
         screen = self._screen()
-        if screen is not None:
+        if screen is not None and self._player_expanded:
             screen.set_playing(playing)
         if self._thumbar is not None:
             self._thumbar.set_playing(playing)
@@ -2570,7 +2700,7 @@ class MusicWrapperApp:
                     position, length = player.get_position()
                     self.player_bar.update_progress(position, length)
                     screen = self._screen()
-                    if screen is not None:
+                    if screen is not None and self._player_expanded:
                         screen.set_track(player.current)
                         screen.set_playing(player.playing)
                         screen.update_progress(position, length)

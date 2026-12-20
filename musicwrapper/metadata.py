@@ -53,8 +53,17 @@ except Exception:  # pragma: no cover
 
 _COVER_NAMES = ("cover", "folder", "front", "album", "artwork", "albumart", "cover_art")
 _COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
-_sibling_art_cache: OrderedDict[str, tuple[float, str | None]] = OrderedDict()
+_sibling_art_lock = threading.RLock()
+# folder -> (folder_mtime, cover_path, cover_mtime_ns, art_key)
+_sibling_art_cache: OrderedDict[
+    str, tuple[float, str | None, int | None, str | None]
+] = OrderedDict()
 _SIBLING_CACHE_LIMIT = 512
+
+
+def clear_sibling_art_cache() -> None:
+    with _sibling_art_lock:
+        _sibling_art_cache.clear()
 
 
 def clean(value: Any) -> str:
@@ -173,33 +182,68 @@ def _embedded_art(audio: Any) -> bytes | None:
 def _sibling_art(path: str) -> str | None:
     folder = Path(path).parent
     cache_key = str(folder)
-    try:
-        stamp = folder.stat().st_mtime
-    except OSError:
-        return None
-    cached = _sibling_art_cache.get(cache_key)
-    if cached and cached[0] == stamp:
+    with _sibling_art_lock:
+        try:
+            stamp = folder.stat().st_mtime
+        except OSError:
+            return None
+        cached = _sibling_art_cache.get(cache_key)
+        if cached and cached[0] == stamp:
+            _folder_stamp, cover_path, cover_mtime, art_key = cached
+            if cover_path is None:
+                _sibling_art_cache.move_to_end(cache_key)
+                return None
+            try:
+                current_mtime = os.stat(cover_path).st_mtime_ns
+            except OSError:
+                current_mtime = None
+            if current_mtime == cover_mtime:
+                if art_key:
+                    target = art_cache_path(art_key)
+                    if target.exists():
+                        _sibling_art_cache.move_to_end(cache_key)
+                        return art_key
+                    # The cached image file was removed (for example by a
+                    # factory reset); regenerate it from the cover source.
+                    try:
+                        art_key = _store_art(Path(cover_path).read_bytes())
+                    except OSError:
+                        art_key = None
+                    _sibling_art_cache[cache_key] = (
+                        stamp, cover_path, cover_mtime, art_key
+                    )
+                    _sibling_art_cache.move_to_end(cache_key)
+                    return art_key
+        found: str | None = None
+        found_path: str | None = None
+        found_mtime: int | None = None
+        try:
+            entries = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
+        except OSError:
+            entries = {}
+        for name in _COVER_NAMES:
+            for ext in _COVER_EXTS:
+                candidate = entries.get(name + ext)
+                if candidate:
+                    try:
+                        found_mtime = candidate.stat().st_mtime_ns
+                        found = _store_art(candidate.read_bytes())
+                        found_path = str(candidate)
+                    except OSError:
+                        found = None
+                        found_path = None
+                    if found:
+                        break
+            if found:
+                break
+        _sibling_art_cache[cache_key] = (
+            stamp, found_path if found else None, found_mtime if found else None,
+            found,
+        )
         _sibling_art_cache.move_to_end(cache_key)
-        return cached[1]
-    found: str | None = None
-    lowered = {p.name.lower(): p for p in folder.iterdir() if p.is_file()}
-    for name in _COVER_NAMES:
-        for ext in _COVER_EXTS:
-            candidate = lowered.get(name + ext)
-            if candidate:
-                try:
-                    found = _store_art(candidate.read_bytes())
-                except OSError:
-                    found = None
-                if found:
-                    break
-        if found:
-            break
-    _sibling_art_cache[cache_key] = (stamp, found)
-    _sibling_art_cache.move_to_end(cache_key)
-    while len(_sibling_art_cache) > _SIBLING_CACHE_LIMIT:
-        _sibling_art_cache.popitem(last=False)
-    return found
+        while len(_sibling_art_cache) > _SIBLING_CACHE_LIMIT:
+            _sibling_art_cache.popitem(last=False)
+        return found
 
 
 _FFPROBE = shutil.which("ffprobe")
@@ -575,10 +619,37 @@ def iter_audio_files(root: str | os.PathLike[str]) -> Iterator[str]:
 
 @dataclass
 class ScanResult:
-    tracks: int = 0
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
     errors: int = 0
     removed: int = 0
     cancelled: bool = False
+
+
+def _read_track_safe(path: str) -> dict[str, Any] | None:
+    try:
+        return read_track(path)
+    except Exception:
+        return None
+
+
+def _same_file_signature(
+    stat: os.stat_result | None, old_size: Any, old_mtime: Any,
+) -> bool:
+    if stat is None:
+        return False
+    if old_size is None and old_mtime is None:
+        return True
+    size_ok = old_size is None or int(stat.st_size) == int(old_size)
+    try:
+        mtime_ok = (
+            old_mtime is None
+            or abs(float(stat.st_mtime) - float(old_mtime)) < 1e-6
+        )
+    except (TypeError, ValueError):
+        mtime_ok = False
+    return size_ok and mtime_ok
 
 
 def scan_folder(
@@ -587,59 +658,110 @@ def scan_folder(
     progress: Callable[[int, str, int], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> ScanResult:
-    """Recursively scan a folder and upsert every playable file into the DB."""
+    """Recursively scan a folder and upsert changed audio files into the DB."""
+    from concurrent.futures import ThreadPoolExecutor
+
     result = ScanResult()
     last_report = 0.0
-    seen = 0
     root_key = os.path.normcase(os.path.normpath(os.path.abspath(root)))
     prefix = root_key if root_key.endswith(os.sep) else root_key + os.sep
     seen_paths: set[str] = set()
     try:
+        signatures = db.track_signatures()
+    except Exception:
+        signatures = {}
+    try:
         hidden = db.hidden_signatures()
     except Exception:
         hidden = {}
-    for path in iter_audio_files(root):
-        if cancel is not None and cancel.is_set():
-            result.cancelled = True
-            break
-        hidden_key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
-        seen_paths.add(hidden_key)
-        saved = hidden.get(hidden_key)
-        if saved is not None:
-            old_size, old_mtime = saved
+
+    chunk_size = 16
+    pending: list[str] = []
+    unhide_batch: list[str] = []
+    present_batch: list[int] = []
+
+    def flush_batch(pool: ThreadPoolExecutor) -> None:
+        nonlocal last_report
+        if unhide_batch:
+            try:
+                db.unhide_tracks(list(unhide_batch))
+            except Exception:
+                pass
+            unhide_batch.clear()
+        if present_batch:
+            try:
+                db.mark_tracks_present(list(present_batch))
+            except Exception:
+                pass
+            present_batch.clear()
+        if not pending:
+            return
+        paths = list(pending)
+        pending.clear()
+        metas: list[dict[str, Any]] = []
+        last_path = paths[-1] if paths else ""
+        for path, meta in zip(paths, pool.map(_read_track_safe, paths)):
+            if meta is None:
+                result.errors += 1
+            else:
+                metas.append(meta)
+                last_path = path
+        if metas:
+            try:
+                _ids, added, updated = db.upsert_tracks(metas)
+                result.added += added
+                result.updated += updated
+            except Exception:
+                result.errors += len(metas)
+        now = time.monotonic()
+        if progress and (now - last_report > 0.08 or len(paths) >= chunk_size):
+            progress(result.added + result.updated, last_path, result.errors)
+            last_report = now
+
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mw-meta") as pool:
+        for path in iter_audio_files(root):
+            if cancel is not None and cancel.is_set():
+                result.cancelled = True
+                break
+            hidden_key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+            seen_paths.add(hidden_key)
+            saved = hidden.get(hidden_key)
+            if saved is not None:
+                old_size, old_mtime = saved
+                try:
+                    stat = os.stat(path)
+                except OSError:
+                    stat = None
+                if _same_file_signature(stat, old_size, old_mtime) or stat is None:
+                    # The user removed this file from the library and it has
+                    # not been replaced since. Leave it hidden until restored.
+                    result.unchanged += 1
+                    continue
+                # A different file now lives at this path. Treat it as new.
+                unhide_batch.append(path)
+                hidden.pop(hidden_key, None)
+            saved_track = signatures.get(hidden_key)
             try:
                 stat = os.stat(path)
             except OSError:
                 stat = None
-            unchanged = stat is not None and (
-                (old_size is None and old_mtime is None)
-                or (
-                    (old_size is None or int(stat.st_size) == int(old_size))
-                    and (old_mtime is None
-                         or abs(float(stat.st_mtime) - float(old_mtime)) < 1e-6)
-                )
-            )
-            if unchanged or stat is None:
-                # The user removed this file from the library and it has not
-                # been replaced since. Leave it hidden until they restore it.
-                seen += 1
+            if saved_track is not None and _same_file_signature(
+                stat, saved_track[1], saved_track[2]
+            ):
+                track_id, _size, _mtime, missing = saved_track
+                if missing:
+                    present_batch.append(track_id)
+                result.unchanged += 1
                 continue
-            # A different file now lives at this path. Treat it as new.
-            try:
-                db.unhide_tracks([path])
-            except Exception:
-                pass
-            hidden.pop(hidden_key, None)
-        try:
-            db.upsert_track(read_track(path))
-            result.tracks += 1
-        except Exception:
-            result.errors += 1
-        seen += 1
-        now = time.monotonic()
-        if progress and (now - last_report > 0.08 or seen % 25 == 0):
-            progress(result.tracks, path, result.errors)
-            last_report = now
+            pending.append(path)
+            if len(pending) >= chunk_size:
+                flush_batch(pool)
+                if cancel is not None and cancel.is_set():
+                    result.cancelled = True
+                    break
+        if not result.cancelled:
+            flush_batch(pool)
+
     if cancel is not None and cancel.is_set():
         result.cancelled = True
     if not result.cancelled:
@@ -647,29 +769,20 @@ def scan_folder(
         # removed or moved away while keeping files that still exist but could
         # not be read during this pass. Missing rows stay in the database so
         # their play history can still follow the Wrapped missing-file option.
-        try:
-            existing = db.all_tracks()
-        except Exception:
-            existing = []
         missing_ids: list[int] = []
-        for track in existing:
-            path = str(track.get("path") or "")
-            if not path:
+        for key, (track_id, _size, _mtime, missing) in signatures.items():
+            if missing:
                 continue
-            key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
             if not key.startswith(prefix) or key in seen_paths:
                 continue
-            if os.path.isfile(path):
+            if os.path.isfile(key):
                 continue
-            try:
-                missing_ids.append(int(track["id"]))
-            except (KeyError, TypeError, ValueError):
-                continue
+            missing_ids.append(track_id)
         if missing_ids:
             try:
                 result.removed = int(db.mark_tracks_missing(missing_ids))
             except Exception:
                 result.errors += 1
     if progress:
-        progress(result.tracks, "", result.errors)
+        progress(result.added + result.updated, "", result.errors)
     return result

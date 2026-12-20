@@ -1,4 +1,14 @@
-1.0.5.1
+1.0.6
 
+- Redid library rendering, selection, filtering, sorting and bulk actions so large libraries stay responsive.
+- Added cached, revision-aware sidebar data and aggregates, with faster favorites, playlist and folder operations.
+- Made queue updates, shuffle, enqueueing and slider changes incremental instead of rebuilding or committing constantly.
+- Improved scans by skipping unchanged files, reading changed files in parallel and batching database writes.
+- Reduced artwork cache churn and memory use, and made Wrapped and Settings queries more efficient.
+- Factory reset now stops running scans and clears WAV sidecar data, artwork and related caches; settings reset now covers all playback preferences.
+- Removed tracks are pruned from the queue, shuffle/repeat end behavior is correct, and unplayable tracks are skipped.
+- Fixed sidebar right-click selection, library repaint/search edge cases, malformed metadata handling, disc grouping, duplicate playlist labels and favorites selection.
+- Fixed sidebar stats differences between normal and WAV-override libraries, Windows path casing, equal-mtime metadata updates and rescan counts.
+- Fixed stale artwork caches, unnecessary image copies and transparency loss.
 - Fixed some freezing issues introduced by the memory leak fixes.
 - Fixed an issue with the database data files only saving in temporary files.

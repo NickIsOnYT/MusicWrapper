@@ -6,12 +6,16 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageDraw, ImageOps, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageTk
 from tkinter import ttk
 
 from . import config, icons, theme
 
-_ART_CACHE: OrderedDict[tuple[str, int], tuple[Image.Image | None, int]] = OrderedDict()
+_ART_CACHE: OrderedDict[tuple[str, int, int], tuple[Image.Image, int]] = OrderedDict()
+# Decoded square cover images keyed by (art_key, mtime_ns, source_size).  The
+# same cover is shown at several sizes; keeping one decoded source avoids
+# reopening and decoding the file for every size.
+_SOURCE_CACHE: OrderedDict[tuple[str, int, int], tuple[Image.Image, int]] = OrderedDict()
 _UNKNOWN_CACHE: OrderedDict[tuple[int, str], Image.Image] = OrderedDict()
 _CACHE_LIMIT = 256
 # Bound decoded artwork by memory instead of a small entry count.  Entry-count
@@ -20,7 +24,17 @@ _CACHE_LIMIT = 256
 # thousands of small thumbnails.
 _ART_CACHE_LIMIT_BYTES = 64 * 1024 * 1024
 _ART_CACHE_LIMIT_ENTRIES = 8192
+_SOURCE_CACHE_LIMIT_BYTES = 48 * 1024 * 1024
+_SOURCE_CACHE_LIMIT_ENTRIES = 1024
+_SOURCE_SIZE = 256
 _art_cache_bytes = 0
+_source_cache_bytes = 0
+_cache_generation = 0
+
+
+def cache_generation() -> int:
+    """Monotonic counter bumped whenever all artwork caches are cleared."""
+    return _cache_generation
 
 
 def _image_weight(image: Image.Image | None) -> int:
@@ -38,44 +52,88 @@ def _cache_put(cache: OrderedDict, key: Any, value: Any,
         cache.popitem(last=False)
 
 
-def _art_cache_put(key: tuple[str, int], image: Image.Image | None) -> None:
-    global _art_cache_bytes
-    old = _ART_CACHE.pop(key, None)
+def _bounded_put(cache: OrderedDict, key: Any, image: Image.Image,
+                 limit_bytes: int, limit_entries: int,
+                 current_bytes: int) -> int:
+    old = cache.pop(key, None)
     if old is not None:
-        _art_cache_bytes -= old[1]
+        current_bytes -= old[1]
     weight = _image_weight(image)
-    _ART_CACHE[key] = (image, weight)
-    _art_cache_bytes += weight
-    while _ART_CACHE and (
-        len(_ART_CACHE) > _ART_CACHE_LIMIT_ENTRIES
-        or _art_cache_bytes > _ART_CACHE_LIMIT_BYTES
+    cache[key] = (image, weight)
+    current_bytes += weight
+    while cache and (
+        len(cache) > limit_entries or current_bytes > limit_bytes
     ):
-        _removed_key, (_removed_image, removed_weight) = _ART_CACHE.popitem(last=False)
-        _art_cache_bytes -= removed_weight
-    if _art_cache_bytes < 0:
-        _art_cache_bytes = 0
+        _removed_key, (_removed_image, removed_weight) = cache.popitem(last=False)
+        current_bytes -= removed_weight
+    return max(0, current_bytes)
+
+
+def _art_cache_put(key: tuple[str, int, int], image: Image.Image) -> None:
+    global _art_cache_bytes
+    _art_cache_bytes = _bounded_put(
+        _ART_CACHE, key, image, _ART_CACHE_LIMIT_BYTES,
+        _ART_CACHE_LIMIT_ENTRIES, _art_cache_bytes,
+    )
+
+
+def _source_cache_put(key: tuple[str, int, int], image: Image.Image) -> None:
+    global _source_cache_bytes
+    _source_cache_bytes = _bounded_put(
+        _SOURCE_CACHE, key, image, _SOURCE_CACHE_LIMIT_BYTES,
+        _SOURCE_CACHE_LIMIT_ENTRIES, _source_cache_bytes,
+    )
+
+
+def _source_image(art_key: str, mtime_ns: int, path: Path,
+                  size: int) -> Image.Image | None:
+    source_size = max(_SOURCE_SIZE, int(size))
+    key = (art_key, mtime_ns, source_size)
+    cached = _SOURCE_CACHE.get(key)
+    if cached is not None:
+        _SOURCE_CACHE.move_to_end(key)
+        return cached[0]
+    try:
+        with Image.open(path) as source:
+            source = ImageOps.exif_transpose(source)
+            square = ImageOps.fit(
+                source.convert("RGB"), (source_size, source_size),
+                Image.LANCZOS,
+            )
+    except Exception:
+        return None
+    _source_cache_put(key, square)
+    return square
 
 
 def load_art(art_key: str | None, size: int) -> Image.Image | None:
-    """Return square cover art from the metadata cache, or None."""
+    """Return square cover art from the metadata cache, or None.
+
+    Cached images are treated as immutable; callers that modify an image must
+    copy it first.
+    """
     if not art_key:
         return None
-    key = (str(art_key), int(size))
-    if key in _ART_CACHE:
-        cached, weight = _ART_CACHE.pop(key)
-        _ART_CACHE[key] = (cached, weight)
-        return cached.copy() if cached is not None else None
+    size = max(1, int(size))
     path = config.ART_CACHE_DIR / f"{art_key}.img"
-    image: Image.Image | None = None
-    if path.exists():
-        try:
-            with Image.open(path) as source:
-                source = ImageOps.exif_transpose(source)
-                image = ImageOps.fit(source.convert("RGB"), (size, size), Image.LANCZOS)
-        except Exception:
-            image = None
+    try:
+        mtime_ns = path.stat().st_mtime_ns
+    except OSError:
+        return None
+    key = (str(art_key), size, mtime_ns)
+    cached = _ART_CACHE.get(key)
+    if cached is not None:
+        _ART_CACHE.move_to_end(key)
+        return cached[0]
+    source = _source_image(str(art_key), mtime_ns, path, size)
+    if source is None:
+        return None
+    if source.size == (size, size):
+        image = source
+    else:
+        image = ImageOps.fit(source, (size, size), Image.LANCZOS)
     _art_cache_put(key, image)
-    return image.copy() if image is not None else None
+    return image
 
 
 def placeholder(size: int, bg: str | None = None) -> Image.Image:
@@ -86,7 +144,7 @@ def placeholder(size: int, bg: str | None = None) -> Image.Image:
     cached = _UNKNOWN_CACHE.get(key)
     if cached is not None:
         _UNKNOWN_CACHE.move_to_end(key)
-        return cached.copy()
+        return cached
     image: Image.Image | None = None
     if config.UNKNOWN_ART_PNG.exists():
         try:
@@ -100,7 +158,7 @@ def placeholder(size: int, bg: str | None = None) -> Image.Image:
     if image is None:
         image = Image.new("RGB", (size, size), background)
     _cache_put(_UNKNOWN_CACHE, key, image)
-    return image.copy()
+    return image
 
 
 def _widget_bg(parent: Any) -> str | None:
@@ -145,7 +203,7 @@ def rounded_transparent(image: Image.Image, radius: int) -> Image.Image:
     Transparent corners let the current row/tile background show through, so a
     selected row never reveals triangular patches of an older background.
     """
-    image = image.convert("RGBA")
+    image = image.convert("RGBA").copy()
     width, height = image.size
     radius = max(0, min(int(radius), width // 2, height // 2))
     if radius <= 0:
@@ -153,7 +211,8 @@ def rounded_transparent(image: Image.Image, radius: int) -> Image.Image:
     mask = Image.new("L", (width, height), 0)
     draw = ImageDraw.Draw(mask)
     draw.rounded_rectangle((0, 0, width - 1, height - 1), radius=radius, fill=255)
-    image.putalpha(mask)
+    existing_alpha = image.getchannel("A")
+    image.putalpha(ImageChops.multiply(existing_alpha, mask))
     return image
 
 
@@ -165,10 +224,13 @@ def radius_for(size: int, factor: float = 0.12) -> int:
 
 
 def clear_caches() -> None:
-    global _art_cache_bytes
+    global _art_cache_bytes, _source_cache_bytes, _cache_generation
     _ART_CACHE.clear()
     _art_cache_bytes = 0
+    _SOURCE_CACHE.clear()
+    _source_cache_bytes = 0
     _UNKNOWN_CACHE.clear()
+    _cache_generation += 1
 
 
 def cover_photo(art_key: str | None, size: int, parent: Any) -> ImageTk.PhotoImage:
