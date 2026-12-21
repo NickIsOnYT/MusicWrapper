@@ -1,5 +1,6 @@
 1.0.6
 
+- Added album right-click options in the sidebar: set a custom album cover, use a song's cover art, reset the cover, and separate or merge same-named albums by artist or folder.
 - Redid library rendering, selection, filtering, sorting and bulk actions so large libraries stay responsive.
 - Added cached, revision-aware sidebar data and aggregates, with faster favorites, playlist and folder operations.
 - Made queue updates, shuffle, enqueueing and slider changes incremental instead of rebuilding or committing constantly.

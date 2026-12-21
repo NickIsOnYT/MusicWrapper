@@ -302,7 +302,7 @@ def cover_from_bytes(data: bytes | None, size: int,
 
 
 def read_cover_file(path: str | Path, size: int = 384) -> bytes | None:
-    """Read an image file into compact square JPEG bytes for a playlist."""
+    """Read an image file into compact square JPEG bytes for a cover."""
     try:
         with Image.open(path) as source:
             image = ImageOps.exif_transpose(source)
@@ -349,6 +349,18 @@ def playlist_cover_photo(art_keys: list[str | None] | None, custom: bytes | None
     bg = background or _widget_bg(parent) or theme.SIDEBAR
     image = playlist_cover(art_keys, custom, size, bg)
     return ImageTk.PhotoImage(image, master=parent)
+
+
+def album_cover_photo(custom: bytes | None, art_key: str | None, size: int,
+                      parent: Any,
+                      background: str | None = None) -> ImageTk.PhotoImage:
+    """A custom album image when present, otherwise the album's artwork."""
+    if custom:
+        bg = background or _widget_bg(parent) or theme.SIDEBAR
+        image = cover_from_bytes(custom, size, bg)
+        if image is not None:
+            return ImageTk.PhotoImage(image, master=parent)
+    return cover_photo(art_key, size, parent)
 
 
 def load_logo(size: int, background: str | None = None) -> Image.Image | None:

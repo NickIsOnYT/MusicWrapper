@@ -134,6 +134,143 @@ def ask_string(parent: tk.Misc, title: str, message: str,
     return dialog.result
 
 
+class _ChoiceDialog(tk.Toplevel):
+    """A modal single-selection list used for small pickers."""
+
+    def __init__(self, master: tk.Misc, title: str, message: str,
+                 choices: list[tuple[str, Any]]):
+        super().__init__(master)
+        self.result: Any = None
+        self._choices = list(choices)
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=theme.BG)
+        self.resizable(False, False)
+        try:
+            self.transient(master.winfo_toplevel())
+        except tk.TclError:
+            pass
+        if config.LOGO_ICO.exists():
+            try:
+                self.iconbitmap(default=str(config.LOGO_ICO))
+            except tk.TclError:
+                pass
+        self._build(message)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.bind("<Return>", lambda _event: self._accept())
+        self.update_idletasks()
+        parent = master.winfo_toplevel()
+        width, height = max(460, self.winfo_reqwidth()), self.winfo_reqheight()
+        try:
+            x = parent.winfo_rootx() + max(
+                0, (parent.winfo_width() - width) // 2
+            )
+            y = parent.winfo_rooty() + max(
+                0, (parent.winfo_height() - height) // 2
+            )
+        except tk.TclError:
+            x = (self.winfo_screenwidth() - width) // 2
+            y = (self.winfo_screenheight() - height) // 2
+        x = max(8, min(x, self.winfo_screenwidth() - width - 8))
+        y = max(8, min(y, self.winfo_screenheight() - height - 8))
+        self.geometry(f"+{x}+{y}")
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+            win_theme.apply_window(self)
+        except tk.TclError:
+            pass
+        self.listbox.focus_set()
+        if self._choices:
+            self.listbox.selection_set(0)
+            self.listbox.activate(0)
+        self.after(120, self._apply_native_theme)
+
+    def _apply_native_theme(self) -> None:
+        try:
+            if self.winfo_exists():
+                win_theme.apply_window(self)
+        except Exception:
+            pass
+
+    def _build(self, message: str) -> None:
+        card = ttk.Frame(self, style="Outlined.TFrame", padding=16)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        card.grid_columnconfigure(0, weight=1)
+        ttk.Label(card, text=message, style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 8)
+        )
+        row = ttk.Frame(card, style="Card.TFrame")
+        row.grid(row=1, column=0, sticky="nsew")
+        row.grid_rowconfigure(0, weight=1)
+        row.grid_columnconfigure(0, weight=1)
+        self.listbox = tk.Listbox(
+            row, width=56, height=min(10, max(4, len(self._choices))),
+            bg=theme.PANEL, fg=theme.TEXT, selectbackground=theme.SELECT,
+            selectforeground=theme.TEXT, highlightthickness=0, bd=0,
+            activestyle="none", font=theme.font(9),
+        )
+        self.listbox.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(
+            row, orient="vertical", command=self.listbox.yview
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.listbox.configure(yscrollcommand=scrollbar.set)
+        for label, _value in self._choices:
+            self.listbox.insert("end", label)
+        self.listbox.bind(
+            "<Double-1>", lambda _event: self._accept()
+        )
+        buttons = ttk.Frame(card, style="Card.TFrame")
+        buttons.grid(row=2, column=0, sticky="e", pady=(12, 0))
+        RoundButton(
+            buttons, text="Cancel", command=self._cancel, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(0, 8))
+        RoundButton(
+            buttons, text="Use cover", command=self._accept, kind="accent",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+
+    def _accept(self) -> None:
+        selection = self.listbox.curselection()
+        if not selection:
+            return
+        index = int(selection[0])
+        if 0 <= index < len(self._choices):
+            self.result = self._choices[index][1]
+        self._close()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def ask_choice(parent: tk.Misc, title: str, message: str,
+               choices: list[tuple[str, Any]]) -> Any | None:
+    """Pick one value from a list of ``(label, value)`` pairs."""
+    if not choices:
+        return None
+    dialog = _ChoiceDialog(parent, title, message, choices)
+    try:
+        parent.wait_window(dialog)
+    except tk.TclError:
+        return dialog.result
+    return dialog.result
+
+
 class ListDialog(tk.Toplevel):
     """A themed table of selectable rows with one destructive action.
 

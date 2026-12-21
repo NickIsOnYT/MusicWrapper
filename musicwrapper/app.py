@@ -21,7 +21,7 @@ from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .tray import TrayIcon
 from .ui_controls import Toast, install_entry_arrow_navigation
-from .ui_dialogs import ask_confirm, ask_string
+from .ui_dialogs import ask_choice, ask_confirm, ask_string
 from .ui_menu import MenuBar
 from .ui_metadata import MetadataDialog
 from .views.library import LibraryView
@@ -105,6 +105,8 @@ class MusicWrapperApp:
         self.folder_filter: str | None = None
         self.playlist_filter: int | None = None
         self.album_filter: str | None = None
+        self.album_filter_key: str | None = None
+        self.album_splits: dict[str, str] = {}
         self.artist_filter: str | None = None
         self.genre_filter: str | None = None
         self.year_filter: int | None = None
@@ -1358,8 +1360,17 @@ class MusicWrapperApp:
             "favorites", self.db.revision("favorites"), self.db.favorites
         )
 
+        album_splits, splits_changed = resolve(
+            "album_splits", self.db.revision("album_splits"),
+            self.db.album_splits,
+        )
+        self.album_splits = album_splits
+        album_covers, covers_changed = resolve(
+            "album_covers", self.db.revision("albums"), self.db.album_covers
+        )
         aggregate_revision = (
-            self.db.revision("tracks"), self.wav_meta.revision()
+            self.db.revision("tracks"), self.wav_meta.revision(),
+            self.db.revision("album_splits"),
         )
 
         def load_aggregates():
@@ -1376,19 +1387,53 @@ class MusicWrapperApp:
         genres = aggregates["genres"]
         years = aggregates["years"]
         stats = aggregates["stats"]
+        for item in albums:
+            if "base_art_key" not in item:
+                item["base_art_key"] = item.get("art_key")
+            album_name = str(item.get("album") or "")
+            item["split_mode"] = album_splits.get(
+                album_name.casefold(), ""
+            )
+            cover = album_covers.get(str(item.get("album_key") or ""))
+            item["art_key"] = item["base_art_key"]
+            item["cover"] = None
+            item["cover_updated"] = 0
+            item["has_cover"] = False
+            if cover:
+                item["cover"] = cover.get("cover")
+                item["cover_updated"] = cover.get("updated_at") or 0
+                if cover.get("art_key"):
+                    item["art_key"] = cover["art_key"]
+                item["has_cover"] = bool(
+                    cover.get("cover") or cover.get("art_key")
+                )
 
         if playlists_changed:
             playlist_ids = {int(item["id"]) for item in playlists}
             if (self.playlist_filter is not None
                     and int(self.playlist_filter) not in playlist_ids):
                 self.playlist_filter = None
-        if aggregates_changed:
+        albums_changed = (
+            aggregates_changed or splits_changed or covers_changed
+        )
+        if aggregates_changed or splits_changed or covers_changed:
             album_names = {
                 str(item.get("album") or "").casefold() for item in albums
             }
-            if (self.album_filter is not None
-                    and str(self.album_filter).casefold() not in album_names):
-                self.album_filter = None
+            album_keys = {
+                str(item.get("album_key") or "").casefold()
+                for item in albums
+            }
+            album_key_filter = getattr(self, "album_filter_key", None)
+            if self.album_filter is not None or album_key_filter is not None:
+                if album_key_filter is not None:
+                    if str(album_key_filter).casefold() not in album_keys:
+                        self.album_filter = None
+                        self.album_filter_key = None
+                elif (self.album_filter is not None
+                        and str(self.album_filter).casefold()
+                        not in album_names):
+                    self.album_filter = None
             artist_names = {
                 str(item.get("name") or "").casefold() for item in artists
             }
@@ -1416,6 +1461,8 @@ class MusicWrapperApp:
             sidebar.refresh_genres(genres)
             sidebar.refresh_years(years)
             sidebar.refresh_stats(stats)
+        elif albums_changed:
+            sidebar.refresh_albums(albums)
         if favorites_changed:
             sidebar.refresh_favorites(favorites)
 
@@ -1423,6 +1470,7 @@ class MusicWrapperApp:
         self.folder_filter = None
         self.playlist_filter = None
         self.album_filter = None
+        self.album_filter_key = None
         self.artist_filter = None
         self.genre_filter = None
         self.year_filter = None
@@ -1568,11 +1616,17 @@ class MusicWrapperApp:
         self.sidebar.sync_selection()
         self.library_view.refresh_view(preserve_scroll=False)
 
-    def set_album_filter(self, album: str | None, *, toggle: bool = True) -> None:
-        if toggle and album is not None and self.album_filter == album:
+    def set_album_filter(self, album: str | None, *,
+                         album_key: str | None = None,
+                         toggle: bool = True) -> None:
+        if (toggle and album is not None
+                and self.album_filter == album
+                and getattr(self, "album_filter_key", None) == album_key):
             album = None
+            album_key = None
         self._clear_library_filters()
         self.album_filter = album
+        self.album_filter_key = album_key
         self.library_view.refresh_view(preserve_scroll=False)
         if toggle:
             self.sidebar.sync_selection()
@@ -1768,6 +1822,113 @@ class MusicWrapperApp:
         else:
             self.refresh_sidebar()
             self.toast("That playlist no longer exists.")
+
+    # ------------------------------------------------------------------ album covers
+    @staticmethod
+    def _album_identity(album: dict[str, Any]) -> tuple[str, str]:
+        name = str(album.get("album") or "").strip()
+        key = str(
+            album.get("album_key") or name.casefold()
+        ).strip()
+        return name, key
+
+    def choose_album_cover(self, album: dict[str, Any]) -> None:
+        name, key = self._album_identity(album)
+        if not key:
+            return
+        path = filedialog.askopenfilename(
+            parent=self.root, title="Choose an album image",
+            filetypes=[
+                ("Images", "*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not path:
+            return
+        data = artwork.read_cover_file(path)
+        if data is None:
+            self.toast("Could not read that image.")
+            return
+        self.db.set_album_cover(key, name, data=data)
+        self.refresh_sidebar()
+        self.toast(f"Updated the cover for \u201c{name}\u201d.")
+
+    def choose_album_song_cover(self, album: dict[str, Any]) -> None:
+        name, key = self._album_identity(album)
+        if not key:
+            return
+        try:
+            overrides = self.wav_meta.sidebar_overrides()
+            tracks = self.db.album_tracks_for_cover(
+                name, key, getattr(self, "album_splits", None),
+                overrides or None,
+            )
+        except Exception:
+            log.exception("Could not load songs for album cover picker")
+            tracks = []
+        try:
+            tracks = self.wav_meta.apply_to_tracks(tracks)
+        except Exception:
+            pass
+        choices: list[tuple[str, str]] = []
+        seen_keys: set[str] = set()
+        for track in tracks:
+            art_key = track.get("art_key")
+            if not art_key or str(art_key) in seen_keys:
+                continue
+            seen_keys.add(str(art_key))
+            title = str(track.get("title") or "Unknown title")
+            artist = str(track.get("artist") or "")
+            label = f"{title}  \u2014  {artist}" if artist else title
+            choices.append((label, str(art_key)))
+        if not choices:
+            self.toast("None of the songs in this album have cover art.")
+            return
+        picked = ask_choice(
+            self.root, "Use song cover",
+            f"Choose artwork for \u201c{name}\u201d:",
+            choices,
+        )
+        if picked is None:
+            return
+        self.db.set_album_cover(key, name, art_key=str(picked))
+        self.refresh_sidebar()
+        self.toast(f"Updated the cover for \u201c{name}\u201d.")
+
+    def reset_album_cover(self, album: dict[str, Any]) -> None:
+        name, key = self._album_identity(album)
+        if not key:
+            return
+        self.db.set_album_cover(key, name)
+        self.refresh_sidebar()
+        self.toast(f"Reset the cover for \u201c{name}\u201d.")
+
+    def separate_album(self, album: dict[str, Any], mode: str) -> None:
+        name = str(album.get("album") or "").strip()
+        if not name:
+            return
+        self.db.set_album_split(name, mode)
+        if self.album_filter and (
+            str(self.album_filter).casefold() == name.casefold()
+        ):
+            self._clear_library_filters()
+            self.library_view.refresh_view(preserve_scroll=False)
+        self.refresh_sidebar()
+        how = "artist" if mode == "artist" else "folder"
+        self.toast(f"Separated same-name albums by {how}.")
+
+    def merge_album(self, album: dict[str, Any]) -> None:
+        name = str(album.get("album") or "").strip()
+        if not name:
+            return
+        self.db.set_album_split(name, "")
+        if self.album_filter and (
+            str(self.album_filter).casefold() == name.casefold()
+        ):
+            self._clear_library_filters()
+            self.library_view.refresh_view(preserve_scroll=False)
+        self.refresh_sidebar()
+        self.toast("Merged the same-name albums.")
 
     def add_to_playlist(self, playlist_id: int, tracks: list[dict[str, Any]]) -> None:
         if not tracks:

@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from PIL import ImageTk
 
 from .. import artwork, formatting, icons, theme
+from ..db import album_identity_key
 from ..ui_controls import RoundButton
 
 
@@ -1301,6 +1302,16 @@ class LibraryView(ttk.Frame):
     def _album_filter(self) -> str | None:
         return getattr(self.app, "album_filter", None)
 
+    def _album_filter_key(self) -> str | None:
+        app = getattr(self, "app", None)
+        return getattr(app, "album_filter_key", None) if app else None
+
+    def _album_splits(self) -> dict[str, str]:
+        app = getattr(self, "app", None)
+        if app is None:
+            return {}
+        return getattr(app, "album_splits", None) or {}
+
     def _artist_filter(self) -> str | None:
         return getattr(self.app, "artist_filter", None)
 
@@ -1319,6 +1330,8 @@ class LibraryView(ttk.Frame):
         folder = self._folder_filter()
         playlist_id = self._playlist_filter()
         album = self._album_filter()
+        album_identity = self._album_filter_key()
+        album_splits = self._album_splits()
         artist = self._artist_filter()
         genre = self._genre_filter()
         year = self._year_filter()
@@ -1351,7 +1364,8 @@ class LibraryView(ttk.Frame):
                 folder_norm if folder_norm.endswith(os.sep)
                 else folder_norm + os.sep
             )
-        if (playlist_ids is None and album_key is None and artist_key is None
+        if (playlist_ids is None and album_key is None
+                and album_identity is None and artist_key is None
                 and genre_key is None and year is None and folder_norm is None
                 and not query):
             return list(tracks)
@@ -1364,10 +1378,20 @@ class LibraryView(ttk.Frame):
                         continue
                 except (TypeError, ValueError):
                     continue
-            if album_key is not None:
-                value = str(track.get("album") or "Unknown Album").strip()
-                if (value or "Unknown Album").casefold() != album_key:
-                    continue
+            if album_key is not None or album_identity is not None:
+                if album_identity is not None:
+                    track_key = album_identity_key(
+                        track.get("album"), track.get("artist"),
+                        track.get("path"), album_splits,
+                    )
+                    if track_key != album_identity:
+                        continue
+                else:
+                    value = str(
+                        track.get("album") or "Unknown Album"
+                    ).strip()
+                    if (value or "Unknown Album").casefold() != album_key:
+                        continue
             if artist_key is not None:
                 value = str(track.get("artist") or "Unknown Artist").strip()
                 if (value or "Unknown Artist").casefold() != artist_key:

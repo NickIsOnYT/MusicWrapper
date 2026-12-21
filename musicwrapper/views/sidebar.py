@@ -262,7 +262,10 @@ class Sidebar(tk.Frame):
                     ("album", str(album).casefold()), 0
                 )
         else:
-            current = getattr(self.app, "album_filter", None)
+            current = (
+                getattr(self.app, "album_filter_key", None)
+                or getattr(self.app, "album_filter", None)
+            )
             if current:
                 target = self._lookup.get(str(current).casefold(), 0)
         if not self._values:
@@ -324,16 +327,54 @@ class Sidebar(tk.Frame):
     def _album_items(self) -> list[tuple[Any, str, Any]]:
         items: list[tuple[Any, str, Any]] = [(None, "All albums", None)]
         seen: set[str] = set()
+        rows: list[tuple[str, str, dict[str, Any], str, str]] = []
+        label_counts: dict[str, int] = {}
         for album in self._albums:
             name = str(album.get("album") or "").strip()
             if not name:
                 continue
-            key = name.casefold()
+            key = str(album.get("album_key") or name.casefold())
             if key in seen:
                 continue
             seen.add(key)
-            items.append((name, name, album.get("art_key")))
+            label = name
+            mode = str(album.get("split_mode") or "")
+            folder = ""
+            if mode == "artist":
+                artist = str(album.get("artist") or "").strip()
+                if artist:
+                    label = f"{name} \u2014 {artist}"
+            elif mode == "folder":
+                folder = str(
+                    album.get("folder") or key.split("\x1f")[-1]
+                )
+                folder_name = Path(folder).name if folder else ""
+                if folder_name:
+                    label = f"{name} \u2014 {folder_name}"
+            label_counts[label] = label_counts.get(label, 0) + 1
+            rows.append((key, label, album, mode, folder))
+        used: set[str] = {"All albums"}
+        for key, label, album, mode, folder in rows:
+            if label_counts.get(label, 0) > 1 and mode == "folder" and folder:
+                label = f"{str(album.get('album') or '').strip()} \u2014 {folder}"
+            if label in used:
+                base = label
+                counter = 2
+                while label in used:
+                    label = f"{base} ({counter})"
+                    counter += 1
+            used.add(label)
+            items.append((key, label, album))
         return items
+
+    def _album_for_key(self, key: Any) -> dict[str, Any] | None:
+        value = str(key)
+        for album in self._albums:
+            name = str(album.get("album") or "").strip()
+            album_key = str(album.get("album_key") or name.casefold())
+            if album_key == value:
+                return album
+        return None
 
     def _artist_items(self) -> list[tuple[Any, str, Any]]:
         items: list[tuple[Any, str, Any]] = [(None, "All artists", "artist")]
@@ -487,7 +528,22 @@ class Sidebar(tk.Frame):
                 ),
             )
         if kind == "album":
-            _kind, art_key, size = spec
+            _kind, payload, size = spec
+            if isinstance(payload, dict):
+                album_key = payload.get("album_key")
+                art_key = payload.get("art_key")
+                cover = payload.get("cover")
+                updated = payload.get("cover_updated") or 0
+                cache_key = (
+                    "album", size, album_key, art_key, bool(cover), updated,
+                )
+                return self._cached_photo(
+                    cache_key,
+                    lambda: artwork.album_cover_photo(
+                        cover, art_key, size, self.item_list
+                    ),
+                )
+            art_key = payload
             return self._cached_photo(
                 ("album", size, art_key),
                 lambda: artwork.cover_photo(art_key, size, self.item_list),
@@ -670,6 +726,19 @@ class Sidebar(tk.Frame):
                 )
                 for value, label, payload in items
             )
+        elif self._mode == "albums":
+            sig_items = tuple(
+                (
+                    value, label,
+                    str(payload.get("album_key") or "") if payload else "",
+                    str(payload.get("artist") or "") if payload else "",
+                    str(payload.get("art_key") or "") if payload else "",
+                    str(payload.get("split_mode") or "") if payload else "",
+                    bool(payload.get("cover")) if payload else False,
+                    float(payload.get("cover_updated") or 0) if payload else 0.0,
+                )
+                for value, label, payload in items
+            )
         else:
             sig_items = tuple(
                 (value, label, payload) for value, label, payload in items
@@ -828,9 +897,9 @@ class Sidebar(tk.Frame):
                 self.app.show_view("library")
             elif kind == "album":
                 current = getattr(self.app, "album_filter", None)
-                if current and (
-                    str(current).casefold() == str(payload).casefold()
-                ):
+                current_key = getattr(self.app, "album_filter_key", None)
+                if (current and current_key is None and
+                        str(current).casefold() == str(payload).casefold()):
                     return
                 self.app.set_album_filter(str(payload), toggle=False)
                 self.app.show_view("library")
@@ -841,12 +910,25 @@ class Sidebar(tk.Frame):
             self.app.set_playlist_filter(value)
         elif self._mode == "albums":
             current = getattr(self.app, "album_filter", None)
+            current_key = getattr(self.app, "album_filter_key", None)
             if value is None:
-                if not current:
+                if not current and not current_key:
                     return
-            elif current and str(current).casefold() == str(value).casefold():
-                return
-            self.app.set_album_filter(value)
+                self.app.set_album_filter(None)
+            else:
+                if current_key is not None:
+                    if str(current_key).casefold() == str(value).casefold():
+                        return
+                elif current and (
+                    str(current).casefold() == str(value).casefold()
+                ):
+                    return
+                album = self._album_for_key(value)
+                name = (
+                    str(album.get("album"))
+                    if album and album.get("album") else str(value)
+                )
+                self.app.set_album_filter(name, album_key=str(value))
         elif self._mode == "artists":
             current = getattr(self.app, "artist_filter", None)
             if value is None:
@@ -896,7 +978,9 @@ class Sidebar(tk.Frame):
             return
         value = self._values[index]
         current = getattr(self.app, "album_filter", None)
+        current_key = getattr(self.app, "album_filter_key", None)
         if (isinstance(value, tuple) and value[0] == "album" and current
+                and current_key is None
                 and str(value[1]).casefold() == str(current).casefold()):
             self._skip_favorite_album_select = True
             self.app.set_album_filter(None, toggle=False)
@@ -952,6 +1036,9 @@ class Sidebar(tk.Frame):
         if self._mode == "folders":
             return self._folder_menu(event, str(value))
         if self._mode == "albums":
+            album = self._album_for_key(value)
+            if album is not None:
+                return self._album_menu(event, album)
             return self._favorite_menu(event, "album", str(value), str(value))
         if self._mode == "playlists":
             return self._playlist_menu(event, int(value))
@@ -970,6 +1057,49 @@ class Sidebar(tk.Frame):
         menu.add_separator()
         menu.add_command(label="Remove folder from library",
                          command=lambda: self.app.remove_folder(path))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _album_menu(self, event, album: dict[str, Any]) -> str:
+        menu = tk.Menu(self, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+                       activebackground=theme.SELECT, activeforeground=theme.TEXT,
+                       bd=1, relief="solid", font=theme.font(9))
+        name = str(album.get("album") or "")
+        menu.add_command(
+            label="Change cover image\u2026",
+            command=lambda a=album: self.app.choose_album_cover(a),
+        )
+        menu.add_command(
+            label="Use cover from a song\u2026",
+            command=lambda a=album: self.app.choose_album_song_cover(a),
+        )
+        if album.get("has_cover"):
+            menu.add_command(
+                label="Reset album cover",
+                command=lambda a=album: self.app.reset_album_cover(a),
+            )
+        menu.add_separator()
+        self._add_favorite_command(menu, "album", name, name)
+        menu.add_separator()
+        mode = album.get("split_mode")
+        menu.add_command(
+            label="Separate same-name albums by artist",
+            command=lambda a=album: self.app.separate_album(a, "artist"),
+            state="disabled" if mode == "artist" else "normal",
+        )
+        menu.add_command(
+            label="Separate same-name albums by folder",
+            command=lambda a=album: self.app.separate_album(a, "folder"),
+            state="disabled" if mode == "folder" else "normal",
+        )
+        if mode:
+            menu.add_command(
+                label="Merge same-name albums",
+                command=lambda a=album: self.app.merge_album(a),
+            )
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:

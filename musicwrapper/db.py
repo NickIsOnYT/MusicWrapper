@@ -87,6 +87,20 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
 );
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks_order
     ON playlist_tracks(playlist_id, position);
+
+CREATE TABLE IF NOT EXISTS album_splits (
+    album       TEXT PRIMARY KEY,
+    mode        TEXT NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS album_covers (
+    album_key   TEXT PRIMARY KEY,
+    album       TEXT NOT NULL DEFAULT '',
+    cover       BLOB,
+    art_key     TEXT,
+    updated_at  REAL NOT NULL
+);
 """
 
 
@@ -105,6 +119,10 @@ _UNKNOWN_ALBUM = "Unknown Album"
 _UNKNOWN_ARTIST = "Unknown Artist"
 _UNKNOWN_GENRE = "Unknown Genre"
 
+# Album rows are normally grouped by name.  A split stores a suffix in the
+# album identity so same-named releases can be shown as separate rows.
+_ALBUM_KEY_SEP = "\x1f"
+
 # Keep the write-ahead log small so committed data is folded into the main
 # database regularly instead of accumulating in a very large -wal file.
 _WAL_AUTOCHECKPOINT_PAGES = 256
@@ -118,7 +136,28 @@ def _group_text(value: Any, unknown: str) -> str:
     return text
 
 
-def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def album_identity_key(album: Any, artist: Any, path: Any,
+                       splits: dict[str, str] | None = None) -> str:
+    """Return the grouping key used for one track's album row.
+
+    Without a split this is just the casefolded album name, preserving the
+    previous behaviour.  A split by artist or folder appends a discriminator so
+    releases that share a name become separate rows.
+    """
+    name = _group_text(album, _UNKNOWN_ALBUM)
+    key = name.casefold()
+    mode = (splits or {}).get(key, "")
+    if mode == "artist":
+        value = _group_text(artist, _UNKNOWN_ARTIST).casefold()
+        return f"{key}{_ALBUM_KEY_SEP}artist{_ALBUM_KEY_SEP}{value}"
+    if mode == "folder":
+        folder = os.path.dirname(os.path.normpath(str(path or "")))
+        return f"{key}{_ALBUM_KEY_SEP}folder{_ALBUM_KEY_SEP}{folder.casefold()}"
+    return key
+
+
+def summarise_tracks(tracks: Iterable[dict[str, Any]],
+                     splits: dict[str, str] | None = None) -> dict[str, Any]:
     """Group effective track metadata for the sidebar.
 
     Unlike the SQL helpers on :class:`Database`, this works on the tracks after
@@ -144,15 +183,24 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]]) -> dict[str, Any]:
         genre = _group_text(track.get("genre"), _UNKNOWN_GENRE)
         art_key = track.get("art_key")
 
-        album_key = album.casefold()
+        path = str(track.get("path") or "")
+        album_key = album_identity_key(
+            album, artist, path, splits
+        )
+        folder = os.path.dirname(os.path.normpath(path)) if path else ""
         entry = albums.get(album_key)
         if entry is None:
             entry = albums[album_key] = {
-                "album": album, "artist": artist, "track_count": 0,
-                "art_key": None,
+                "album": album, "album_key": album_key, "artist": artist,
+                "folder": folder, "track_count": 0, "art_key": None,
             }
-        elif album < entry["album"]:
-            entry["album"] = album
+        else:
+            if album < entry["album"]:
+                entry["album"] = album
+            if (folder.casefold(), folder) < (
+                entry["folder"].casefold(), entry["folder"]
+            ):
+                entry["folder"] = folder
         entry["track_count"] += 1
         if (not entry["artist"]
                 or (artist.casefold(), artist)
@@ -264,6 +312,10 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function(
             "casefold", 1, lambda value: str(value or "").casefold()
+        )
+        self._conn.create_function(
+            "mw_dirname", 1,
+            lambda value: os.path.dirname(os.path.normpath(str(value or ""))),
         )
         self._conn.create_aggregate("casefold_min", 1, _CasefoldMin)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -969,12 +1021,7 @@ class Database:
 
     @staticmethod
     def _sidebar_aggregate_queries(use_overrides: bool) -> dict[str, str]:
-        source = "tracks t"
         if use_overrides:
-            source += (
-                " LEFT JOIN temp._mw_sidebar_overrides w"
-                " ON w.track_id = t.id"
-            )
             album_expr = "CASE WHEN w.album IS NULL THEN t.album ELSE w.album END"
             artist_expr = "CASE WHEN w.artist IS NULL THEN t.artist ELSE w.artist END"
             genre_expr = "CASE WHEN w.genre IS NULL THEN t.genre ELSE w.genre END"
@@ -1003,18 +1050,35 @@ class Database:
         album = normalise(album_expr, _UNKNOWN_ALBUM)
         artist = normalise(artist_expr, _UNKNOWN_ARTIST)
         genre = normalise(genre_expr, _UNKNOWN_GENRE)
-        album_key = f"casefold({album})"
         artist_key = f"casefold({artist})"
         genre_key = f"casefold({genre})"
         year_value = f"CAST({year_expr} AS INTEGER)"
         art_key = f"NULLIF({art_expr}, '')"
 
+        source = "tracks t"
+        if use_overrides:
+            source += (
+                " LEFT JOIN temp._mw_sidebar_overrides w"
+                " ON w.track_id = t.id"
+            )
+        source += f" LEFT JOIN album_splits s ON s.album = casefold({album})"
+        album_key = (
+            f"CASE WHEN s.mode='artist' THEN casefold({album})"
+            f" || char(31) || 'artist' || char(31) || casefold({artist})"
+            f" WHEN s.mode='folder' THEN casefold({album})"
+            f" || char(31) || 'folder' || char(31)"
+            f" || casefold(mw_dirname(t.path))"
+            f" ELSE casefold({album}) END"
+        )
+
         return {
             "albums": f"""
                 SELECT MIN({album}) AS album,
                        casefold_min({artist}) AS artist,
+                       casefold_min(mw_dirname(t.path)) AS folder,
                        COUNT(*) AS track_count,
-                       MAX({art_key}) AS art_key
+                       MAX({art_key}) AS art_key,
+                       {album_key} AS album_key
                 FROM {source}
                 WHERE t.missing=0
                 GROUP BY {album_key}
@@ -1178,6 +1242,159 @@ class Database:
                 self._bump_revision("folders")
 
     # ------------------------------------------------------------------ albums
+    def album_splits(self) -> dict[str, str]:
+        """Return casefolded album names mapped to their split mode."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT album, mode FROM album_splits"
+            ).fetchall()
+        return {
+            str(row["album"]).casefold(): str(row["mode"])
+            for row in rows
+        }
+
+    def set_album_split(self, album: str, mode: str) -> None:
+        """Separate or merge same-named albums.
+
+        ``mode`` is ``"artist"``, ``"folder"`` or ``""`` to merge again.
+        Changing the grouping discards cover overrides for the old identities
+        because they no longer point at a visible row.
+        """
+        name = _group_text(album, _UNKNOWN_ALBUM)
+        key = name.casefold()
+        mode = mode if mode in {"artist", "folder"} else ""
+        with self._lock:
+            if mode:
+                self._conn.execute(
+                    "INSERT INTO album_splits (album, mode, updated_at) "
+                    "VALUES (?, ?, ?) ON CONFLICT(album) DO UPDATE SET "
+                    "mode=excluded.mode, updated_at=excluded.updated_at",
+                    (key, mode, time.time()),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM album_splits WHERE album=?", (key,)
+                )
+            prefix = key + _ALBUM_KEY_SEP
+            self._conn.execute(
+                "DELETE FROM album_covers "
+                "WHERE album_key=? OR substr(album_key, 1, ?)=?",
+                (key, len(prefix), prefix),
+            )
+            self._conn.commit()
+            self._bump_revision("albums", "album_splits")
+
+    def album_covers(self) -> dict[str, dict[str, Any]]:
+        """Return cover overrides keyed by album identity."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT album_key, album, cover, art_key, updated_at "
+                "FROM album_covers"
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            data = row["cover"]
+            result[str(row["album_key"])] = {
+                "album_key": str(row["album_key"]),
+                "album": str(row["album"] or ""),
+                "cover": bytes(data) if data is not None else None,
+                "art_key": row["art_key"],
+                "updated_at": float(row["updated_at"] or 0),
+            }
+        return result
+
+    def set_album_cover(self, album_key: str, album: str, *,
+                        data: bytes | None = None,
+                        art_key: str | None = None) -> None:
+        """Store a custom image or a chosen song art key for one album row."""
+        key = str(album_key or "")
+        if not key:
+            return
+        with self._lock:
+            if data is None and not art_key:
+                self._conn.execute(
+                    "DELETE FROM album_covers WHERE album_key=?", (key,)
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO album_covers "
+                    "(album_key, album, cover, art_key, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(album_key) DO UPDATE SET "
+                    "album=excluded.album, cover=excluded.cover, "
+                    "art_key=excluded.art_key, updated_at=excluded.updated_at",
+                    (key, str(album or ""), data, art_key, time.time()),
+                )
+            self._conn.commit()
+            self._bump_revision("albums")
+
+    def album_tracks_for_cover(self, album: str, album_key: str,
+                               splits: dict[str, str] | None = None,
+                               overrides: dict[int, dict[str, Any]] | None = None
+                               ) -> list[dict[str, Any]]:
+        """Return tracks in one album row, including split identities.
+
+        When *overrides* is supplied (WAV sidecar metadata), tracks are grouped
+        by their effective metadata just like the sidebar aggregates.
+        """
+        name = _group_text(album, _UNKNOWN_ALBUM)
+        name_key = name.casefold()
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT id, title, artist, album, path, art_key,
+                          track_number, disc_number
+                   FROM tracks
+                   WHERE missing=0 AND (
+                       casefold(TRIM(COALESCE(album, ''))) = ?
+                       OR (? = ? AND TRIM(COALESCE(album, '')) = '')
+                   )
+                   ORDER BY COALESCE(disc_number, 0),
+                            COALESCE(track_number, 0), title COLLATE NOCASE""",
+                (name_key, name_key, _UNKNOWN_ALBUM.casefold()),
+            ).fetchall()
+        by_id = {int(row["id"]): dict(row) for row in rows}
+        if overrides:
+            # A sidecar edit can move a track into this album or change its
+            # artist, so include override rows whose album now matches.
+            extra_ids: list[int] = []
+            for raw_id, override in overrides.items():
+                album_value = override.get("album")
+                if album_value is None:
+                    continue
+                if (_group_text(album_value, _UNKNOWN_ALBUM).casefold()
+                        != name_key):
+                    continue
+                try:
+                    track_id = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if track_id not in by_id:
+                    extra_ids.append(track_id)
+            if extra_ids:
+                for track_id, track in self.tracks_by_ids(extra_ids).items():
+                    if not track.get("missing"):
+                        by_id[track_id] = track
+        result: list[dict[str, Any]] = []
+        for track in by_id.values():
+            if overrides:
+                override = overrides.get(int(track["id"]))
+                if override:
+                    if override.get("album") is not None:
+                        track["album"] = override["album"]
+                    if override.get("artist") is not None:
+                        track["artist"] = override["artist"]
+            if (album_identity_key(track.get("album"), track.get("artist"),
+                                   track.get("path"), splits)
+                    != album_key):
+                continue
+            result.append(track)
+        result.sort(key=lambda item: (
+            int(item.get("disc_number") or 0),
+            int(item.get("track_number") or 0),
+            str(item.get("title") or "").casefold(),
+        ))
+        return result
+
     def albums(self) -> list[dict[str, Any]]:
         query = self._sidebar_aggregate_queries(False)["albums"]
         with self._lock:
@@ -1816,6 +2033,7 @@ class Database:
             for table in (
                 "playlist_tracks", "playlists", "plays", "tracks", "folders",
                 "favorites", "hidden_tracks",
+                "album_splits", "album_covers",
                 "settings",
             ):
                 self._conn.execute(f"DELETE FROM {table}")
@@ -1829,7 +2047,10 @@ class Database:
                 except sqlite3.Error:
                     pass
             self._conn.commit()
-            self._bump_revision("tracks", "folders", "playlists", "favorites")
+            self._bump_revision(
+                "tracks", "folders", "playlists", "favorites",
+                "albums", "album_splits",
+            )
 
     def close(self) -> None:
         with self._lock:
