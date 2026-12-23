@@ -25,9 +25,10 @@ TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[B]...[/B]", "Bold: renders text in bold."),
     ("[I]...[/I]", "Italic: renders text in italics."),
     ("[M]...[/M]", "Highlight: renders text in the active accent colour."),
+    ("[S]...[/S]", "Small: renders text in a smaller font size."),
 )
 
-_TAG_TOKEN_RE = re.compile(r"(\[/?(?:L|B|I|M)\])", re.IGNORECASE)
+_TAG_TOKEN_RE = re.compile(r"(\[/?(?:L|B|I|M|S)\])", re.IGNORECASE)
 _LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
@@ -118,7 +119,7 @@ def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows: list[list[tuple[str, frozenset[str]]]] = [[]]
     active_styles: set[str] = set()
-    tag_map = {"B": "bold", "I": "italic", "M": "accent"}
+    tag_map = {"B": "bold", "I": "italic", "M": "accent", "S": "small"}
 
     def push_text(chunk: str) -> None:
         if not chunk:

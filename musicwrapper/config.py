@@ -12,6 +12,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ASSETS_DIR = PROJECT_ROOT / "Assets"
 LOGO_PNG = ASSETS_DIR / "Logov1.png"
 LOGO_ICO = ASSETS_DIR / "Logov1.ico"
+LYRICS_LOGO_PNG = ASSETS_DIR / "Logov1-lyrics.png"
+LYRICS_LOGO_ICO = ASSETS_DIR / "Logov1-lyrics.ico"
 UNKNOWN_ART_PNG = ASSETS_DIR / "Unknown.png"
 
 

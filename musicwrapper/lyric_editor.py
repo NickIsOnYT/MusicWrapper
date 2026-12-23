@@ -194,8 +194,12 @@ class LyricsPreviewWindow(tk.Toplevel):
         self.minsize(380, 260)
         self.configure(bg=theme.PANEL)
         try:
-            if config.LOGO_ICO.exists() and os.name == "nt":
-                self.iconbitmap(str(config.LOGO_ICO))
+            if config.LYRICS_LOGO_ICO.exists() and os.name == "nt":
+                self.iconbitmap(str(config.LYRICS_LOGO_ICO))
+            elif config.LYRICS_LOGO_PNG.exists():
+                photo = ImageTk.PhotoImage(file=str(config.LYRICS_LOGO_PNG), master=self)
+                self._icon_photo = photo
+                self.iconphoto(False, photo)
         except Exception:
             pass
         win_theme.apply_window(self)
@@ -352,8 +356,12 @@ class LyricEditorApp:
         theme.apply_ttk(self.root)
         self._configure_tree_style()
         try:
-            if config.LOGO_ICO.exists() and os.name == "nt":
-                self.root.iconbitmap(str(config.LOGO_ICO))
+            if config.LYRICS_LOGO_ICO.exists() and os.name == "nt":
+                self.root.iconbitmap(str(config.LYRICS_LOGO_ICO))
+            elif config.LYRICS_LOGO_PNG.exists():
+                photo = ImageTk.PhotoImage(file=str(config.LYRICS_LOGO_PNG), master=self.root)
+                self._window_icon_photo = photo
+                self.root.iconphoto(True, photo)
         except Exception:
             pass
 
@@ -504,7 +512,7 @@ class LyricEditorApp:
         )
         return [
             ("Preview lyrics window", self.open_preview, "Ctrl+P"),
-            ("Tag reference ([L], [B], [I], [M])", self._show_tag_help, ""),
+            ("Tag reference ([L], [B], [I], [M], [S])", self._show_tag_help, ""),
             None,
             (toggle_label, self._toggle_theme_mode, ""),
         ]

@@ -115,55 +115,49 @@ class LyricsDisplay(ttk.Frame):
             font=theme.font(8),
             justify="center",
         )
-        self.text.tag_configure(
-            "muted",
-            foreground=theme.MUTED,
-            font=theme.font(muted_pt),
-            justify="center",
-            spacing1=6,
-            spacing3=6,
-        )
-        self.text.tag_configure(
-            "muted_bold",
-            foreground=theme.MUTED,
-            font=theme.font(muted_pt, "bold"),
-        )
-        self.text.tag_configure(
-            "muted_italic",
-            foreground=theme.MUTED,
-            font=theme.font(muted_pt, "italic"),
-        )
-        self.text.tag_configure(
-            "muted_bold_italic",
-            foreground=theme.MUTED,
-            font=(theme.FAMILY, max(8, muted_pt), "bold", "italic"),
-        )
-        self.text.tag_configure(
-            "muted_accent",
-            foreground=theme.ACCENT,
-        )
-        self.text.tag_configure(
-            "active",
-            foreground=theme.TEXT,
-            font=theme.font(active_pt, "bold", display=True),
-            justify="center",
-            spacing1=12,
-            spacing3=12,
-        )
-        self.text.tag_configure(
-            "active_bold",
-            foreground=theme.TEXT,
-            font=theme.font(active_pt, "bold", display=True),
-        )
-        self.text.tag_configure(
-            "active_italic",
-            foreground=theme.TEXT,
-            font=(theme.DISPLAY, max(10, active_pt), "bold", "italic"),
-        )
-        self.text.tag_configure(
-            "active_accent",
-            foreground=theme.ACCENT,
-        )
+
+        for state_name, base_pt, fg, display, sp1, sp3 in (
+            ("muted", muted_pt, theme.MUTED, False, 6, 6),
+            ("active", active_pt, theme.TEXT, True, 12, 12),
+        ):
+            family = theme.DISPLAY if display else theme.FAMILY
+            self.text.tag_configure(
+                state_name,
+                foreground=fg,
+                font=theme.font(base_pt, "normal", display=display),
+                justify="center",
+                spacing1=sp1,
+                spacing3=sp3,
+            )
+            self.text.tag_configure(
+                f"{state_name}_accent",
+                foreground=theme.ACCENT,
+            )
+            for size_key, pt in (
+                ("", base_pt),
+                ("_small", max(8, int(round(base_pt * 0.72)))),
+            ):
+                if size_key:
+                    self.text.tag_configure(
+                        f"{state_name}{size_key}",
+                        foreground=fg,
+                        font=theme.font(pt, "normal", display=display),
+                    )
+                self.text.tag_configure(
+                    f"{state_name}{size_key}_bold",
+                    foreground=fg,
+                    font=theme.font(pt, "bold", display=display),
+                )
+                self.text.tag_configure(
+                    f"{state_name}{size_key}_italic",
+                    foreground=fg,
+                    font=theme.font(pt, "italic", display=display),
+                )
+                self.text.tag_configure(
+                    f"{state_name}{size_key}_bold_italic",
+                    foreground=fg,
+                    font=(family, max(8, pt), "bold", "italic"),
+                )
 
     def _render(self) -> None:
         self._line_ranges.clear()
@@ -194,22 +188,17 @@ class LyricsDisplay(ttk.Frame):
                         continue
                     for chunk, styles in row:
                         tags = [base_tag]
+                        size_key = "_small" if "small" in styles else ""
                         if "bold" in styles and "italic" in styles:
-                            tags.append(
-                                "active_italic" if is_active else "muted_bold_italic"
-                            )
+                            tags.append(f"{base_tag}{size_key}_bold_italic")
                         elif "bold" in styles:
-                            tags.append(
-                                "active_bold" if is_active else "muted_bold"
-                            )
+                            tags.append(f"{base_tag}{size_key}_bold")
                         elif "italic" in styles:
-                            tags.append(
-                                "active_italic" if is_active else "muted_italic"
-                            )
+                            tags.append(f"{base_tag}{size_key}_italic")
+                        elif size_key:
+                            tags.append(f"{base_tag}{size_key}")
                         if "accent" in styles:
-                            tags.append(
-                                "active_accent" if is_active else "muted_accent"
-                            )
+                            tags.append(f"{base_tag}_accent")
                         self.text.insert("end", chunk, tuple(tags))
             self.text.insert("end", "\n", (base_tag,))
             end = self.text.index("end-1c")
