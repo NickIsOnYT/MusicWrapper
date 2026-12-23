@@ -18,9 +18,11 @@ class _StringDialog(tk.Toplevel):
     """A modal single-line prompt that matches the rest of the interface."""
 
     def __init__(self, master: tk.Misc, title: str, message: str,
-                 initial: str = "", confirm_text: str = "Save"):
+                 initial: str = "", confirm_text: str = "Save",
+                 allow_empty: bool = False):
         super().__init__(master)
         install_entry_arrow_navigation(self)
+        self._allow_empty = bool(allow_empty)
         self.result: str | None = None
         self.withdraw()
         self.title(title)
@@ -102,7 +104,7 @@ class _StringDialog(tk.Toplevel):
 
     def _accept(self) -> None:
         value = self.value_var.get().strip()
-        if not value:
+        if not value and not self._allow_empty:
             self.entry.focus_set()
             return
         self.result = value
@@ -124,9 +126,12 @@ class _StringDialog(tk.Toplevel):
 
 
 def ask_string(parent: tk.Misc, title: str, message: str,
-               initial: str = "", confirm_text: str = "Save") -> str | None:
-    """Ask for one line of text. Returns None when cancelled or empty."""
-    dialog = _StringDialog(parent, title, message, initial, confirm_text)
+               initial: str = "", confirm_text: str = "Save",
+               allow_empty: bool = False) -> str | None:
+    """Ask for one line of text. Returns None when cancelled."""
+    dialog = _StringDialog(
+        parent, title, message, initial, confirm_text, allow_empty=allow_empty
+    )
     try:
         parent.wait_window(dialog)
     except tk.TclError:

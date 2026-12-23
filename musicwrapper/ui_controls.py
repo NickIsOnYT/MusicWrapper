@@ -50,7 +50,9 @@ class RoundButton(tk.Canvas):
                  command=None, kind: str = "normal",
                  surface: str = theme.PANEL, radius: int = 8,
                  font=None, pad_x: int | None = None,
-                 pad_y: int | None = None):
+                 pad_y: int | None = None,
+                 repeat_delay: int | None = None,
+                 repeat_interval: int = 35):
         self._text = text
         self._icon = icon
         self._command = command
@@ -59,6 +61,10 @@ class RoundButton(tk.Canvas):
         self._radius = radius
         self._pad_x = pad_x
         self._pad_y = pad_y
+        self._repeat_delay = repeat_delay
+        self._repeat_interval = max(15, int(repeat_interval))
+        self._repeat_after: str | None = None
+        self._repeated = False
         self._font = tkfont.Font(font=font or theme.font(9))
         self._hover = False
         self._pressed = False
@@ -74,6 +80,7 @@ class RoundButton(tk.Canvas):
         self.bind("<Leave>", self._on_leave)
         self.bind("<Key-space>", lambda _e: self._invoke())
         self.bind("<Return>", lambda _e: self._invoke())
+        self.bind("<Destroy>", lambda _e: self._cancel_repeat(), add="+")
         self._draw()
 
     # ------------------------------------------------------------------ sizing
@@ -213,18 +220,53 @@ class RoundButton(tk.Canvas):
         self._invoke()
 
     # ------------------------------------------------------------------ events
+    def _cancel_repeat(self) -> None:
+        if self._repeat_after is not None:
+            try:
+                self.after_cancel(self._repeat_after)
+            except tk.TclError:
+                pass
+            self._repeat_after = None
+
+    def _repeat_tick(self) -> None:
+        self._repeat_after = None
+        if not self._pressed or self._disabled:
+            return
+        self._repeated = True
+        self._invoke()
+        if self._pressed and not self._disabled:
+            try:
+                self._repeat_after = self.after(
+                    self._repeat_interval, self._repeat_tick
+                )
+            except tk.TclError:
+                self._repeat_after = None
+
     def _on_press(self, _event=None):
         if self._disabled:
             return "break"
         self._pressed = True
+        self._repeated = False
+        self._cancel_repeat()
+        if self._repeat_delay is not None:
+            try:
+                self._repeat_after = self.after(
+                    self._repeat_delay, self._repeat_tick
+                )
+            except tk.TclError:
+                self._repeat_after = None
         self._draw()
         return "break"
 
     def _on_release(self, event=None):
+        self._cancel_repeat()
         was_pressed = self._pressed
+        was_repeated = self._repeated
         self._pressed = False
+        self._repeated = False
         self._draw()
-        if was_pressed and not self._disabled and event is not None:
+        if (was_pressed and not was_repeated and not self._disabled
+                and event is not None):
             if 0 <= event.x <= self._size[0] and 0 <= event.y <= self._size[1]:
                 self._invoke()
         return "break"

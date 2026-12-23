@@ -70,6 +70,15 @@ def _render(name: str, size: int, color: str) -> Image.Image:
     elif name == "previous":
         draw.rounded_rectangle(box([6, 5, 8.4, 19]), radius=p(0.8), fill=color)
         draw.polygon([(p(18), p(5)), (p(9), p(12)), (p(18), p(19))], fill=color)
+    elif name == "rewind":
+        draw.polygon([(p(11.5), p(5.5)), (p(4), p(12)), (p(11.5), p(18.5))], fill=color)
+        draw.polygon([(p(19.5), p(5.5)), (p(12), p(12)), (p(19.5), p(18.5))], fill=color)
+    elif name == "lyrics":
+        _line(draw, [(p(4), p(6.5)), (p(14), p(6.5))], color, thin)
+        _line(draw, [(p(4), p(11.5)), (p(11.5), p(11.5))], color, thin)
+        _line(draw, [(p(4), p(16.5)), (p(13.5), p(16.5))], color, thin)
+        draw.ellipse(box([15.2, 14.5, 19.6, 19.2]), fill=color)
+        _line(draw, [(p(19.0), p(16.5)), (p(19.0), p(6)), (p(21.0), p(5))], color, thin)
     elif name == "next":
         draw.rounded_rectangle(box([15.6, 5, 18, 19]), radius=p(0.8), fill=color)
         draw.polygon([(p(6), p(5)), (p(15), p(12)), (p(6), p(19))], fill=color)

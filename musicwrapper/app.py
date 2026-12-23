@@ -470,6 +470,7 @@ class MusicWrapperApp:
                 ("Export queue as M3U\u2026", self.export_queue_m3u_dialog, ""),
                 ("Rescan all folders", self.rescan_all, ""),
                 ("Edit metadata\u2026", self.edit_selected_metadata, "F2"),
+                ("Lyric editor\u2026", self.launch_lyric_editor, ""),
                 None,
                 ("Exit", self.close, ""),
             ]),
@@ -942,6 +943,35 @@ class MusicWrapperApp:
             log.exception("Could not restore the debug log window")
 
     # ------------------------------------------------------------------ metadata
+    def launch_lyric_editor(self) -> None:
+        """Launch the standalone Lyric Editor as a separate process."""
+        try:
+            if getattr(sys, "frozen", False):
+                exe_dir = Path(sys.executable).resolve().parent
+                candidate = exe_dir / "LyricEditor.exe"
+                if not candidate.exists():
+                    candidate = exe_dir / "lyric_editor.exe"
+                if candidate.exists():
+                    subprocess.Popen([str(candidate)], cwd=str(exe_dir))
+                    return
+            root_dir = config.PROJECT_ROOT
+            pyw_path = root_dir / "lyric_editor.pyw"
+            py_path = root_dir / "lyric_editor.py"
+            exe = sys.executable
+            if pyw_path.exists() and os.name == "nt":
+                exe_dir = Path(exe).parent
+                pythonw = exe_dir / "pythonw.exe"
+                launcher = str(pythonw) if pythonw.exists() else exe
+                subprocess.Popen([launcher, str(pyw_path)], cwd=str(root_dir))
+                return
+            if py_path.exists():
+                subprocess.Popen([exe, str(py_path)], cwd=str(root_dir))
+                return
+            self.toast("Could not find the Lyric Editor launcher.", 4000)
+        except Exception as exc:
+            log.exception("Could not launch Lyric Editor")
+            self.toast(f"Could not open Lyric Editor: {exc}", 4000)
+
     def edit_selected_metadata(self) -> None:
         track = self.library_view.selected_track()
         if track is None:
@@ -1209,6 +1239,18 @@ class MusicWrapperApp:
         if screen is not None:
             screen.set_visualizer_visible(visible)
 
+    def set_lyrics_enabled(self, enabled: bool) -> None:
+        self.db.set_setting("lyrics_enabled", "1" if enabled else "0")
+        screen = self._screen()
+        if screen is not None:
+            screen.refresh_lyrics_controls()
+
+    def set_lyrics_visible(self, visible: bool) -> None:
+        self.db.set_setting("lyrics_visible", "1" if visible else "0")
+        screen = self._screen()
+        if screen is not None:
+            screen.set_lyrics_visible(visible)
+
     def visualizer_settings_changed(
         self, cfg: visualizer_config.VisualizerConfig | None = None
     ) -> None:
@@ -1451,11 +1493,12 @@ class MusicWrapperApp:
                 album_name.casefold(), ""
             )
             album_identity = str(item.get("album_key") or "")
+            artist_entry = album_artists.get(album_identity)
             custom_artist = str(
-                (album_artists.get(album_identity) or {}).get("artist") or ""
+                (artist_entry or {}).get("artist") or ""
             ).strip()
             item["album_artist_override"] = custom_artist
-            item["album_artist_custom"] = bool(custom_artist)
+            item["album_artist_custom"] = artist_entry is not None
             item["album_artist_default"] = album_default_artist(item)
             item["album_artist"] = album_artist_display(item)
             cover = album_covers.get(album_identity)
@@ -1908,20 +1951,23 @@ class MusicWrapperApp:
         )
         value = ask_string(
             self.root, "Set album artist",
-            f"Album artist shown under \u201c{name}\u201d:",
-            initial, "Save",
+            f"Album artist shown under \u201c{name}\u201d (leave blank to hide):",
+            initial, "Save", allow_empty=True,
         )
         if value is None:
             return
         self.db.set_album_artist(key, name, value)
         self.refresh_sidebar()
-        self.toast(f"Updated the album artist for \u201c{name}\u201d.")
+        if value:
+            self.toast(f"Updated the album artist for \u201c{name}\u201d.")
+        else:
+            self.toast(f"Cleared the album artist for \u201c{name}\u201d.")
 
     def reset_album_artist(self, album: dict[str, Any]) -> None:
         name, key = self._album_identity(album)
         if not key:
             return
-        self.db.set_album_artist(key, name, "")
+        self.db.set_album_artist(key, name, None)
         self.refresh_sidebar()
         self.toast(f"Reset the album artist for \u201c{name}\u201d.")
 

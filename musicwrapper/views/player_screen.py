@@ -7,9 +7,10 @@ from typing import Any
 
 from PIL import ImageTk
 
-from .. import artwork, formatting, icons, theme, visualizer_config
+from .. import artwork, formatting, icons, lyrics, theme, visualizer_config
 from ..audio_spectrum import AudioSpectrumAnalyzer
 from ..ui_controls import PercentEditor, RoundButton
+from .lyrics_display import LyricsDisplay
 
 QUEUE_COLUMNS = ("num", "title", "artist", "time")
 QUEUE_HEADINGS = {"num": "#", "title": "Title", "artist": "Artist", "time": "Time"}
@@ -43,6 +44,11 @@ class PlayerScreen(ttk.Frame):
         self._playing = False
         self._viz_enabled = self._setting_flag("visualizer_enabled", "0")
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
+        self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
+        self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
+        self._lyrics_after: str | None = None
+        self._lyrics_revision: Any = None
+        self._current_track: dict[str, Any] | None = None
         self._speed_controls_enabled = self._setting_flag(
             "speed_controls_enabled", "1"
         )
@@ -62,6 +68,7 @@ class PlayerScreen(ttk.Frame):
         self.set_speed(self._saved_float("playback_speed", 100.0))
         self.refresh_speed_controls()
         self.refresh_visualizer_controls()
+        self.refresh_lyrics_controls()
 
     def _setting_flag(self, key: str, default: str) -> bool:
         try:
@@ -91,19 +98,25 @@ class PlayerScreen(ttk.Frame):
         ttk.Label(header, text="Now playing", style="Heading.TLabel").grid(
             row=0, column=0, sticky="w"
         )
+        self.lyrics_toggle_button = RoundButton(
+            header, text="Show lyrics",
+            icon=self._icon("lyrics", 14), command=self._toggle_lyrics,
+            kind="normal", surface=theme.BG, radius=8,
+        )
+        self.lyrics_toggle_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
         self.viz_toggle_button = RoundButton(
             header, text="Show visualizer",
             icon=self._icon("music", 14), command=self._toggle_visualizer,
             kind="normal", surface=theme.BG, radius=8,
         )
-        self.viz_toggle_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.viz_toggle_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self.back_button = RoundButton(
             header, text="Back to library",
             icon=self._icon("collapse", 16),
             command=self.app.hide_player_screen, kind="normal",
             surface=theme.BG, radius=8,
         )
-        self.back_button.grid(row=0, column=2, sticky="e")
+        self.back_button.grid(row=0, column=3, sticky="e")
 
         self._build_details()
         self._build_queue()
@@ -114,27 +127,42 @@ class PlayerScreen(ttk.Frame):
         card.grid_columnconfigure(0, weight=1)
         self._details_card = card
 
-        self.art_label = tk.Label(card, bg=theme.PANEL, bd=0)
+        self._top_row = ttk.Frame(card, style="Card.TFrame")
+        self._top_row.grid(row=0, column=0, sticky="nsew")
+        self._top_row.grid_rowconfigure(0, weight=1)
+        self._top_row.grid_columnconfigure(0, weight=1)
+
+        self._track_info_frame = ttk.Frame(self._top_row, style="Card.TFrame")
+        self._track_info_frame.grid(row=0, column=0, sticky="n")
+        self._track_info_frame.grid_columnconfigure(0, weight=1)
+
+        self.art_label = tk.Label(self._track_info_frame, bg=theme.PANEL, bd=0)
         self.art_label.grid(row=0, column=0, pady=(0, 16))
 
         self.title_label = ttk.Label(
-            card, text="Nothing playing", style="Card.TLabel",
+            self._track_info_frame, text="Nothing playing", style="Card.TLabel",
             font=theme.font(17, "bold", display=True), anchor="center",
             justify="center", wraplength=440,
         )
         self.title_label.grid(row=1, column=0, sticky="ew")
         self.artist_label = ttk.Label(
-            card, text="", style="CardMuted.TLabel",
+            self._track_info_frame, text="", style="CardMuted.TLabel",
             font=theme.font(11), anchor="center", justify="center",
             wraplength=440,
         )
         self.artist_label.grid(row=2, column=0, sticky="ew", pady=(4, 0))
         self.album_label = ttk.Label(
-            card, text="", style="CardMuted.TLabel",
+            self._track_info_frame, text="", style="CardMuted.TLabel",
             font=theme.font(9), anchor="center", justify="center",
             wraplength=440,
         )
         self.album_label.grid(row=3, column=0, sticky="ew", pady=(2, 12))
+
+        self.lyrics_display = LyricsDisplay(
+            self._top_row,
+            surface=theme.PANEL,
+            on_seek_ms=self._seek_from_lyrics,
+        )
 
         seek_row = ttk.Frame(card, style="Card.TFrame")
         seek_row.grid(row=4, column=0, sticky="ew")
@@ -391,6 +419,7 @@ class PlayerScreen(ttk.Frame):
             return
         self._track_id = new_id
         self._track_signature = signature
+        self._current_track = dict(track) if track is not None else None
         self._empty_shown = track is None
         if track is None:
             self.title_label.configure(text="Nothing playing")
@@ -419,6 +448,7 @@ class PlayerScreen(ttk.Frame):
         )
         self._length = int(float(track.get("duration") or 0) * 1000) if track else 0
         self._spectrum.reset_gain()
+        self._reload_current_lyrics(force=True)
         if self.winfo_manager():
             self.refresh_queue()
         else:
@@ -433,6 +463,10 @@ class PlayerScreen(ttk.Frame):
             self._playing or any(self._viz_levels) or any(self._viz_peaks)
         ):
             self._schedule_visualizer()
+        if self._lyrics_visible and self._playing:
+            self._schedule_lyrics_poll()
+        elif not self._playing:
+            self._stop_lyrics_poll()
 
     def set_volume(self, volume: int, update_player: bool = True) -> None:
         self._updating_volume = True
@@ -496,6 +530,9 @@ class PlayerScreen(ttk.Frame):
             self._updating_seek = False
         self.elapsed_label.configure(text=formatting.duration(position / 1000))
         self.total_label.configure(text=formatting.duration(length / 1000))
+        if self._lyrics_visible and hasattr(self, "lyrics_display"):
+            self._check_lyrics_revision()
+            self.lyrics_display.update_position(self._position)
 
     # ------------------------------------------------------------------ visualizer
     def reload_visualizer_config(
@@ -571,6 +608,116 @@ class PlayerScreen(ttk.Frame):
     def _on_destroy(self, event: tk.Event) -> None:
         if event.widget is self:
             self._stop_visualizer()
+            self._stop_lyrics_poll()
+
+    # ------------------------------------------------------------------ lyrics
+    def refresh_lyrics_controls(self) -> None:
+        self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
+        self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
+        if not hasattr(self, "lyrics_toggle_button"):
+            return
+        if not self._lyrics_enabled:
+            self._lyrics_visible = False
+            self.lyrics_toggle_button.grid_remove()
+            self._sync_lyrics_widgets()
+            return
+        self.lyrics_toggle_button.grid()
+        self._sync_lyrics_widgets()
+
+    def set_lyrics_visible(self, visible: bool) -> None:
+        self._lyrics_visible = bool(visible) and self._lyrics_enabled
+        if hasattr(self, "lyrics_display"):
+            self._sync_lyrics_widgets()
+
+    def _toggle_lyrics(self) -> None:
+        self.app.set_lyrics_visible(not self._lyrics_visible)
+
+    def _sync_lyrics_widgets(self) -> None:
+        if not hasattr(self, "lyrics_toggle_button"):
+            return
+        self.lyrics_toggle_button.set_text(
+            "Hide lyrics" if self._lyrics_visible else "Show lyrics"
+        )
+        if self._lyrics_visible:
+            self._top_row.grid_columnconfigure(0, weight=0)
+            self._top_row.grid_columnconfigure(1, weight=1)
+            self._track_info_frame.grid_configure(sticky="nw")
+            self.title_label.configure(wraplength=250)
+            self.artist_label.configure(wraplength=250)
+            self.album_label.configure(wraplength=250)
+            self.lyrics_display.grid(row=0, column=1, sticky="nsew", padx=(20, 0))
+            self._reload_current_lyrics(force=True)
+            self.lyrics_display.update_position(self._position)
+            if self._playing:
+                self._schedule_lyrics_poll()
+        else:
+            self.lyrics_display.grid_remove()
+            self._top_row.grid_columnconfigure(0, weight=1)
+            self._top_row.grid_columnconfigure(1, weight=0)
+            self._track_info_frame.grid_configure(sticky="n")
+            self.title_label.configure(wraplength=440)
+            self.artist_label.configure(wraplength=440)
+            self.album_label.configure(wraplength=440)
+            self._stop_lyrics_poll()
+
+    def _check_lyrics_revision(self) -> None:
+        try:
+            rev = self.app.db.revision("lyrics")
+        except Exception:
+            return
+        if rev != self._lyrics_revision:
+            self._reload_current_lyrics(force=True)
+
+    def _reload_current_lyrics(self, *, force: bool = False) -> None:
+        if not hasattr(self, "lyrics_display"):
+            return
+        try:
+            self._lyrics_revision = self.app.db.revision("lyrics")
+        except Exception:
+            self._lyrics_revision = None
+        if not self._lyrics_visible and not force:
+            return
+        lines = lyrics.load_track_lyrics(self.app.db, self._current_track)
+        self.lyrics_display.set_lyrics(lines)
+        self.lyrics_display.update_position(self._position)
+
+    def _seek_from_lyrics(self, time_ms: int) -> None:
+        player = self._player()
+        if player is not None and self._length > 0:
+            player.seek(max(0, time_ms) / 1000.0)
+            self._position = max(0, int(time_ms))
+            self.lyrics_display.update_position(self._position)
+
+    def _schedule_lyrics_poll(self) -> None:
+        if self._lyrics_after is not None:
+            return
+        try:
+            self._lyrics_after = self.after(65, self._poll_lyrics)
+        except tk.TclError:
+            self._lyrics_after = None
+
+    def _stop_lyrics_poll(self) -> None:
+        if self._lyrics_after is not None:
+            try:
+                self.after_cancel(self._lyrics_after)
+            except tk.TclError:
+                pass
+            self._lyrics_after = None
+
+    def _poll_lyrics(self) -> None:
+        self._lyrics_after = None
+        if not (self._lyrics_visible and self._playing):
+            return
+        player = self._player()
+        if player is not None:
+            try:
+                pos, _length = player.get_position()
+                self._position = max(0, int(pos))
+                self._check_lyrics_revision()
+                self.lyrics_display.update_position(self._position)
+            except Exception:
+                pass
+        self._schedule_lyrics_poll()
 
     def _stop_visualizer(self) -> None:
         if self._viz_after is not None:

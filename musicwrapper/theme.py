@@ -879,6 +879,24 @@ def apply_ttk(root: tk.Misc) -> None:
     )
 
     style.configure(
+        "Horizontal.TScrollbar",
+        background=SCROLL_BG,
+        troughcolor=SCROLL_TROUGH,
+        bordercolor=SCROLL_TROUGH,
+        lightcolor=SCROLL_BG,
+        darkcolor=SCROLL_BG,
+        arrowcolor=SCROLL_ARROW,
+        relief="flat",
+        borderwidth=0,
+        arrowsize=12,
+        width=12,
+    )
+    style.map(
+        "Horizontal.TScrollbar",
+        background=[("active", SCROLL_HOVER), ("pressed", SCROLL_PRESSED)],
+    )
+
+    style.configure(
         "TEntry",
         fieldbackground=PANEL,
         foreground=TEXT,

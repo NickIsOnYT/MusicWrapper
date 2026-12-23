@@ -1,6 +1,7 @@
 ### Todo
 
+- Add a notes right-click option that opens a window where you can insert text and save it and you can see/edit it if you go back into the comment window.
+
 ### Later
 
-- Add lyrics (will work like captions) with a way to edit them in the program or via a text editor.
-- Remake program in rust
+- Remake program in rust.

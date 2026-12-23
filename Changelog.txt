@@ -1,6 +1,8 @@
-v1.0.6 Beta 3/Release?
+v1.1.0
 
-- 
+- Added a lyrics editor
+- Made it so an empty album artist field would remove the album artist text
+- "Unknown album" no longer has album artist text
 
 ---
 

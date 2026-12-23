@@ -127,6 +127,15 @@ CREATE TABLE IF NOT EXISTS album_group_tracks (
 );
 CREATE INDEX IF NOT EXISTS idx_album_group_tracks_group
     ON album_group_tracks(group_id);
+
+CREATE TABLE IF NOT EXISTS track_lyrics (
+    track_id    INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    track_path  TEXT NOT NULL DEFAULT '',
+    lines_json  TEXT NOT NULL DEFAULT '[]',
+    updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_track_lyrics_path
+    ON track_lyrics(track_path);
 """
 
 
@@ -1715,8 +1724,6 @@ class Database:
         result: dict[str, dict[str, Any]] = {}
         for row in rows:
             artist = str(row["artist"] or "").strip()
-            if not artist:
-                continue
             key = str(row["album_key"] or "")
             if not key:
                 continue
@@ -1729,14 +1736,14 @@ class Database:
         return result
 
     def set_album_artist(self, album_key: str, album: str,
-                         artist: str) -> None:
-        """Store or clear the custom album artist under one album row."""
+                         artist: str | None) -> None:
+        """Store, clear (``""``), or reset (``None``) the custom album artist."""
         key = str(album_key or "").strip()
         if not key:
             return
-        value = str(artist or "").strip()
         with self._lock:
-            if value:
+            if artist is not None:
+                value = str(artist).strip()
                 self._conn.execute(
                     "INSERT INTO album_artists "
                     "(album_key, album, artist, updated_at) "
@@ -2486,6 +2493,74 @@ class Database:
             ).fetchone()
         return row["art_key"] if row else None
 
+    # ------------------------------------------------------------------ lyrics
+    def get_track_lyrics(self, track_id: int | None = None,
+                         track_path: str | None = None) -> str | None:
+        """Return stored lyrics JSON for a track by ID or normalized path."""
+        with self._lock:
+            row = None
+            if track_id is not None:
+                try:
+                    row = self._conn.execute(
+                        "SELECT lines_json FROM track_lyrics WHERE track_id=?",
+                        (int(track_id),),
+                    ).fetchone()
+                except (TypeError, ValueError):
+                    row = None
+            if row is None and track_path:
+                norm = _norm(track_path)
+                row = self._conn.execute(
+                    "SELECT lines_json FROM track_lyrics WHERE track_path=? LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row is None and _PATH_NOCASE:
+                    row = self._conn.execute(
+                        "SELECT lines_json FROM track_lyrics WHERE track_path=? COLLATE NOCASE LIMIT 1",
+                        (norm,),
+                    ).fetchone()
+        return str(row["lines_json"]) if row is not None else None
+
+    def set_track_lyrics(self, track_id: int, track_path: str,
+                         lines_json: str) -> None:
+        """Persist lyrics JSON for a track, or delete when empty."""
+        norm = _norm(track_path) if track_path else ""
+        now = time.time()
+        with self._lock:
+            if not lines_json or lines_json == "[]":
+                self._conn.execute(
+                    "DELETE FROM track_lyrics WHERE track_id=?",
+                    (int(track_id),),
+                )
+            else:
+                self._conn.execute(
+                    """INSERT INTO track_lyrics (track_id, track_path, lines_json, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(track_id) DO UPDATE SET
+                           track_path=excluded.track_path,
+                           lines_json=excluded.lines_json,
+                           updated_at=excluded.updated_at""",
+                    (int(track_id), norm, str(lines_json), now),
+                )
+            self._conn.commit()
+            self._bump_revision("lyrics")
+
+    def delete_track_lyrics(self, track_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM track_lyrics WHERE track_id=?",
+                (int(track_id),),
+            )
+            self._conn.commit()
+            self._bump_revision("lyrics")
+
+    def tracks_with_lyrics(self) -> set[int]:
+        """Return track IDs that currently have saved lyrics."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT track_id FROM track_lyrics WHERE lines_json != '[]'"
+            ).fetchall()
+        return {int(row["track_id"]) for row in rows}
+
     # ------------------------------------------------------------------ data management
     def clear_wrapped_year(self, year: int) -> int:
         """Delete every play inside one Wrapped year's counting window."""
@@ -2509,7 +2584,7 @@ class Database:
         """Factory reset: remove library, history, playlists, folders and settings."""
         with self._lock:
             for table in (
-                "playlist_tracks", "playlists", "plays",
+                "playlist_tracks", "playlists", "plays", "track_lyrics",
                 "album_group_tracks", "album_groups", "tracks", "folders",
                 "favorites", "hidden_tracks",
                 "album_artists", "album_splits", "album_covers",

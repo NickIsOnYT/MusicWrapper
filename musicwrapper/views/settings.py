@@ -103,6 +103,9 @@ class SettingsView(ttk.Frame):
         self.visualizer_enabled = tk.BooleanVar(
             value=self._visualizer_enabled()
         )
+        self.lyrics_enabled = tk.BooleanVar(
+            value=self._lyrics_enabled()
+        )
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
         )
@@ -654,6 +657,19 @@ class SettingsView(ttk.Frame):
             command=self._toggle_speed_controls,
         ).pack(anchor="w")
 
+        lyrics_card = self._card(tab, "Lyrics")
+        ttk.Checkbutton(
+            lyrics_card,
+            text="Enable lyrics in the fullscreen player",
+            variable=self.lyrics_enabled, style="Settings.TCheckbutton",
+            command=self._toggle_lyrics,
+        ).pack(anchor="w")
+        ttk.Label(
+            lyrics_card,
+            text="Use the fullscreen player's top-right button to show or hide them.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
         visualizer = self._card(tab, "Visualizer")
         ttk.Checkbutton(
             visualizer,
@@ -1151,6 +1167,15 @@ class SettingsView(ttk.Frame):
             return (self.app.db.get_setting("visualizer_enabled", "0") or "0") == "1"
         except Exception:
             return False
+
+    def _lyrics_enabled(self) -> bool:
+        try:
+            return (self.app.db.get_setting("lyrics_enabled", "0") or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_lyrics(self) -> None:
+        self.app.set_lyrics_enabled(bool(self.lyrics_enabled.get()))
 
     def _speed_controls_enabled(self) -> bool:
         try:

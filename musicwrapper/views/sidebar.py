@@ -55,6 +55,8 @@ def _album_has_custom_artist(album: dict[str, Any]) -> bool:
 
 def album_default_artist(album: dict[str, Any]) -> str:
     """Return the automatic second-line label for one sidebar album row."""
+    if str(album.get("album") or "").strip().casefold() == "unknown album":
+        return ""
     mode = _album_split_mode(album)
     if mode == "folder" and not album.get("group_id"):
         folder = _album_folder_path(album)
@@ -64,6 +66,8 @@ def album_default_artist(album: dict[str, Any]) -> str:
 
 def album_artist_display(album: dict[str, Any]) -> str:
     """Return the custom album artist or the automatic subtitle fallback."""
+    if album.get("album_artist_custom"):
+        return str(album.get("album_artist_override") or "").strip()
     if "album_artist_override" in album:
         override = str(album.get("album_artist_override") or "").strip()
         if override:
