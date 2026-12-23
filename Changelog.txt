@@ -1,35 +1,3 @@
-v1.1.0
+v1.1.1
 
-- Added a lyrics editor
-- Made it so an empty album artist field would remove the album artist text
-- "Unknown album" no longer has album artist text
-
----
-
-v1.0.6 Beta 2
-
-- Added a library context-menu option to separate selected songs into their own album row, so multi-artist albums and same-named releases can be split by selection regardless of their artists or folders.
-- Added an "Add selected songs to split album" library right-click option for adding songs to an existing custom split album.
-- Album rows now show their artist underneath the album title, with a right-click "Set album artist..." option for split and regular albums.
-- Removed the album line from the bottom mini player.
-- Preserved the sidebar scroll position when entries are refreshed or removed.
-- Made global media keys respond much faster by polling media-key events on a short UI timer.
-- Fixed restoring removed tracks losing their saved custom metadata overrides.
-
----
-
-v1.0.6 Beta 1
-
-- Added album right-click options in the sidebar: set a custom album cover, use a song's cover art, reset the cover, and separate or merge same-named albums by artist or folder.
-- Redid library rendering, selection, filtering, sorting and bulk actions so large libraries stay responsive.
-- Added cached, revision-aware sidebar data and aggregates, with faster favorites, playlist and folder operations.
-- Made queue updates, shuffle, enqueueing and slider changes incremental instead of rebuilding or committing constantly.
-- Improved scans by skipping unchanged files, reading changed files in parallel and batching database writes.
-- Reduced artwork cache churn and memory use, and made Wrapped and Settings queries more efficient.
-- Factory reset now stops running scans and clears WAV sidecar data, artwork and related caches; settings reset now covers all playback preferences.
-- Removed tracks are pruned from the queue, shuffle/repeat end behavior is correct, and unplayable tracks are skipped.
-- Fixed sidebar right-click selection, library repaint/search edge cases, malformed metadata handling, disc grouping, duplicate playlist labels and favorites selection.
-- Fixed sidebar stats differences between normal and WAV-override libraries, Windows path casing, equal-mtime metadata updates and rescan counts.
-- Fixed stale artwork caches, unnecessary image copies and transparency loss.
-- Fixed some freezing issues introduced by the memory leak fixes.
-- Fixed an issue with the database data files only saving in temporary files.
+- 
