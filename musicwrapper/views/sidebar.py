@@ -24,6 +24,70 @@ MODE_KEYS = {
 MODE_NAMES = {value: label for label, value in MODE_KEYS.items()}
 
 
+def _album_folder_path(album: dict[str, Any]) -> str:
+    folder = str(album.get("folder") or "").strip()
+    if folder:
+        return folder
+    key = str(album.get("album_key") or "")
+    parts = key.split("\x1f")
+    if len(parts) >= 3 and parts[-2] == "folder":
+        return parts[-1]
+    return ""
+
+
+def _album_split_mode(album: dict[str, Any]) -> str:
+    mode = str(album.get("split_mode") or "").strip()
+    if mode in {"artist", "folder"}:
+        return mode
+    parts = str(album.get("album_key") or "").split("\x1f")
+    if len(parts) >= 3 and parts[-2] in {"artist", "folder"}:
+        return parts[-2]
+    return ""
+
+
+def _album_has_custom_artist(album: dict[str, Any]) -> bool:
+    if album.get("album_artist_custom"):
+        return True
+    if "album_artist_override" in album:
+        return bool(str(album.get("album_artist_override") or "").strip())
+    return bool(str(album.get("album_artist") or "").strip())
+
+
+def album_default_artist(album: dict[str, Any]) -> str:
+    """Return the automatic second-line label for one sidebar album row."""
+    mode = _album_split_mode(album)
+    if mode == "folder" and not album.get("group_id"):
+        folder = _album_folder_path(album)
+        return (Path(folder).name or folder) if folder else ""
+    return str(album.get("artist") or "").strip()
+
+
+def album_artist_display(album: dict[str, Any]) -> str:
+    """Return the custom album artist or the automatic subtitle fallback."""
+    if "album_artist_override" in album:
+        override = str(album.get("album_artist_override") or "").strip()
+        if override:
+            return override
+    elif str(album.get("album_artist") or "").strip():
+        return str(album.get("album_artist")).strip()
+    default = str(album.get("album_artist_default") or "").strip()
+    if default:
+        return default
+    return album_default_artist(album)
+
+
+def album_display_details(album: dict[str, Any]) -> tuple[str, str]:
+    """Return (title, subtitle) shown for one sidebar album row."""
+    name = str(album.get("album") or "").strip()
+    if not name:
+        return "", ""
+    if album.get("group_id"):
+        title = str(album.get("group_label") or "").strip() or name
+    else:
+        title = name
+    return title, album_artist_display(album)
+
+
 class Sidebar(tk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
         super().__init__(master, bg=theme.SIDEBAR, width=220)
@@ -43,6 +107,9 @@ class Sidebar(tk.Frame):
         self._row_images: dict[str, Any] = {}
         self._photo_range: tuple[int, int] = (-1, -1)
         self._photo_after: str | None = None
+        self._album_artist_labels: dict[str, tk.Label] = {}
+        self._album_subtitles: dict[str, str] = {}
+        self._album_label_after: str | None = None
         self._lookup: dict[Any, int] = {}
         self._rendered_signature: Any = None
         self._cover_cache: dict[int, tuple[float, bytes | None]] = {}
@@ -114,9 +181,12 @@ class Sidebar(tk.Frame):
         self.list_scrollbar.grid(row=0, column=1, sticky="ns")
         self.item_list.configure(yscrollcommand=self._on_list_yscroll)
         self.item_list.bind(
-            "<Configure>", lambda _e: self._schedule_visible_photos(), add="+"
+            "<Configure>", self._on_list_configure, add="+"
         )
         self.item_list.bind("<<TreeviewSelect>>", self._on_select)
+        self.item_list.bind(
+            "<<TreeviewSelect>>", self._on_album_selection_change, add="+"
+        )
         self.item_list.bind("<Button-1>", self._on_favorite_album_click, add="+")
         self.item_list.bind("<Button-3>", self._item_menu)
         self.item_list.bind("<Double-1>", self._on_double_click)
@@ -140,6 +210,13 @@ class Sidebar(tk.Frame):
             except tk.TclError:
                 pass
             self._photo_after = None
+        if self._album_label_after is not None:
+            try:
+                self.after_cancel(self._album_label_after)
+            except tk.TclError:
+                pass
+            self._album_label_after = None
+        self._clear_album_artist_labels()
         self._row_images.clear()
         self._values.clear()
         self._photo_specs.clear()
@@ -225,7 +302,193 @@ class Sidebar(tk.Frame):
             text=f"{formatting.duration_long(stats.get('seconds', 0))} \u00b7 {artists:,} artists"
         )
 
-    def sync_selection(self) -> None:
+    def _current_scroll(self) -> float | None:
+        try:
+            return float(self.item_list.yview()[0])
+        except (tk.TclError, IndexError, TypeError, ValueError):
+            return None
+
+    def _restore_scroll(self, position: float | None) -> None:
+        if position is None:
+            return
+        moveto = getattr(self.item_list, "yview_moveto", None)
+        if moveto is None:
+            return
+        try:
+            moveto(max(0.0, min(1.0, position)))
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ album subtitles
+    def _clear_album_artist_labels(self) -> None:
+        labels = getattr(self, "_album_artist_labels", None)
+        if not labels:
+            return
+        for label in list(labels.values()):
+            try:
+                label.destroy()
+            except tk.TclError:
+                pass
+        labels.clear()
+
+    def _schedule_album_artist_labels(self) -> None:
+        if self._mode != "albums":
+            return
+        if getattr(self, "_album_label_after", None) is not None:
+            return
+        try:
+            self._album_label_after = self.after_idle(
+                self._sync_album_artist_labels
+            )
+        except (tk.TclError, AttributeError):
+            self._album_label_after = None
+
+    def _sync_album_artist_labels(self) -> None:
+        self._album_label_after = None
+        if getattr(self, "_mode", None) != "albums":
+            self._clear_album_artist_labels()
+            return
+        subtitles = getattr(self, "_album_subtitles", None) or {}
+        labels = getattr(self, "_album_artist_labels", None)
+        if labels is None:
+            labels = self._album_artist_labels = {}
+        if not subtitles:
+            self._clear_album_artist_labels()
+            return
+        try:
+            selected = set(self.item_list.selection())
+        except (tk.TclError, AttributeError):
+            selected = set()
+        try:
+            style = ttk.Style(self)
+            indent = int(style.lookup("Sidebar.Treeview", "indent") or 12)
+        except Exception:
+            indent = 12
+        try:
+            from tkinter import font as tkfont
+            linespace = int(tkfont.Font(font=theme.font(9)).metrics("linespace"))
+        except Exception:
+            linespace = 17
+        visible: set[str] = set()
+        for iid, subtitle in subtitles.items():
+            try:
+                bbox = self.item_list.bbox(iid, "#0")
+            except (tk.TclError, AttributeError):
+                bbox = None
+            if not bbox:
+                continue
+            try:
+                bx, by, bw, bh = (int(value) for value in bbox)
+            except (TypeError, ValueError):
+                continue
+            if bh <= 0 or bw <= 0:
+                continue
+            visible.add(iid)
+            label = labels.get(iid)
+            if label is None:
+                label = tk.Label(
+                    self.item_list, text="", bg=theme.SIDEBAR,
+                    fg=theme.ALBUM_ARTIST, font=theme.font(9),
+                    anchor="nw", justify="left", bd=0,
+                    highlightthickness=0, padx=0, pady=0,
+                )
+                label.bind(
+                    "<Button-1>",
+                    lambda event, row_iid=iid:
+                        self._on_album_subtitle_click(event, row_iid),
+                )
+                label.bind(
+                    "<Button-3>",
+                    lambda event, row_iid=iid:
+                        self._on_album_subtitle_menu(event, row_iid),
+                )
+                for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    label.bind(
+                        sequence,
+                        lambda event: self._on_album_subtitle_wheel(event),
+                    )
+                labels[iid] = label
+            background = theme.SELECT if iid in selected else theme.SIDEBAR
+            label.configure(
+                text="  " + subtitle, bg=background, fg=theme.ALBUM_ARTIST,
+                font=theme.font(9),
+            )
+            offset = indent + 34 + 4
+            top = by + max(1, (bh - 2 * linespace) // 2)
+            sub_y = top + linespace
+            label.place(
+                x=max(0, bx + offset), y=max(0, sub_y),
+                width=max(1, bw - offset),
+                height=max(1, by + bh - sub_y),
+            )
+        for iid in list(labels):
+            if iid not in visible:
+                label = labels.pop(iid)
+                try:
+                    label.destroy()
+                except tk.TclError:
+                    pass
+
+    def _on_album_selection_change(self, _event=None) -> None:
+        if getattr(self, "_mode", None) == "albums":
+            self._sync_album_artist_labels()
+
+    def _on_album_subtitle_click(self, _event, iid: str) -> str:
+        try:
+            already = tuple(self.item_list.selection()) == (iid,)
+            self.item_list.selection_set(iid)
+            self.item_list.focus(iid)
+            if already and not self._updating:
+                self._on_select()
+            self._sync_album_artist_labels()
+        except (tk.TclError, AttributeError):
+            pass
+        return "break"
+
+    def _on_album_subtitle_menu(self, event, iid: str) -> str:
+        try:
+            index = int(iid)
+        except (TypeError, ValueError):
+            return "break"
+        if index < 0 or index >= len(self._values):
+            return "break"
+        value = self._values[index]
+        album = self._album_for_key(value)
+        if album is None:
+            return "break"
+        self._ignore_next_select = True
+        self._updating = True
+        try:
+            self.item_list.selection_set(iid)
+            self.item_list.focus(iid)
+        finally:
+            self._updating = False
+        try:
+            self.after_idle(self._clear_ignore_select)
+        except (tk.TclError, AttributeError):
+            pass
+        self._sync_album_artist_labels()
+        return self._album_menu(event, album)
+
+    def _on_album_subtitle_wheel(self, event) -> str:
+        delta = getattr(event, "delta", 0)
+        num = getattr(event, "num", 0)
+        if num == 4:
+            units = -1
+        elif num == 5:
+            units = 1
+        elif delta:
+            units = -1 if delta > 0 else 1
+            units *= max(1, abs(int(delta)) // 120)
+        else:
+            return "break"
+        try:
+            self.item_list.yview_scroll(units, "units")
+        except (tk.TclError, AttributeError):
+            pass
+        return "break"
+
+    def sync_selection(self, *, reveal: bool = True) -> None:
         target = 0
         if self._mode == "folders":
             current = getattr(self.app, "folder_filter", None)
@@ -278,11 +541,24 @@ class Sidebar(tk.Frame):
         iid = str(target)
         if not self.item_list.exists(iid):
             return
+        try:
+            already_selected = tuple(self.item_list.selection()) == (iid,)
+        except tk.TclError:
+            already_selected = False
+        try:
+            focused = self.item_list.focus() == iid
+        except tk.TclError:
+            focused = False
+        if already_selected and focused:
+            return
         self._updating = True
         try:
-            self.item_list.selection_set(iid)
-            self.item_list.focus(iid)
-            self.item_list.see(iid)
+            if not already_selected:
+                self.item_list.selection_set(iid)
+            if not focused:
+                self.item_list.focus(iid)
+            if reveal and not already_selected:
+                self.item_list.see(iid)
         finally:
             self._updating = False
 
@@ -327,8 +603,7 @@ class Sidebar(tk.Frame):
     def _album_items(self) -> list[tuple[Any, str, Any]]:
         items: list[tuple[Any, str, Any]] = [(None, "All albums", None)]
         seen: set[str] = set()
-        rows: list[tuple[str, str, dict[str, Any], str, str]] = []
-        label_counts: dict[str, int] = {}
+        rows: list[tuple[str, str, str, dict[str, Any], str, bool]] = []
         for album in self._albums:
             name = str(album.get("album") or "").strip()
             if not name:
@@ -337,33 +612,25 @@ class Sidebar(tk.Frame):
             if key in seen:
                 continue
             seen.add(key)
-            label = name
-            mode = str(album.get("split_mode") or "")
-            folder = ""
-            if mode == "artist":
-                artist = str(album.get("artist") or "").strip()
-                if artist:
-                    label = f"{name} \u2014 {artist}"
-            elif mode == "folder":
-                folder = str(
-                    album.get("folder") or key.split("\x1f")[-1]
-                )
-                folder_name = Path(folder).name if folder else ""
-                if folder_name:
-                    label = f"{name} \u2014 {folder_name}"
-            label_counts[label] = label_counts.get(label, 0) + 1
-            rows.append((key, label, album, mode, folder))
-        used: set[str] = {"All albums"}
-        for key, label, album, mode, folder in rows:
-            if label_counts.get(label, 0) > 1 and mode == "folder" and folder:
-                label = f"{str(album.get('album') or '').strip()} \u2014 {folder}"
-            if label in used:
-                base = label
-                counter = 2
-                while label in used:
-                    label = f"{base} ({counter})"
-                    counter += 1
-            used.add(label)
+            title, subtitle = album_display_details(album)
+            mode = _album_split_mode(album)
+            custom_artist = _album_has_custom_artist(album)
+            rows.append((
+                key, title, subtitle, album, mode, custom_artist
+            ))
+        folder_counts: dict[str, int] = {}
+        for _key, _title, subtitle, album, mode, custom_artist in rows:
+            if (mode == "folder" and not album.get("group_id")
+                    and not custom_artist and subtitle):
+                folder_counts[subtitle] = folder_counts.get(subtitle, 0) + 1
+        for key, title, subtitle, album, mode, custom_artist in rows:
+            if (mode == "folder" and not album.get("group_id")
+                    and not custom_artist and subtitle
+                    and folder_counts.get(subtitle, 0) > 1):
+                folder = _album_folder_path(album)
+                if folder:
+                    subtitle = folder
+            label = f"{title}\n{subtitle}" if subtitle else title
             items.append((key, label, album))
         return items
 
@@ -583,9 +850,14 @@ class Sidebar(tk.Frame):
             )
         return None
 
+    def _on_list_configure(self, _event=None) -> None:
+        self._schedule_visible_photos()
+        self._schedule_album_artist_labels()
+
     def _on_list_yscroll(self, first: str, last: str) -> None:
         self.list_scrollbar.set(first, last)
         self._schedule_visible_photos()
+        self._schedule_album_artist_labels()
 
     def _schedule_visible_photos(self) -> None:
         if self._photo_after is not None:
@@ -704,6 +976,9 @@ class Sidebar(tk.Frame):
         if self._mode == "favorites":
             self._render_favorites()
             return
+        if self._mode != "albums":
+            self._album_subtitles = {}
+            self._clear_album_artist_labels()
         if self._mode == "playlists":
             items = self._playlist_items()
         elif self._mode == "albums":
@@ -736,6 +1011,9 @@ class Sidebar(tk.Frame):
                     str(payload.get("split_mode") or "") if payload else "",
                     bool(payload.get("cover")) if payload else False,
                     float(payload.get("cover_updated") or 0) if payload else 0.0,
+                    str(payload.get("group_id") or "") if payload else "",
+                    str(payload.get("group_label") or "") if payload else "",
+                    str(payload.get("album_artist_override") or "") if payload else "",
                 )
                 for value, label, payload in items
             )
@@ -745,14 +1023,24 @@ class Sidebar(tk.Frame):
             )
         signature = (self._mode, sig_items)
         if signature == self._rendered_signature:
-            self.sync_selection()
+            self.sync_selection(reveal=False)
+            if self._mode == "albums":
+                self._schedule_album_artist_labels()
             return
+        same_mode = (
+            isinstance(self._rendered_signature, tuple)
+            and len(self._rendered_signature) == 2
+            and self._rendered_signature[0] == self._mode
+        )
+        scroll_position = self._current_scroll() if same_mode else None
         self._values = [value for value, _label, _payload in items]
         self._photo_specs = [
             self._spec_for_item(value, payload)
             for value, _label, payload in items
         ]
         self._build_lookup()
+        album_mode = self._mode == "albums"
+        subtitles: dict[str, str] = {}
         self._updating = True
         try:
             children = self.item_list.get_children()
@@ -761,16 +1049,31 @@ class Sidebar(tk.Frame):
             self._row_images = {}
             self._photo_range = (-1, -1)
             for index, (_value, label, _payload) in enumerate(items):
+                text = str(label)
+                if album_mode:
+                    title, sep, subtitle = text.partition("\n")
+                    if sep and subtitle:
+                        subtitles[str(index)] = subtitle
+                        text = f"{title}\n "
+                    else:
+                        text = title
                 self.item_list.insert(
-                    "", "end", iid=str(index), text="  " + label,
+                    "", "end", iid=str(index),
+                    text="  " + text.replace("\n", "\n  "),
                 )
         finally:
             self._updating = False
+        if album_mode:
+            self._album_subtitles = subtitles
+            self._schedule_album_artist_labels()
         self._rendered_signature = signature
+        self._restore_scroll(scroll_position)
         self._schedule_visible_photos()
-        self.sync_selection()
+        self.sync_selection(reveal=not same_mode)
 
     def _render_favorites(self) -> None:
+        self._album_subtitles = {}
+        self._clear_album_artist_labels()
         signature = (
             "favorites",
             tuple(
@@ -784,8 +1087,14 @@ class Sidebar(tk.Frame):
             ),
         )
         if signature == self._rendered_signature:
-            self.sync_selection()
+            self.sync_selection(reveal=False)
             return
+        same_mode = (
+            isinstance(self._rendered_signature, tuple)
+            and len(self._rendered_signature) >= 1
+            and self._rendered_signature[0] == "favorites"
+        )
+        scroll_position = self._current_scroll() if same_mode else None
         new_values: list[Any] = []
         new_specs: list[Any] = []
         rows: list[tuple[str, str, str, bool, tuple[str, ...]]] = []
@@ -852,8 +1161,9 @@ class Sidebar(tk.Frame):
         self._photo_specs = new_specs
         self._build_lookup()
         self._rendered_signature = signature
+        self._restore_scroll(scroll_position)
         self._schedule_visible_photos()
-        self.sync_selection()
+        self.sync_selection(reveal=not same_mode)
 
     # ------------------------------------------------------------------ events
     def _on_mode_change(self, _event=None) -> None:
@@ -1069,6 +1379,16 @@ class Sidebar(tk.Frame):
                        bd=1, relief="solid", font=theme.font(9))
         name = str(album.get("album") or "")
         menu.add_command(
+            label="Set album artist\u2026",
+            command=lambda a=album: self.app.set_album_artist(a),
+        )
+        if _album_has_custom_artist(album):
+            menu.add_command(
+                label="Reset album artist",
+                command=lambda a=album: self.app.reset_album_artist(a),
+            )
+        menu.add_separator()
+        menu.add_command(
             label="Change cover image\u2026",
             command=lambda a=album: self.app.choose_album_cover(a),
         )
@@ -1085,6 +1405,13 @@ class Sidebar(tk.Frame):
         self._add_favorite_command(menu, "album", name, name)
         menu.add_separator()
         mode = album.get("split_mode")
+        album_name_key = name.strip().casefold()
+        has_groups = bool(album.get("group_id")) or any(
+            other.get("group_id")
+            and str(other.get("album") or "").strip().casefold()
+            == album_name_key
+            for other in self._albums
+        )
         menu.add_command(
             label="Separate same-name albums by artist",
             command=lambda a=album: self.app.separate_album(a, "artist"),
@@ -1095,7 +1422,7 @@ class Sidebar(tk.Frame):
             command=lambda a=album: self.app.separate_album(a, "folder"),
             state="disabled" if mode == "folder" else "normal",
         )
-        if mode:
+        if mode or has_groups:
             menu.add_command(
                 label="Merge same-name albums",
                 command=lambda a=album: self.app.merge_album(a),

@@ -62,11 +62,6 @@ class PlayerBar(ttk.Frame):
             justify="left", anchor="w",
         )
         self.artist_label.pack(anchor="w", fill="x", pady=(2, 0))
-        self.album_label = ttk.Label(
-            meta, text="", style="PanelMuted.TLabel", wraplength=180,
-            justify="left", anchor="w",
-        )
-        self.album_label.pack(anchor="w", fill="x")
 
         center = ttk.Frame(self, style="Panel.TFrame")
         center.grid(row=1, column=1, sticky="nsew", padx=(8, 2), pady=(7, 9))
@@ -174,7 +169,7 @@ class PlayerBar(ttk.Frame):
         new_id = track.get("id") if track else None
         signature = (
             (new_id, track.get("title"), track.get("artist"),
-             track.get("album"), track.get("duration"), track.get("art_key"))
+             track.get("duration"), track.get("art_key"))
             if track is not None else None
         )
         if signature == self._track_signature and (
@@ -186,12 +181,9 @@ class PlayerBar(ttk.Frame):
         if track is None:
             self.title_label.configure(text="Nothing playing")
             self.artist_label.configure(text="")
-            self.album_label.configure(text="")
         else:
             self.title_label.configure(text=str(track.get("title", "Unknown")))
             self.artist_label.configure(text=str(track.get("artist", "")))
-            album = str(track.get("album", ""))
-            self.album_label.configure(text="" if album == "Unknown Album" else album)
         photo = artwork.cover_photo(
             track.get("art_key") if track else None, 56, self.art_label
         )
@@ -266,7 +258,6 @@ class PlayerBar(ttk.Frame):
     def set_error(self, message: str) -> None:
         self.title_label.configure(text="Playback unavailable")
         self.artist_label.configure(text=message)
-        self.album_label.configure(text="")
 
     # ------------------------------------------------------------------ actions
     def _player(self):

@@ -204,6 +204,69 @@ class WavMetaStore:
 
         return art_key
 
+    def reassign_tracks(self, mapping: dict[int, int]) -> int:
+        """Move saved sidecar rows from removed track IDs to restored IDs.
+
+        Used when a hidden track is added back and SQLite gives it a new
+        primary key.  Existing destinations are replaced so the restored
+        track keeps its previous edits.  Returns the number of rows moved.
+        """
+        pairs: list[tuple[int, int]] = []
+        for raw_old, raw_new in mapping.items():
+            try:
+                old_id = int(raw_old)
+                new_id = int(raw_new)
+            except (TypeError, ValueError):
+                continue
+            if old_id != new_id:
+                pairs.append((old_id, new_id))
+        if not pairs:
+            return 0
+        moved_rows: dict[int, dict[str, Any]] = {}
+        with self._lock:
+            source_ids = sorted({old_id for old_id, _new_id in pairs})
+            for old_id in source_ids:
+                row = self._conn.execute(
+                    "SELECT * FROM wav_metadata WHERE track_id=?", (old_id,)
+                ).fetchone()
+                if row is not None:
+                    moved_rows[old_id] = dict(row)
+            if not moved_rows:
+                return 0
+            target_rows: dict[int, dict[str, Any]] = {}
+            for old_id, new_id in pairs:
+                row = moved_rows.get(old_id)
+                if row is not None:
+                    target_rows[new_id] = row
+            if not target_rows:
+                return 0
+            ids = sorted(set(moved_rows) | set(target_rows))
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                self._conn.execute(
+                    f"DELETE FROM wav_metadata WHERE track_id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+            self._conn.executemany(
+                """INSERT INTO wav_metadata
+                       (track_id, title, artist, album, genre, year,
+                        track_number, disc_number, art_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        new_id, row.get("title"), row.get("artist"),
+                        row.get("album"), row.get("genre"), row.get("year"),
+                        row.get("track_number"), row.get("disc_number"),
+                        row.get("art_key"),
+                    )
+                    for new_id, row in target_rows.items()
+                ],
+            )
+            self._conn.commit()
+            self._bump_revision()
+        return len(target_rows)
+
     # ------------------------------------------------------------------ read
 
     def load(self, track_id: int) -> dict[str, Any] | None:

@@ -27,7 +27,8 @@ from .ui_metadata import MetadataDialog
 from .views.library import LibraryView
 from .views.player_bar import PlayerBar
 from .views.player_screen import PlayerScreen
-from .views.sidebar import Sidebar
+from .views.sidebar import (Sidebar, album_artist_display,
+                            album_default_artist)
 from .wav_meta import WavMetaStore
 from .windows import SettingsWindow, WrappedWindow, center_geometry, fit_geometry
 
@@ -42,6 +43,14 @@ def _path_under(path: str, root: str) -> bool:
     norm_root = os.path.normcase(os.path.normpath(str(root)))
     prefix = norm_root if norm_root.endswith(os.sep) else norm_root + os.sep
     return norm_path == norm_root or norm_path.startswith(prefix)
+
+
+def _album_metadata_key(value: Any) -> str:
+    """Normalise an album name for comparison before/after metadata edits."""
+    text = str(value or "").strip()
+    if not text or text.casefold() == "unknown album":
+        return "unknown album"
+    return text.casefold()
 
 
 class MusicWrapperApp:
@@ -107,6 +116,8 @@ class MusicWrapperApp:
         self.album_filter: str | None = None
         self.album_filter_key: str | None = None
         self.album_splits: dict[str, str] = {}
+        self.album_groups: dict[str, Any] = {"tracks": {}, "groups": {}}
+        self.album_artists: dict[str, dict[str, Any]] = {}
         self.artist_filter: str | None = None
         self.genre_filter: str | None = None
         self.year_filter: int | None = None
@@ -150,6 +161,7 @@ class MusicWrapperApp:
         self._tray_events: queue.Queue[str] = queue.Queue()
         self._media_events: queue.Queue[str] = queue.Queue()
         self._media_listener: media_keys.MediaKeyListener | None = None
+        self._media_poll_after: str | None = None
         self._hidden_to_tray = False
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
@@ -656,6 +668,7 @@ class MusicWrapperApp:
         listener = media_keys.MediaKeyListener(self._media_events.put)
         if listener.start():
             self._media_listener = listener
+            self._schedule_media_poll()
             log.info(
                 "Media keys ready: %s", ", ".join(listener.registered)
             )
@@ -663,9 +676,35 @@ class MusicWrapperApp:
             log.warning("No global media keys could be registered")
 
     def _stop_media_keys(self) -> None:
+        if self._media_poll_after is not None:
+            try:
+                self.root.after_cancel(self._media_poll_after)
+            except tk.TclError:
+                pass
+            self._media_poll_after = None
         listener, self._media_listener = self._media_listener, None
         if listener is not None:
             listener.stop()
+
+    def _schedule_media_poll(self, delay: int = 25) -> None:
+        if (self._closing or self._media_listener is None
+                or self._media_poll_after is not None):
+            return
+        try:
+            self._media_poll_after = self.root.after(
+                max(1, int(delay)), self._poll_media_keys
+            )
+        except tk.TclError:
+            self._media_poll_after = None
+
+    def _poll_media_keys(self) -> None:
+        self._media_poll_after = None
+        if self._closing or self._media_listener is None:
+            return
+        try:
+            self._poll_media_events()
+        finally:
+            self._schedule_media_poll()
 
     def _init_thumbar(self) -> None:
         if self._closing:
@@ -952,6 +991,7 @@ class MusicWrapperApp:
                        art_data: bytes | None, remove_art: bool) -> str | None:
         path = str(track.get("path") or "")
         use_sidecar = self._uses_metadata_sidecar(path)
+        previous_album = _album_metadata_key(track.get("album"))
         try:
             if use_sidecar:
                 track_id = track.get("id")
@@ -982,7 +1022,13 @@ class MusicWrapperApp:
             return f"Could not save metadata:\n{exc}"
 
         updated["id"] = new_id
+        if _album_metadata_key(updated.get("album")) != previous_album:
+            try:
+                self.db.clear_album_group_assignments([new_id])
+            except Exception:
+                log.exception("Could not clear split album for %s", path)
         self._replace_track_metadata(track.get("id"), updated, new_id)
+        self.refresh_sidebar()
         library_track = dict(updated)
         for field, unknown in (
             ("artist", "Unknown Artist"),
@@ -995,7 +1041,6 @@ class MusicWrapperApp:
             track.get("id"), library_track, preserve_scroll=True
         )
         self.library_view.select_track(new_id)
-        self.refresh_sidebar()
         self.mark_wrapped_dirty()
         title = updated.get("title") or "song"
         self.toast(f"Updated metadata for \u201c{title}\u201d.")
@@ -1365,12 +1410,23 @@ class MusicWrapperApp:
             self.db.album_splits,
         )
         self.album_splits = album_splits
+        album_groups, groups_changed = resolve(
+            "album_groups", self.db.revision("album_groups"),
+            self.db.album_groups,
+        )
+        self.album_groups = album_groups
         album_covers, covers_changed = resolve(
             "album_covers", self.db.revision("albums"), self.db.album_covers
         )
+        album_artists, artists_changed = resolve(
+            "album_artists", self.db.revision("albums"),
+            self.db.album_artists,
+        )
+        self.album_artists = album_artists
         aggregate_revision = (
             self.db.revision("tracks"), self.wav_meta.revision(),
             self.db.revision("album_splits"),
+            self.db.revision("album_groups"),
         )
 
         def load_aggregates():
@@ -1394,7 +1450,15 @@ class MusicWrapperApp:
             item["split_mode"] = album_splits.get(
                 album_name.casefold(), ""
             )
-            cover = album_covers.get(str(item.get("album_key") or ""))
+            album_identity = str(item.get("album_key") or "")
+            custom_artist = str(
+                (album_artists.get(album_identity) or {}).get("artist") or ""
+            ).strip()
+            item["album_artist_override"] = custom_artist
+            item["album_artist_custom"] = bool(custom_artist)
+            item["album_artist_default"] = album_default_artist(item)
+            item["album_artist"] = album_artist_display(item)
+            cover = album_covers.get(album_identity)
             item["art_key"] = item["base_art_key"]
             item["cover"] = None
             item["cover_updated"] = 0
@@ -1415,8 +1479,10 @@ class MusicWrapperApp:
                 self.playlist_filter = None
         albums_changed = (
             aggregates_changed or splits_changed or covers_changed
+            or groups_changed or artists_changed
         )
-        if aggregates_changed or splits_changed or covers_changed:
+        if (aggregates_changed or splits_changed or covers_changed
+                or groups_changed or artists_changed):
             album_names = {
                 str(item.get("album") or "").casefold() for item in albums
             }
@@ -1832,6 +1898,33 @@ class MusicWrapperApp:
         ).strip()
         return name, key
 
+    def set_album_artist(self, album: dict[str, Any]) -> None:
+        name, key = self._album_identity(album)
+        if not key:
+            return
+        initial = (
+            str(album.get("album_artist") or "").strip()
+            or album_artist_display(album)
+        )
+        value = ask_string(
+            self.root, "Set album artist",
+            f"Album artist shown under \u201c{name}\u201d:",
+            initial, "Save",
+        )
+        if value is None:
+            return
+        self.db.set_album_artist(key, name, value)
+        self.refresh_sidebar()
+        self.toast(f"Updated the album artist for \u201c{name}\u201d.")
+
+    def reset_album_artist(self, album: dict[str, Any]) -> None:
+        name, key = self._album_identity(album)
+        if not key:
+            return
+        self.db.set_album_artist(key, name, "")
+        self.refresh_sidebar()
+        self.toast(f"Reset the album artist for \u201c{name}\u201d.")
+
     def choose_album_cover(self, album: dict[str, Any]) -> None:
         name, key = self._album_identity(album)
         if not key:
@@ -1859,9 +1952,10 @@ class MusicWrapperApp:
             return
         try:
             overrides = self.wav_meta.sidebar_overrides()
+            groups = getattr(self, "album_groups", None) or {}
             tracks = self.db.album_tracks_for_cover(
                 name, key, getattr(self, "album_splits", None),
-                overrides or None,
+                overrides or None, groups.get("tracks") if isinstance(groups, dict) else None,
             )
         except Exception:
             log.exception("Could not load songs for album cover picker")
@@ -1879,7 +1973,7 @@ class MusicWrapperApp:
             seen_keys.add(str(art_key))
             title = str(track.get("title") or "Unknown title")
             artist = str(track.get("artist") or "")
-            label = f"{title}  \u2014  {artist}" if artist else title
+            label = f"{title}  -  {artist}" if artist else title
             choices.append((label, str(art_key)))
         if not choices:
             self.toast("None of the songs in this album have cover art.")
@@ -1929,6 +2023,100 @@ class MusicWrapperApp:
             self.library_view.refresh_view(preserve_scroll=False)
         self.refresh_sidebar()
         self.toast("Merged the same-name albums.")
+
+    def separate_selected_album(self, tracks: list[dict[str, Any]]) -> None:
+        """Give the selected songs their own album row within one album name."""
+        items = [track for track in tracks if track.get("id") is not None]
+        if not items:
+            return
+
+        def album_display(track: dict[str, Any]) -> str:
+            value = str(track.get("album") or "").strip()
+            if not value or value.casefold() == "unknown album":
+                return "Unknown Album"
+            return value
+
+        names = {album_display(track).casefold() for track in items}
+        if len(names) != 1:
+            self.toast("Select songs from one album to separate them.")
+            return
+        album_name = album_display(items[0])
+        label = ask_string(
+            self.root, "Separate songs into an album",
+            "Name for the new album row:", album_name, "Separate",
+        )
+        if label is None:
+            return
+        ids = [int(track["id"]) for track in items]
+        group_id = self.db.set_album_group(album_name, label, ids)
+        if not group_id:
+            self.toast("Those songs could not be separated.")
+            return
+        if self.album_filter and (
+            str(self.album_filter).casefold() == album_name.casefold()
+        ):
+            self._clear_library_filters()
+            self.library_view.refresh_view(preserve_scroll=False)
+        self.refresh_sidebar()
+        self.toast("Separated the selected songs into their own album.")
+
+    def add_tracks_to_album_group(
+        self, group_id: str, tracks: list[dict[str, Any]]
+    ) -> None:
+        """Add selected songs to an existing explicit split album."""
+        items = [track for track in tracks if track.get("id") is not None]
+        if not items:
+            return
+
+        def album_display(track: dict[str, Any]) -> str:
+            value = str(track.get("album") or "").strip()
+            if not value or value.casefold() == "unknown album":
+                return "Unknown Album"
+            return value
+
+        names = {album_display(track).casefold() for track in items}
+        if len(names) != 1:
+            self.toast("Select songs from one album to add them to a split album.")
+            return
+        album_name = album_display(items[0])
+        gid = str(group_id or "")
+        groups = getattr(self, "album_groups", None) or {}
+        group_info = groups.get("groups", {}) if isinstance(groups, dict) else {}
+        group = group_info.get(gid) if isinstance(group_info, dict) else None
+        if not isinstance(group, dict):
+            try:
+                fresh = self.db.album_groups()
+            except Exception:
+                fresh = {}
+            fresh_info = fresh.get("groups", {}) if isinstance(fresh, dict) else {}
+            group = fresh_info.get(gid) if isinstance(fresh_info, dict) else None
+            if isinstance(group, dict):
+                self.album_groups = fresh
+        if not isinstance(group, dict):
+            self.toast("That split album no longer exists.")
+            return
+        group_key = str(
+            group.get("album_key") or album_display(group)
+        ).strip().casefold()
+        if group_key != album_name.casefold():
+            self.toast("Select songs from the same album as that split album.")
+            return
+        ids = [int(track["id"]) for track in items]
+        assigned = self.db.add_tracks_to_album_group(gid, ids)
+        if not assigned:
+            self.toast("Those songs could not be added to that split album.")
+            return
+        if self.album_filter and (
+            str(self.album_filter).casefold() == album_name.casefold()
+        ):
+            self._clear_library_filters()
+            self.library_view.refresh_view(preserve_scroll=False)
+        self.refresh_sidebar()
+        label = str(group.get("label") or album_name)
+        self.toast(
+            f"Added {assigned:,} song{'' if assigned == 1 else 's'} "
+            f"to \u201c{label}\u201d."
+        )
 
     def add_to_playlist(self, playlist_id: int, tracks: list[dict[str, Any]]) -> None:
         if not tracks:
@@ -2155,10 +2343,9 @@ class MusicWrapperApp:
             # from Settings later.
             self.db.hide_tracks([(
                 path, track.get("title") or "", track.get("artist") or "",
-                track.get("size"), track.get("mtime"),
+                track.get("size"), track.get("mtime"), track_id,
             )])
         self.db.remove_tracks_bulk([track_id])
-        self.wav_meta.remove_many([track_id])
         if self.player is not None:
             try:
                 self.player.prune_missing(self.db)
@@ -2210,11 +2397,11 @@ class MusicWrapperApp:
                 hidden_entries.append((
                     path, track.get("title") or "", track.get("artist") or "",
                     track.get("size"), track.get("mtime"),
+                    int(track["id"]),
                 ))
         if hidden_entries:
             self.db.hide_tracks(hidden_entries)
         self.db.remove_tracks_bulk(ids)
-        self.wav_meta.remove_many(ids)
         if self.player is not None:
             try:
                 self.player.prune_missing(self.db)
@@ -2255,6 +2442,20 @@ class MusicWrapperApp:
             pass
         self.reveal_path(str(config.DATA_DIR))
 
+    def _metadata_track_ids(self) -> set[int]:
+        """Track IDs whose saved metadata must survive orphan cleanup.
+
+        Sidecar overrides belonging to hidden removed tracks are kept until
+        the track is restored (and moved onto its new ID) or those files are
+        replaced and scans drop the hidden record.
+        """
+        ids = self.db.track_ids(include_missing=True)
+        try:
+            ids.update(self.db.hidden_track_ids())
+        except Exception:
+            log.exception("Could not include hidden tracks in metadata cleanup")
+        return ids
+
     def apply_wav_overrides(self, tracks: list[dict]) -> list[dict]:
         """Stamp WAV sidecar metadata onto a list of tracks in-place."""
         result = self.wav_meta.apply_to_tracks(tracks)
@@ -2276,9 +2477,7 @@ class MusicWrapperApp:
 
     def purge_orphan_wav_metadata(self) -> None:
         """Delete sidecar entries whose track is no longer in the library."""
-        count = self.wav_meta.purge_orphans(
-            self.db.track_ids(include_missing=True)
-        )
+        count = self.wav_meta.purge_orphans(self._metadata_track_ids())
         if count:
             self.toast(f"Removed {count} orphaned metadata override{'s' if count != 1 else ''}.")
         else:
@@ -2290,6 +2489,18 @@ class MusicWrapperApp:
         tracks = self.db.tracks_by_ids(
             int(entry["track_id"]) for entry in entries
         )
+        hidden_paths: dict[int, str] = {}
+        try:
+            for item in self.db.hidden_tracks():
+                raw_id = item.get("track_id")
+                if raw_id is None:
+                    continue
+                try:
+                    hidden_paths[int(raw_id)] = str(item.get("path") or "")
+                except (TypeError, ValueError):
+                    continue
+        except Exception:
+            log.exception("Could not load hidden tracks for metadata list")
         result: list[dict[str, Any]] = []
         for entry in entries:
             track_id = int(entry["track_id"])
@@ -2302,7 +2513,7 @@ class MusicWrapperApp:
                            or "Unknown Artist"),
                 "album": (entry.get("album") or track.get("album")
                           or "Unknown Album"),
-                "path": track.get("path") or "",
+                "path": track.get("path") or hidden_paths.get(track_id, ""),
             })
         return result
 
@@ -2342,9 +2553,7 @@ class MusicWrapperApp:
                 log.exception("Could not prune the queue for missing tracks")
         self._refresh_queue_views()
         try:
-            self.wav_meta.purge_orphans(
-                self.db.track_ids(include_missing=True)
-            )
+            self.wav_meta.purge_orphans(self._metadata_track_ids())
         except Exception:
             log.exception("Could not clean up orphaned metadata for missing tracks")
         self.library_view.refresh(preserve_scroll=True)
@@ -2359,7 +2568,8 @@ class MusicWrapperApp:
     def restore_hidden_tracks(self, paths: list[str]) -> tuple[int, int]:
         """Un-hide *paths* and immediately re-add files that still exist.
 
-        Returns (restored, missing) counts.
+        Any saved metadata override from the removed library row is moved
+        onto the newly added track. Returns (restored, missing) counts.
         """
         normalized = [
             os.path.normpath(os.path.abspath(str(path)))
@@ -2367,42 +2577,68 @@ class MusicWrapperApp:
         ]
         if not normalized:
             return 0, 0
+        hidden_ids = self.db.hidden_track_ids_by_path()
         self.db.unhide_tracks(normalized)
         missing = 0
-        metas: list[dict[str, Any]] = []
+        metas: list[tuple[dict[str, Any], int | None]] = []
         for path in normalized:
             if not os.path.isfile(path):
                 missing += 1
                 continue
             try:
-                metas.append(metadata.read_track(path))
+                meta = metadata.read_track(path)
             except Exception:
                 log.exception("Could not restore hidden track %s", path)
                 missing += 1
+                continue
+            old_id = hidden_ids.get(os.path.normcase(path))
+            metas.append((meta, old_id))
         restored = 0
+        created: list[tuple[dict[str, Any], int | None, int]] = []
         if metas:
+            plain_metas = [meta for meta, _old_id in metas]
             try:
-                ids, _added, _updated = self.db.upsert_tracks(metas)
+                ids, _added, _updated = self.db.upsert_tracks(plain_metas)
                 restored = len(ids)
+                for (meta, old_id), new_id in zip(metas, ids):
+                    created.append((meta, old_id, int(new_id)))
             except Exception:
                 log.exception("Could not restore hidden tracks in bulk")
-                for meta in metas:
+                for meta, old_id in metas:
                     try:
-                        self.db.upsert_track(meta)
-                        restored += 1
+                        new_id = self.db.upsert_track(meta)
                     except Exception:
                         log.exception(
                             "Could not restore hidden track %s",
                             meta.get("path"),
                         )
                         missing += 1
-        if restored:
+                        continue
+                    restored += 1
+                    created.append((meta, old_id, int(new_id)))
+        reassign: dict[int, int] = {}
+        for _meta, old_id, new_id in created:
+            if old_id is None:
+                continue
             try:
-                self.wav_meta.purge_orphans(
-                    self.db.track_ids(include_missing=True)
-                )
+                old_value = int(old_id)
+            except (TypeError, ValueError):
+                continue
+            if old_value != new_id:
+                reassign[old_value] = new_id
+        metadata_ok = True
+        if reassign:
+            try:
+                self.wav_meta.reassign_tracks(reassign)
             except Exception:
-                log.exception("Could not clean up orphaned metadata while restoring")
+                metadata_ok = False
+                log.exception("Could not restore saved metadata overrides")
+        if restored:
+            if metadata_ok:
+                try:
+                    self.wav_meta.purge_orphans(self._metadata_track_ids())
+                except Exception:
+                    log.exception("Could not clean up orphaned metadata while restoring")
             self.library_view.refresh(preserve_scroll=True)
             self.refresh_sidebar()
             self.mark_wrapped_dirty()
@@ -2632,7 +2868,6 @@ class MusicWrapperApp:
         self._refresh_queue_views()
         if self.folder_filter and _path_under(self.folder_filter, path):
             self.folder_filter = None
-        self.sidebar.set_filter(self.folder_filter)
         try:
             self.library_view.invalidate_playlist_cache()
         except Exception:
@@ -2735,9 +2970,7 @@ class MusicWrapperApp:
         self._scan_queue = None
         self.library_view.set_scan_status(None, False)
         try:
-            self.wav_meta.purge_orphans(
-                self.db.track_ids(include_missing=True)
-            )
+            self.wav_meta.purge_orphans(self._metadata_track_ids())
         except Exception:
             log.exception("Could not clean up orphaned metadata after scanning")
         try:
@@ -3142,8 +3375,8 @@ class MusicWrapperApp:
         self._save_sidebar_width()
         for after_id in (
             self._wrapped_popup_after, self._tick_after,
-            self._sidebar_restore_after, self._scan_after,
-            self._theme_after, self._native_theme_after,
+            self._media_poll_after, self._sidebar_restore_after,
+            self._scan_after, self._theme_after, self._native_theme_after,
             *tuple(self._misc_afters),
         ):
             if after_id is not None:

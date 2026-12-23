@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -34,6 +35,7 @@ CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS hidden_tracks (
     path       TEXT PRIMARY KEY,
+    track_id   INTEGER,
     title      TEXT NOT NULL DEFAULT '',
     artist     TEXT NOT NULL DEFAULT '',
     size       INTEGER,
@@ -101,6 +103,30 @@ CREATE TABLE IF NOT EXISTS album_covers (
     art_key     TEXT,
     updated_at  REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS album_artists (
+    album_key   TEXT PRIMARY KEY,
+    album       TEXT NOT NULL DEFAULT '',
+    artist      TEXT NOT NULL DEFAULT '',
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS album_groups (
+    group_id    TEXT PRIMARY KEY,
+    album       TEXT NOT NULL DEFAULT '',
+    album_key   TEXT NOT NULL,
+    label       TEXT NOT NULL DEFAULT '',
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_album_groups_album
+    ON album_groups(album_key);
+
+CREATE TABLE IF NOT EXISTS album_group_tracks (
+    track_id    INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    group_id    TEXT NOT NULL REFERENCES album_groups(group_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_album_group_tracks_group
+    ON album_group_tracks(group_id);
 """
 
 
@@ -137,15 +163,19 @@ def _group_text(value: Any, unknown: str) -> str:
 
 
 def album_identity_key(album: Any, artist: Any, path: Any,
-                       splits: dict[str, str] | None = None) -> str:
+                       splits: dict[str, str] | None = None,
+                       group_id: str | None = None) -> str:
     """Return the grouping key used for one track's album row.
 
     Without a split this is just the casefolded album name, preserving the
     previous behaviour.  A split by artist or folder appends a discriminator so
-    releases that share a name become separate rows.
+    releases that share a name become separate rows.  Explicit per-track groups
+    are chosen from selected songs and take precedence over album-wide splits.
     """
     name = _group_text(album, _UNKNOWN_ALBUM)
     key = name.casefold()
+    if group_id:
+        return f"{key}{_ALBUM_KEY_SEP}group{_ALBUM_KEY_SEP}{group_id}"
     mode = (splits or {}).get(key, "")
     if mode == "artist":
         value = _group_text(artist, _UNKNOWN_ARTIST).casefold()
@@ -157,13 +187,17 @@ def album_identity_key(album: Any, artist: Any, path: Any,
 
 
 def summarise_tracks(tracks: Iterable[dict[str, Any]],
-                     splits: dict[str, str] | None = None) -> dict[str, Any]:
+                     splits: dict[str, str] | None = None,
+                     album_groups: dict[str, Any] | None = None
+                     ) -> dict[str, Any]:
     """Group effective track metadata for the sidebar.
 
     Unlike the SQL helpers on :class:`Database`, this works on the tracks after
     sidecar overrides have been applied, so WAV/unsupported-format edits are
     reflected in the sidebar as well as the library list.
     """
+    group_tracks = (album_groups or {}).get("tracks", {}) or {}
+    group_info = (album_groups or {}).get("groups", {}) or {}
     albums: dict[str, dict[str, Any]] = {}
     artists: dict[str, dict[str, Any]] = {}
     genres: dict[str, dict[str, Any]] = {}
@@ -184,8 +218,15 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]],
         art_key = track.get("art_key")
 
         path = str(track.get("path") or "")
+        try:
+            track_id = int(track.get("id"))
+        except (TypeError, ValueError):
+            track_id = None
+        group_id = group_tracks.get(track_id) if track_id is not None else None
+        if group_id is not None:
+            group_id = str(group_id)
         album_key = album_identity_key(
-            album, artist, path, splits
+            album, artist, path, splits, group_id
         )
         folder = os.path.dirname(os.path.normpath(path)) if path else ""
         entry = albums.get(album_key)
@@ -193,7 +234,11 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]],
             entry = albums[album_key] = {
                 "album": album, "album_key": album_key, "artist": artist,
                 "folder": folder, "track_count": 0, "art_key": None,
+                "group_id": group_id, "group_label": "",
             }
+            if group_id is not None:
+                details = group_info.get(group_id) or {}
+                entry["group_label"] = str(details.get("label") or "")
         else:
             if album < entry["album"]:
                 entry["album"] = album
@@ -241,7 +286,14 @@ def summarise_tracks(tracks: Iterable[dict[str, Any]],
             years[year] = years.get(year, 0) + 1
 
     return {
-        "albums": sorted(albums.values(), key=lambda item: item["album"].casefold()),
+        "albums": sorted(
+            albums.values(),
+            key=lambda item: (
+                item["album"].casefold(),
+                str(item.get("group_label") or "").casefold(),
+                item["album_key"],
+            ),
+        ),
         "artists": sorted(
             (
                 {
@@ -307,6 +359,9 @@ class Database:
             "folders": 0,
             "playlists": 0,
             "favorites": 0,
+            "albums": 0,
+            "album_splits": 0,
+            "album_groups": 0,
         }
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30)
         self._conn.row_factory = sqlite3.Row
@@ -411,9 +466,19 @@ class Database:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tracks_missing ON tracks(missing)"
         )
+        hidden_columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(hidden_tracks)")
+        }
+        if "track_id" not in hidden_columns:
+            # Keep the removed track's sidecar metadata attached while hidden
+            # so restoring the file can move it onto the new library row.
+            self._conn.execute(
+                "ALTER TABLE hidden_tracks ADD COLUMN track_id INTEGER"
+            )
 
     # ------------------------------------------------------------------ library
-    def _upsert_one(self, meta: dict[str, Any], *, commit: bool) -> tuple[int, bool]:
+    def _upsert_one(self, meta: dict[str, Any], *, commit: bool) -> tuple[int, bool, bool]:
         path = _norm(meta["path"])
         now = time.time()
         values = (
@@ -431,7 +496,7 @@ class Database:
         )
         match = "path = ? COLLATE NOCASE" if _PATH_NOCASE else "path = ?"
         row = self._conn.execute(
-            f"SELECT id, mtime, missing FROM tracks WHERE {match}", (path,)
+            f"SELECT id, mtime, missing, album FROM tracks WHERE {match}", (path,)
         ).fetchone()
         if row:
             incoming_mtime = meta.get("mtime")
@@ -451,18 +516,30 @@ class Database:
                             )
                             if commit:
                                 self._conn.commit()
-                        return int(row["id"]), False
+                        return int(row["id"]), False, False
                 except (TypeError, ValueError):
                     pass
+            album_changed = (
+                _group_text(row["album"], _UNKNOWN_ALBUM).casefold()
+                != _group_text(meta.get("album"), _UNKNOWN_ALBUM).casefold()
+            )
             self._conn.execute(
                 """UPDATE tracks SET path=?, title=?, artist=?, album=?, genre=?,
                        duration=?, track_number=?, disc_number=?, year=?, art_key=?,
                        size=?, mtime=?, missing=0 WHERE id=?""",
                 (path, *values, row["id"]),
             )
+            groups_changed = False
+            if album_changed:
+                cur = self._conn.execute(
+                    "DELETE FROM album_group_tracks WHERE track_id=?",
+                    (int(row["id"]),),
+                )
+                pruned = self._prune_album_groups_locked()
+                groups_changed = bool(cur.rowcount) or pruned
             if commit:
                 self._conn.commit()
-            return int(row["id"]), False
+            return int(row["id"]), False, groups_changed
         cur = self._conn.execute(
             """INSERT INTO tracks
                (path, title, artist, album, genre, duration, track_number,
@@ -472,12 +549,14 @@ class Database:
         )
         if commit:
             self._conn.commit()
-        return int(cur.lastrowid), True
+        return int(cur.lastrowid), True, False
 
     def upsert_track(self, meta: dict[str, Any]) -> int:
         with self._lock:
-            track_id, _new = self._upsert_one(meta, commit=True)
+            track_id, _new, groups_changed = self._upsert_one(meta, commit=True)
             self._bump_revision("tracks", "playlists")
+            if groups_changed:
+                self._bump_revision("album_groups", "albums")
             return track_id
 
     def upsert_tracks(
@@ -487,21 +566,27 @@ class Database:
         ids: list[int] = []
         added = 0
         updated = 0
+        groups_changed = False
         with self._lock:
             try:
                 for meta in metas:
-                    track_id, is_new = self._upsert_one(meta, commit=False)
+                    track_id, is_new, track_groups_changed = self._upsert_one(
+                        meta, commit=False
+                    )
                     ids.append(track_id)
                     if is_new:
                         added += 1
                     else:
                         updated += 1
+                    groups_changed = groups_changed or track_groups_changed
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
             if ids:
                 self._bump_revision("tracks", "playlists")
+            if groups_changed:
+                self._bump_revision("album_groups", "albums")
         return ids, added, updated
 
     def mark_tracks_present(self, track_ids: Iterable[int]) -> int:
@@ -611,6 +696,15 @@ class Database:
             int(track_id),
         )
         with self._lock:
+            row = self._conn.execute(
+                "SELECT album FROM tracks WHERE id=?", (int(track_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Track {track_id} no longer exists.")
+            album_changed = (
+                _group_text(row["album"], _UNKNOWN_ALBUM).casefold()
+                != _group_text(meta.get("album"), _UNKNOWN_ALBUM).casefold()
+            )
             cur = self._conn.execute(
                 """UPDATE tracks SET path=?, title=?, artist=?, album=?, genre=?,
                        duration=?, track_number=?, disc_number=?, year=?, art_key=?,
@@ -619,8 +713,18 @@ class Database:
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Track {track_id} no longer exists.")
+            groups_changed = False
+            if album_changed:
+                cur = self._conn.execute(
+                    "DELETE FROM album_group_tracks WHERE track_id=?",
+                    (int(track_id),),
+                )
+                pruned = self._prune_album_groups_locked()
+                groups_changed = bool(cur.rowcount) or pruned
             self._conn.commit()
             self._bump_revision("tracks")
+            if groups_changed:
+                self._bump_revision("album_groups", "albums")
         return int(track_id)
 
     def all_tracks(self, include_missing: bool = False) -> list[dict[str, Any]]:
@@ -767,6 +871,37 @@ class Database:
             self._conn.commit()
             self._bump_revision("favorites")
 
+    def _prune_album_groups_locked(self) -> bool:
+        """Drop explicit groups whose songs were all removed.
+
+        Must be called while holding ``self._lock``.  Returns True when at
+        least one empty group (and its cover/artist overrides, if any) was
+        removed.
+        """
+        rows = self._conn.execute(
+            "SELECT ag.group_id, ag.album_key FROM album_groups ag "
+            "WHERE NOT EXISTS (SELECT 1 FROM album_group_tracks g "
+            "WHERE g.group_id = ag.group_id)"
+        ).fetchall()
+        if not rows:
+            return False
+        for row in rows:
+            group_id = str(row["group_id"])
+            album_key = str(row["album_key"] or "")
+            identity = (
+                f"{album_key}{_ALBUM_KEY_SEP}group{_ALBUM_KEY_SEP}{group_id}"
+            )
+            self._conn.execute(
+                "DELETE FROM album_covers WHERE album_key=?", (identity,)
+            )
+            self._conn.execute(
+                "DELETE FROM album_artists WHERE album_key=?", (identity,)
+            )
+            self._conn.execute(
+                "DELETE FROM album_groups WHERE group_id=?", (group_id,)
+            )
+        return True
+
     def remove_track(self, track_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
@@ -774,8 +909,13 @@ class Database:
                 "DELETE FROM favorites WHERE kind='song' AND value=?",
                 (str(int(track_id)),),
             )
+            pruned = self._prune_album_groups_locked()
             self._conn.commit()
-            self._bump_revision("tracks", "playlists", "favorites")
+            self._bump_revision(
+                "tracks", "playlists", "favorites", "album_groups"
+            )
+            if pruned:
+                self._bump_revision("albums")
 
     def remove_tracks_bulk(self, track_ids: Iterable[int]) -> int:
         ids: list[int] = []
@@ -787,6 +927,7 @@ class Database:
         if not ids:
             return 0
         removed = 0
+        pruned = False
         with self._lock:
             try:
                 for i in range(0, len(ids), 500):
@@ -803,12 +944,17 @@ class Database:
                         f"({','.join('?' * len(values))})",
                         values,
                     )
+                pruned = self._prune_album_groups_locked()
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
                 raise
             if removed:
-                self._bump_revision("tracks", "playlists", "favorites")
+                self._bump_revision(
+                    "tracks", "playlists", "favorites", "album_groups"
+                )
+            if pruned:
+                self._bump_revision("albums")
         return removed
 
     def mark_tracks_missing(self, track_ids: Iterable[int]) -> int:
@@ -872,19 +1018,29 @@ class Database:
                     chunk,
                 )
                 removed += int(cur.rowcount or 0)
+            pruned = self._prune_album_groups_locked()
             self._conn.commit()
             if removed:
-                self._bump_revision("tracks", "playlists", "favorites")
+                self._bump_revision(
+                    "tracks", "playlists", "favorites", "album_groups"
+                )
+            if pruned:
+                self._bump_revision("albums")
         return removed
 
     def clear_missing_tracks(self) -> int:
         """Permanently delete every missing track and its play history."""
         with self._lock:
             cur = self._conn.execute("DELETE FROM tracks WHERE missing=1")
-            self._conn.commit()
             removed = int(cur.rowcount or 0)
+            pruned = self._prune_album_groups_locked()
+            self._conn.commit()
             if removed:
-                self._bump_revision("tracks", "playlists", "favorites")
+                self._bump_revision(
+                    "tracks", "playlists", "favorites", "album_groups"
+                )
+            if pruned:
+                self._bump_revision("albums")
         return removed
 
     def remove_tracks_under(self, root: str) -> int:
@@ -897,14 +1053,20 @@ class Database:
                 f"DELETE FROM tracks WHERE {clause}", (len(prefix), param)
             )
             removed = int(cur.rowcount or 0)
+            pruned = self._prune_album_groups_locked()
             self._conn.commit()
             if removed:
-                self._bump_revision("tracks", "playlists", "favorites")
+                self._bump_revision(
+                    "tracks", "playlists", "favorites", "album_groups"
+                )
+            if pruned:
+                self._bump_revision("albums")
         return removed
 
     # ------------------------------------------------------------------ hidden tracks
     def hide_track(self, path: str, title: str = "", artist: str = "",
-                   size: int | None = None, mtime: float | None = None) -> None:
+                   size: int | None = None, mtime: float | None = None,
+                   *, track_id: int | None = None) -> None:
         """Remember a removed file so a later folder scan leaves it alone.
 
         The size and modification time are stored too: if the file is later
@@ -912,6 +1074,10 @@ class Database:
         new addition instead of staying hidden forever.
         """
         norm = _norm(path)
+        try:
+            stored_track_id = int(track_id) if track_id is not None else None
+        except (TypeError, ValueError):
+            stored_track_id = None
         with self._lock:
             if _PATH_NOCASE:
                 self._conn.execute(
@@ -920,27 +1086,42 @@ class Database:
                 )
             self._conn.execute(
                 """INSERT INTO hidden_tracks
-                       (path, title, artist, size, mtime, hidden_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                       (path, track_id, title, artist, size, mtime, hidden_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(path) DO UPDATE SET
+                       track_id=excluded.track_id,
                        title=excluded.title,
                        artist=excluded.artist,
                        size=excluded.size,
                        mtime=excluded.mtime,
                        hidden_at=excluded.hidden_at""",
-                (norm, str(title or ""), str(artist or ""), size, mtime,
-                 time.time()),
+                (norm, stored_track_id, str(title or ""), str(artist or ""),
+                 size, mtime, time.time()),
             )
             self._conn.commit()
 
     def hide_tracks(
-        self, entries: Iterable[tuple[str, str, str, Any, Any]]
+        self, entries: Iterable[tuple[Any, ...]]
     ) -> None:
-        """Record several removed files in one transaction."""
+        """Record several removed files in one transaction.
+
+        Entries may be ``(path, title, artist, size, mtime)`` or include the
+        removed track's ID as a sixth item.
+        """
         now = time.time()
         with self._lock:
             try:
-                for path, title, artist, size, mtime in entries:
+                for entry in entries:
+                    values = tuple(entry)
+                    path, title, artist, size, mtime = values[:5]
+                    raw_track_id = values[5] if len(values) > 5 else None
+                    try:
+                        track_id = (
+                            int(raw_track_id)
+                            if raw_track_id is not None else None
+                        )
+                    except (TypeError, ValueError):
+                        track_id = None
                     norm = _norm(path)
                     if _PATH_NOCASE:
                         self._conn.execute(
@@ -949,16 +1130,18 @@ class Database:
                         )
                     self._conn.execute(
                         """INSERT INTO hidden_tracks
-                               (path, title, artist, size, mtime, hidden_at)
-                           VALUES (?, ?, ?, ?, ?, ?)
+                               (path, track_id, title, artist, size, mtime,
+                                hidden_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(path) DO UPDATE SET
+                               track_id=excluded.track_id,
                                title=excluded.title,
                                artist=excluded.artist,
                                size=excluded.size,
                                mtime=excluded.mtime,
                                hidden_at=excluded.hidden_at""",
-                        (norm, str(title or ""), str(artist or ""), size,
-                         mtime, now),
+                        (norm, track_id, str(title or ""),
+                         str(artist or ""), size, mtime, now),
                     )
                 self._conn.commit()
             except Exception:
@@ -996,6 +1179,26 @@ class Database:
         return {
             _normcase(r["path"]): (r["size"], r["mtime"]) for r in rows
         }
+
+    def hidden_track_ids_by_path(self) -> dict[str, int]:
+        """Map normalised hidden paths to the removed library track IDs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT path, track_id FROM hidden_tracks "
+                "WHERE track_id IS NOT NULL"
+            ).fetchall()
+        result: dict[str, int] = {}
+        for row in rows:
+            try:
+                track_id = int(row["track_id"])
+            except (TypeError, ValueError):
+                continue
+            result[_normcase(_norm(row["path"]))] = track_id
+        return result
+
+    def hidden_track_ids(self) -> set[int]:
+        """Return the library track IDs that are currently hidden."""
+        return set(self.hidden_track_ids_by_path().values())
 
     def unhide_tracks(self, paths: Iterable[str] | None = None) -> int:
         """Stop hiding *paths* (or every removed track when *paths* is None)."""
@@ -1062,8 +1265,12 @@ class Database:
                 " ON w.track_id = t.id"
             )
         source += f" LEFT JOIN album_splits s ON s.album = casefold({album})"
+        source += " LEFT JOIN album_group_tracks g ON g.track_id = t.id"
+        source += " LEFT JOIN album_groups ag ON ag.group_id = g.group_id"
         album_key = (
-            f"CASE WHEN s.mode='artist' THEN casefold({album})"
+            f"CASE WHEN g.group_id IS NOT NULL THEN casefold({album})"
+            f" || char(31) || 'group' || char(31) || g.group_id"
+            f" WHEN s.mode='artist' THEN casefold({album})"
             f" || char(31) || 'artist' || char(31) || casefold({artist})"
             f" WHEN s.mode='folder' THEN casefold({album})"
             f" || char(31) || 'folder' || char(31)"
@@ -1078,11 +1285,15 @@ class Database:
                        casefold_min(mw_dirname(t.path)) AS folder,
                        COUNT(*) AS track_count,
                        MAX({art_key}) AS art_key,
-                       {album_key} AS album_key
+                       {album_key} AS album_key,
+                       MAX(g.group_id) AS group_id,
+                       COALESCE(MAX(ag.label), '') AS group_label
                 FROM {source}
                 WHERE t.missing=0
                 GROUP BY {album_key}
-                ORDER BY {album_key}
+                ORDER BY casefold(MIN({album})),
+                         casefold(COALESCE(MAX(ag.label), '')),
+                         {album_key}
             """,
             "artists": f"""
                 SELECT MIN({artist}) AS name,
@@ -1275,14 +1486,272 @@ class Database:
                 self._conn.execute(
                     "DELETE FROM album_splits WHERE album=?", (key,)
                 )
+            self._conn.execute(
+                "DELETE FROM album_group_tracks WHERE group_id IN "
+                "(SELECT group_id FROM album_groups WHERE album_key=?)",
+                (key,),
+            )
+            self._conn.execute(
+                "DELETE FROM album_groups WHERE album_key=?", (key,)
+            )
             prefix = key + _ALBUM_KEY_SEP
             self._conn.execute(
                 "DELETE FROM album_covers "
                 "WHERE album_key=? OR substr(album_key, 1, ?)=?",
                 (key, len(prefix), prefix),
             )
+            self._conn.execute(
+                "DELETE FROM album_artists "
+                "WHERE album_key=? OR substr(album_key, 1, ?)=?",
+                (key, len(prefix), prefix),
+            )
             self._conn.commit()
-            self._bump_revision("albums", "album_splits")
+            self._bump_revision("albums", "album_splits", "album_groups")
+
+    def album_groups(self) -> dict[str, Any]:
+        """Return explicit same-name album groups and track assignments."""
+        with self._lock:
+            group_rows = self._conn.execute(
+                "SELECT group_id, album, album_key, label, created_at "
+                "FROM album_groups ORDER BY created_at, group_id"
+            ).fetchall()
+            track_rows = self._conn.execute(
+                "SELECT track_id, group_id FROM album_group_tracks"
+            ).fetchall()
+        groups = {
+            str(row["group_id"]): {
+                "group_id": str(row["group_id"]),
+                "album": str(row["album"] or ""),
+                "album_key": str(row["album_key"] or ""),
+                "label": str(row["label"] or ""),
+                "created_at": float(row["created_at"] or 0),
+            }
+            for row in group_rows
+        }
+        tracks = {
+            int(row["track_id"]): str(row["group_id"])
+            for row in track_rows
+            if str(row["group_id"]) in groups
+        }
+        return {"groups": groups, "tracks": tracks}
+
+    def set_album_group(self, album: str, label: str,
+                        track_ids: Iterable[int]) -> str | None:
+        """Move selected songs into their own explicitly named album row.
+
+        The songs keep the same album metadata, but receive a distinct album
+        identity so they appear as a separate sidebar row and filter target.
+        Existing group assignments for the selected tracks are replaced.
+        """
+        name = _group_text(album, _UNKNOWN_ALBUM)
+        key = name.casefold()
+        display = str(label or "").strip() or name
+        ids: list[int] = []
+        seen_ids: set[int] = set()
+        for value in track_ids:
+            try:
+                track_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if track_id not in seen_ids:
+                seen_ids.add(track_id)
+                ids.append(track_id)
+        if not ids:
+            return None
+        with self._lock:
+            existing: list[int] = []
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows = self._conn.execute(
+                    f"SELECT id FROM tracks WHERE id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                ).fetchall()
+                existing.extend(int(row["id"]) for row in rows)
+            if not existing:
+                return None
+            group_id = uuid.uuid4().hex
+            now = time.time()
+            self._conn.execute(
+                "INSERT INTO album_groups "
+                "(group_id, album, album_key, label, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (group_id, name, key, display, now),
+            )
+            self._conn.executemany(
+                "INSERT INTO album_group_tracks (track_id, group_id) "
+                "VALUES (?, ?) ON CONFLICT(track_id) DO UPDATE SET "
+                "group_id=excluded.group_id",
+                [(track_id, group_id) for track_id in existing],
+            )
+            self._prune_album_groups_locked()
+            self._conn.commit()
+            self._bump_revision("album_groups", "albums")
+        return group_id
+
+    def add_tracks_to_album_group(
+        self, group_id: str, track_ids: Iterable[int]
+    ) -> int:
+        """Assign existing library tracks to an explicit album group.
+
+        The group must already exist. Existing assignments on the selected
+        tracks are replaced. Returns the number of tracks assigned.
+        """
+        gid = str(group_id or "")
+        if not gid:
+            return 0
+        ids: list[int] = []
+        seen_ids: set[int] = set()
+        for value in track_ids:
+            try:
+                track_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if track_id not in seen_ids:
+                seen_ids.add(track_id)
+                ids.append(track_id)
+        if not ids:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM album_groups WHERE group_id=?", (gid,)
+            ).fetchone()
+            if row is None:
+                return 0
+            existing: list[int] = []
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows = self._conn.execute(
+                    f"SELECT id FROM tracks WHERE id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                ).fetchall()
+                existing.extend(int(item["id"]) for item in rows)
+            if not existing:
+                return 0
+            self._conn.executemany(
+                "INSERT INTO album_group_tracks (track_id, group_id) "
+                "VALUES (?, ?) ON CONFLICT(track_id) DO UPDATE SET "
+                "group_id=excluded.group_id",
+                [(track_id, gid) for track_id in existing],
+            )
+            self._prune_album_groups_locked()
+            self._conn.commit()
+            self._bump_revision("album_groups", "albums")
+        return len(existing)
+
+    def clear_album_group_assignments(self, track_ids: Iterable[int]) -> int:
+        """Remove explicit album grouping from tracks whose album changed.
+
+        Emptied groups and their covers are pruned. Returns the number of
+        track assignments removed.
+        """
+        ids: list[int] = []
+        seen_ids: set[int] = set()
+        for value in track_ids:
+            try:
+                track_id = int(value)
+            except (TypeError, ValueError):
+                continue
+            if track_id not in seen_ids:
+                seen_ids.add(track_id)
+                ids.append(track_id)
+        if not ids:
+            return 0
+        with self._lock:
+            removed = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                cur = self._conn.execute(
+                    f"DELETE FROM album_group_tracks WHERE track_id IN "
+                    f"({','.join('?' * len(chunk))})",
+                    chunk,
+                )
+                removed += int(cur.rowcount or 0)
+            pruned = self._prune_album_groups_locked()
+            self._conn.commit()
+            if removed or pruned:
+                self._bump_revision("album_groups", "albums")
+        return removed
+
+    def remove_album_group(self, group_id: str) -> None:
+        """Rejoin one explicit album group with the rest of its album name."""
+        gid = str(group_id or "")
+        if not gid:
+            return
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT album_key FROM album_groups WHERE group_id=?",
+                (gid,),
+            ).fetchone()
+            if row is None:
+                return
+            album_key = str(row["album_key"] or "")
+            self._conn.execute(
+                "DELETE FROM album_group_tracks WHERE group_id=?", (gid,)
+            )
+            self._conn.execute(
+                "DELETE FROM album_groups WHERE group_id=?", (gid,)
+            )
+            identity = (
+                f"{album_key}{_ALBUM_KEY_SEP}group{_ALBUM_KEY_SEP}{gid}"
+            )
+            self._conn.execute(
+                "DELETE FROM album_covers WHERE album_key=?", (identity,)
+            )
+            self._conn.execute(
+                "DELETE FROM album_artists WHERE album_key=?", (identity,)
+            )
+            self._conn.commit()
+            self._bump_revision("album_groups", "albums")
+
+    def album_artists(self) -> dict[str, dict[str, Any]]:
+        """Return custom album artist labels keyed by album identity."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT album_key, album, artist, updated_at "
+                "FROM album_artists"
+            ).fetchall()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            artist = str(row["artist"] or "").strip()
+            if not artist:
+                continue
+            key = str(row["album_key"] or "")
+            if not key:
+                continue
+            result[key] = {
+                "album_key": key,
+                "album": str(row["album"] or ""),
+                "artist": artist,
+                "updated_at": float(row["updated_at"] or 0),
+            }
+        return result
+
+    def set_album_artist(self, album_key: str, album: str,
+                         artist: str) -> None:
+        """Store or clear the custom album artist under one album row."""
+        key = str(album_key or "").strip()
+        if not key:
+            return
+        value = str(artist or "").strip()
+        with self._lock:
+            if value:
+                self._conn.execute(
+                    "INSERT INTO album_artists "
+                    "(album_key, album, artist, updated_at) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(album_key) DO UPDATE SET "
+                    "album=excluded.album, artist=excluded.artist, "
+                    "updated_at=excluded.updated_at",
+                    (key, str(album or ""), value, time.time()),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM album_artists WHERE album_key=?", (key,)
+                )
+            self._conn.commit()
+            self._bump_revision("albums")
 
     def album_covers(self) -> dict[str, dict[str, Any]]:
         """Return cover overrides keyed by album identity."""
@@ -1330,15 +1799,20 @@ class Database:
 
     def album_tracks_for_cover(self, album: str, album_key: str,
                                splits: dict[str, str] | None = None,
-                               overrides: dict[int, dict[str, Any]] | None = None
+                               overrides: dict[int, dict[str, Any]] | None = None,
+                               groups: dict[Any, Any] | None = None
                                ) -> list[dict[str, Any]]:
-        """Return tracks in one album row, including split identities.
+        """Return tracks in one album row, including split/group identities.
 
         When *overrides* is supplied (WAV sidecar metadata), tracks are grouped
         by their effective metadata just like the sidebar aggregates.
         """
         name = _group_text(album, _UNKNOWN_ALBUM)
         name_key = name.casefold()
+        group_map: dict[Any, Any] = {}
+        if isinstance(groups, dict):
+            nested = groups.get("tracks")
+            group_map = nested if isinstance(nested, dict) else groups
         with self._lock:
             rows = self._conn.execute(
                 """SELECT id, title, artist, album, path, art_key,
@@ -1383,8 +1857,12 @@ class Database:
                         track["album"] = override["album"]
                     if override.get("artist") is not None:
                         track["artist"] = override["artist"]
+            try:
+                group_id = group_map.get(int(track["id"]))
+            except (TypeError, ValueError, KeyError):
+                group_id = None
             if (album_identity_key(track.get("album"), track.get("artist"),
-                                   track.get("path"), splits)
+                                   track.get("path"), splits, group_id)
                     != album_key):
                 continue
             result.append(track)
@@ -2031,9 +2509,10 @@ class Database:
         """Factory reset: remove library, history, playlists, folders and settings."""
         with self._lock:
             for table in (
-                "playlist_tracks", "playlists", "plays", "tracks", "folders",
+                "playlist_tracks", "playlists", "plays",
+                "album_group_tracks", "album_groups", "tracks", "folders",
                 "favorites", "hidden_tracks",
-                "album_splits", "album_covers",
+                "album_artists", "album_splits", "album_covers",
                 "settings",
             ):
                 self._conn.execute(f"DELETE FROM {table}")
@@ -2049,7 +2528,7 @@ class Database:
             self._conn.commit()
             self._bump_revision(
                 "tracks", "folders", "playlists", "favorites",
-                "albums", "album_splits",
+                "albums", "album_splits", "album_groups",
             )
 
     def close(self) -> None:

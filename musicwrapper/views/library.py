@@ -913,17 +913,13 @@ class LibraryView(ttk.Frame):
 
     @staticmethod
     def _disc_group(track: dict[str, Any]) -> tuple[tuple[Any, ...], str]:
-        artist = str(track.get("artist") or "Unknown Artist").strip() or "Unknown Artist"
         album = str(track.get("album") or "Unknown Album").strip() or "Unknown Album"
         disc = _to_int(track.get("disc_number"), 0)
         album_key = album.casefold()
-        artist_key = artist.casefold()
-        if album_key == "unknown album":
-            base = (artist_key, album_key)
-            name = f"{artist} - Unknown Album"
-        else:
-            base = (album_key, artist_key)
-            name = album
+        # One album row can contain tracks by several artists (compilations,
+        # collaborations, unknown albums); keep their discs under one header.
+        base = (album_key,)
+        name = album
         if disc <= 0:
             return (("no-disc", *base), f"{name} · No disc number")
         return (("disc", *base, disc), f"{name} · Disc {disc}")
@@ -1312,6 +1308,36 @@ class LibraryView(ttk.Frame):
             return {}
         return getattr(app, "album_splits", None) or {}
 
+    def _album_group_tracks(self) -> dict[int, str]:
+        app = getattr(self, "app", None)
+        if app is None:
+            return {}
+        groups = getattr(app, "album_groups", None) or {}
+        tracks = groups.get("tracks", {}) if isinstance(groups, dict) else {}
+        return tracks if isinstance(tracks, dict) else {}
+
+    def _album_group_targets(self, album_name: str) -> list[dict[str, Any]]:
+        app = getattr(self, "app", None)
+        if app is None:
+            return []
+        groups = getattr(app, "album_groups", None) or {}
+        info = groups.get("groups", {}) if isinstance(groups, dict) else {}
+        if not isinstance(info, dict):
+            return []
+        key = str(album_name or "").strip().casefold()
+        targets = [
+            group for group in info.values()
+            if isinstance(group, dict)
+            and str(
+                group.get("album_key") or group.get("album") or ""
+            ).strip().casefold() == key
+        ]
+        targets.sort(key=lambda group: (
+            str(group.get("label") or "").casefold(),
+            str(group.get("group_id") or ""),
+        ))
+        return targets
+
     def _artist_filter(self) -> str | None:
         return getattr(self.app, "artist_filter", None)
 
@@ -1332,6 +1358,7 @@ class LibraryView(ttk.Frame):
         album = self._album_filter()
         album_identity = self._album_filter_key()
         album_splits = self._album_splits()
+        album_group_tracks = self._album_group_tracks()
         artist = self._artist_filter()
         genre = self._genre_filter()
         year = self._year_filter()
@@ -1380,9 +1407,13 @@ class LibraryView(ttk.Frame):
                     continue
             if album_key is not None or album_identity is not None:
                 if album_identity is not None:
+                    try:
+                        group_id = album_group_tracks.get(int(track["id"]))
+                    except (KeyError, TypeError, ValueError):
+                        group_id = None
                     track_key = album_identity_key(
                         track.get("album"), track.get("artist"),
-                        track.get("path"), album_splits,
+                        track.get("path"), album_splits, group_id,
                     )
                     if track_key != album_identity:
                         continue
@@ -2990,6 +3021,45 @@ class LibraryView(ttk.Frame):
             menu.add_separator()
             menu.add_command(label="Show in File Explorer",
                              command=lambda: self.app.reveal_path(track["path"]))
+        album_names = {
+            (str(item.get("album") or "").strip() or "Unknown Album").casefold()
+            for item in tracks
+        }
+        if len(album_names) == 1:
+            album_name = (
+                str(tracks[0].get("album") or "").strip() or "Unknown Album"
+            )
+            if album_name.casefold() == "unknown album":
+                album_name = "Unknown Album"
+            menu.add_separator()
+            menu.add_command(
+                label="Separate selected songs as album\u2026",
+                command=lambda items=list(tracks):
+                    self.app.separate_selected_album(items),
+            )
+            targets = self._album_group_targets(album_name)
+            if targets:
+                album_menu = tk.Menu(
+                    menu, tearoff=0, bg=theme.PANEL, fg=theme.TEXT,
+                    activebackground=theme.SELECT, activeforeground=theme.TEXT,
+                    bd=1, relief="solid", font=theme.font(9),
+                )
+                for group in targets:
+                    target_id = str(group.get("group_id") or "")
+                    if not target_id:
+                        continue
+                    label = str(group.get("label") or "").strip() or album_name
+                    album_menu.add_command(
+                        label=label,
+                        command=(
+                            lambda target=target_id, items=list(tracks):
+                            self.app.add_tracks_to_album_group(target, items)
+                        ),
+                    )
+                menu.add_cascade(
+                    label="Add selected songs to split album",
+                    menu=album_menu,
+                )
         menu.add_separator()
         if multiple:
             menu.add_command(
