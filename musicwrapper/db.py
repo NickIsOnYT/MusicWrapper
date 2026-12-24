@@ -136,6 +136,15 @@ CREATE TABLE IF NOT EXISTS track_lyrics (
 );
 CREATE INDEX IF NOT EXISTS idx_track_lyrics_path
     ON track_lyrics(track_path);
+
+CREATE TABLE IF NOT EXISTS track_notes (
+    track_id    INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+    track_path  TEXT NOT NULL DEFAULT '',
+    note_text   TEXT NOT NULL DEFAULT '',
+    updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_track_notes_path
+    ON track_notes(track_path);
 """
 
 
@@ -2560,6 +2569,58 @@ class Database:
                 "SELECT track_id FROM track_lyrics WHERE lines_json != '[]'"
             ).fetchall()
         return {int(row["track_id"]) for row in rows}
+
+    # ------------------------------------------------------------------ notes
+    def get_track_note(self, track_id: int | None = None,
+                       track_path: str | None = None) -> str:
+        """Return the saved note for a track by ID or normalized path."""
+        with self._lock:
+            row = None
+            if track_id is not None:
+                try:
+                    row = self._conn.execute(
+                        "SELECT note_text FROM track_notes WHERE track_id=?",
+                        (int(track_id),),
+                    ).fetchone()
+                except (TypeError, ValueError):
+                    row = None
+            if row is None and track_path:
+                norm = _norm(track_path)
+                row = self._conn.execute(
+                    "SELECT note_text FROM track_notes WHERE track_path=? LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row is None and _PATH_NOCASE:
+                    row = self._conn.execute(
+                        "SELECT note_text FROM track_notes WHERE track_path=? COLLATE NOCASE LIMIT 1",
+                        (norm,),
+                    ).fetchone()
+        return str(row["note_text"]) if row is not None else ""
+
+    def set_track_note(self, track_id: int, track_path: str,
+                       note_text: str) -> None:
+        """Persist a note for a track, or delete it when empty."""
+        norm = _norm(track_path) if track_path else ""
+        text = str(note_text or "")
+        now = time.time()
+        with self._lock:
+            if not text.strip():
+                self._conn.execute(
+                    "DELETE FROM track_notes WHERE track_id=?",
+                    (int(track_id),),
+                )
+            else:
+                self._conn.execute(
+                    """INSERT INTO track_notes (track_id, track_path, note_text, updated_at)
+                       VALUES (?, ?, ?, ?)
+                       ON CONFLICT(track_id) DO UPDATE SET
+                           track_path=excluded.track_path,
+                           note_text=excluded.note_text,
+                           updated_at=excluded.updated_at""",
+                    (int(track_id), norm, text, now),
+                )
+            self._conn.commit()
+            self._bump_revision("notes")
 
     # ------------------------------------------------------------------ data management
     def clear_wrapped_year(self, year: int) -> int:

@@ -21,7 +21,7 @@ from .log_window import LogWindow, log_bus
 from .player import PlaybackUnavailable, Player
 from .tray import TrayIcon
 from .ui_controls import Toast, install_entry_arrow_navigation
-from .ui_dialogs import ask_choice, ask_confirm, ask_string
+from .ui_dialogs import ask_choice, ask_confirm, ask_string, edit_text
 from .ui_menu import MenuBar
 from .ui_metadata import MetadataDialog
 from .views.library import LibraryView
@@ -162,6 +162,7 @@ class MusicWrapperApp:
         self._media_events: queue.Queue[str] = queue.Queue()
         self._media_listener: media_keys.MediaKeyListener | None = None
         self._media_poll_after: str | None = None
+        self._media_last: dict[str, float] = {}
         self._hidden_to_tray = False
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
@@ -979,6 +980,39 @@ class MusicWrapperApp:
             return
         self.edit_metadata(track)
 
+    def edit_track_notes(self, track: dict[str, Any]) -> None:
+        """Open the per-track notes window, loading any saved note."""
+        track_id = track.get("id")
+        title = str(track.get("title") or "Unknown")
+        artist = str(track.get("artist") or "Unknown Artist")
+        label = f"{title} - {artist}" if artist else title
+        try:
+            initial = self.db.get_track_note(
+                int(track_id) if track_id is not None else None,
+                str(track.get("path") or "") or None,
+            )
+        except Exception:
+            log.exception("Could not load notes for %s", track.get("path"))
+            initial = ""
+        result = edit_text(
+            self.root,
+            "Notes",
+            f"Notes for {label}",
+            initial=initial,
+            confirm_text="Save",
+        )
+        if result is None:
+            return
+        try:
+            if track_id is None:
+                raise ValueError("Track has no library ID")
+            self.db.set_track_note(
+                int(track_id), str(track.get("path") or ""), result
+            )
+        except Exception as exc:
+            log.exception("Could not save notes for %s", track.get("path"))
+            self.toast(f"Could not save notes: {exc}")
+
     def edit_metadata(self, track: dict[str, Any]) -> None:
         dialog = self.metadata_dialog
         if dialog is not None and dialog.winfo_exists():
@@ -1250,6 +1284,12 @@ class MusicWrapperApp:
         screen = self._screen()
         if screen is not None:
             screen.set_lyrics_visible(visible)
+
+    def set_lyrics_hide_info(self, enabled: bool) -> None:
+        self.db.set_setting("lyrics_hide_info", "1" if enabled else "0")
+        screen = self._screen()
+        if screen is not None:
+            screen.refresh_lyrics_controls()
 
     def visualizer_settings_changed(
         self, cfg: visualizer_config.VisualizerConfig | None = None
@@ -2699,6 +2739,7 @@ class MusicWrapperApp:
             "open_maximized", "taskbar_controls", "single_instance",
             "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
             "visualizer_enabled", "visualizer_visible",
+            "lyrics_enabled", "lyrics_visible", "lyrics_hide_info",
             "speed_controls_enabled", "playback_speed", "playback_pitch",
             "speed_pitch_controls_enabled",
             "wrapped_tracking_enabled",
@@ -3352,11 +3393,21 @@ class MusicWrapperApp:
                 self._activate_window()
 
     def _poll_media_events(self) -> None:
+        events: list[str] = []
         while True:
             try:
-                event = self._media_events.get_nowait()
+                events.append(self._media_events.get_nowait())
             except queue.Empty:
-                return
+                break
+        now = time.monotonic()
+        for event in events:
+            # Bluetooth headsets and some keyboards deliver a media press as
+            # two near-simultaneous hotkey messages; collapse repeats so a
+            # play/pause pair does not cancel itself out.
+            last = self._media_last.get(event)
+            if last is not None and now - last < 0.28:
+                continue
+            self._media_last[event] = now
             try:
                 if event == "toggle":
                     self._toggle_playback()

@@ -22,8 +22,14 @@ log = logging.getLogger(__name__)
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+WM_TIMER = 0x0113
 PM_NOREMOVE = 0x0000
 MOD_NOREPEAT = 0x4000
+
+# Thread-message timer used to retry hotkey registration.  Another program
+# can steal a media key at runtime; when it exits we want to grab it back.
+_RETRY_TIMER_ID = 0x4D57
+_RETRY_INTERVAL_MS = 2000
 
 _VK_MEDIA_NEXT_TRACK = 0xB0
 _VK_MEDIA_PREV_TRACK = 0xB1
@@ -86,10 +92,11 @@ class MediaKeyListener:
         self._ready.wait(1.2)
         with self._lock:
             running = self._thread is thread and thread.is_alive()
-            registered = self._registered
-        if not running or not registered:
+        if not running:
             self.stop()
             return False
+        # Registration may be incomplete (another app can hold the keys);
+        # the worker keeps retrying, so the listener stays useful.
         return True
 
     def stop(self) -> None:
@@ -138,14 +145,22 @@ class MediaKeyListener:
             self._thread_id = int(kernel32.GetCurrentThreadId())
             self._registered = tuple(registered.values())
         self._ready.set()
-        if not registered:
-            return
+
+        # Retry missing registrations on a timer so keys released by other
+        # programs are picked up again without restarting the listener.
+        try:
+            user32.SetTimer(None, _RETRY_TIMER_ID, _RETRY_INTERVAL_MS, None)
+        except Exception:
+            pass
 
         try:
             while not self._stop.is_set():
                 result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if result <= 0:
                     break
+                if msg.message == WM_TIMER and msg.wParam == _RETRY_TIMER_ID:
+                    self._retry_registrations(user32, registered)
+                    continue
                 if msg.message == WM_HOTKEY:
                     command = registered.get(int(msg.wParam))
                     if command is None:
@@ -155,6 +170,10 @@ class MediaKeyListener:
                     except Exception:
                         log.exception("Media-key handler failed")
         finally:
+            try:
+                user32.KillTimer(None, _RETRY_TIMER_ID)
+            except Exception:
+                pass
             for ident in registered:
                 try:
                     user32.UnregisterHotKey(None, ident)
@@ -162,6 +181,22 @@ class MediaKeyListener:
                     pass
             with self._lock:
                 self._registered = ()
+
+    def _retry_registrations(self, user32, registered: dict[int, str]) -> None:
+        """Re-attempt hotkeys that failed earlier or were released."""
+        changed = False
+        for ident, virtual_key, command in _COMMANDS:
+            if ident in registered:
+                continue
+            if user32.RegisterHotKey(None, ident, MOD_NOREPEAT, virtual_key):
+                registered[ident] = command
+                changed = True
+                log.info(
+                    "Registered the %s media key", _LABELS[command]
+                )
+        if changed:
+            with self._lock:
+                self._registered = tuple(registered.values())
 
     @staticmethod
     def _configure(user32, kernel32) -> None:
@@ -185,5 +220,11 @@ class MediaKeyListener:
             wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
         ]
         user32.PostThreadMessageW.restype = wintypes.BOOL
+        user32.SetTimer.argtypes = [
+            wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p,
+        ]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+        user32.KillTimer.restype = wintypes.BOOL
         kernel32.GetCurrentThreadId.restype = wintypes.DWORD
         kernel32.GetCurrentThreadId.argtypes = []

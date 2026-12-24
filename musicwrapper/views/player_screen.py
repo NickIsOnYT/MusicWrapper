@@ -46,6 +46,7 @@ class PlayerScreen(ttk.Frame):
         self._viz_visible = self._setting_flag("visualizer_visible", "0")
         self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
         self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
+        self._lyrics_hide_info = self._setting_flag("lyrics_hide_info", "0")
         self._lyrics_after: str | None = None
         self._lyrics_revision: Any = None
         self._current_track: dict[str, Any] | None = None
@@ -614,6 +615,7 @@ class PlayerScreen(ttk.Frame):
     def refresh_lyrics_controls(self) -> None:
         self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
         self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
+        self._lyrics_hide_info = self._setting_flag("lyrics_hide_info", "0")
         if not hasattr(self, "lyrics_toggle_button"):
             return
         if not self._lyrics_enabled:
@@ -639,25 +641,36 @@ class PlayerScreen(ttk.Frame):
             "Hide lyrics" if self._lyrics_visible else "Show lyrics"
         )
         if self._lyrics_visible:
-            self._top_row.grid_columnconfigure(0, weight=0)
-            self._top_row.grid_columnconfigure(1, weight=1)
-            self._track_info_frame.grid_configure(sticky="nw")
-            self.title_label.configure(wraplength=250)
-            self.artist_label.configure(wraplength=250)
-            self.album_label.configure(wraplength=250)
-            self.lyrics_display.grid(row=0, column=1, sticky="nsew", padx=(20, 0))
+            if self._lyrics_hide_info:
+                # Minimal mode: lyrics take over the whole details panel.
+                self._track_info_frame.grid_remove()
+                self._top_row.grid_columnconfigure(0, weight=1)
+                self._top_row.grid_columnconfigure(1, weight=0)
+                self.lyrics_display.grid(
+                    row=0, column=0, columnspan=2, sticky="nsew"
+                )
+            else:
+                self._track_info_frame.grid(row=0, column=0, sticky="nw")
+                self._top_row.grid_columnconfigure(0, weight=0)
+                self._top_row.grid_columnconfigure(1, weight=1)
+                self.title_label.configure(wraplength=250)
+                self.artist_label.configure(wraplength=250)
+                self.album_label.configure(wraplength=250)
+                self.lyrics_display.grid(
+                    row=0, column=1, sticky="nsew", padx=(20, 0)
+                )
             self._reload_current_lyrics(force=True)
             self.lyrics_display.update_position(self._position)
             if self._playing:
                 self._schedule_lyrics_poll()
         else:
             self.lyrics_display.grid_remove()
-            self._top_row.grid_columnconfigure(0, weight=1)
-            self._top_row.grid_columnconfigure(1, weight=0)
-            self._track_info_frame.grid_configure(sticky="n")
+            self._track_info_frame.grid(row=0, column=0, sticky="n")
             self.title_label.configure(wraplength=440)
             self.artist_label.configure(wraplength=440)
             self.album_label.configure(wraplength=440)
+            self._top_row.grid_columnconfigure(0, weight=1)
+            self._top_row.grid_columnconfigure(1, weight=0)
             self._stop_lyrics_poll()
 
     def _check_lyrics_revision(self) -> None:
@@ -1372,6 +1385,14 @@ class PlayerScreen(ttk.Frame):
         menu.add_command(label="Play now", command=self._play_selected)
         menu.add_separator()
         menu.add_command(label="Show in library", command=self._show_in_library)
+        index = self._selected_index()
+        player = self._player()
+        if index is not None and player is not None and index < len(player.queue):
+            queued = player.queue[index]
+            menu.add_command(
+                label="Notes\u2026",
+                command=lambda: self.app.edit_track_notes(queued),
+            )
         menu.add_command(label="Remove from queue",
                          command=self._remove_selected)
         try:

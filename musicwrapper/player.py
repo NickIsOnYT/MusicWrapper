@@ -333,35 +333,52 @@ class Player:
         if self.playing:
             self.tick()
             try:
-                self.media_player.set_pause(1)
+                vlc_state = self.media_player.get_state()
             except Exception:
+                vlc_state = None
+            if vlc_state == self.vlc.State.Paused:
+                # The backend is already paused (e.g. an external pause or a
+                # missed state sync); resume instead of pausing again.
+                self.playing = False
+            else:
                 try:
-                    self.media_player.pause()
+                    self.media_player.set_pause(1)
                 except Exception:
-                    pass
-            self.playing = False
-            self._persist()
-            self.on_state_changed(False)
-            return True
+                    try:
+                        self.media_player.pause()
+                    except Exception:
+                        pass
+                self.playing = False
+                self._persist()
+                self.on_state_changed(False)
+                return True
         if not self._session_active:
             return self._start(self.current)
         try:
             state = self.media_player.get_state()
             if state == self.vlc.State.Paused:
-                self.media_player.set_pause(0)
-                # Some VLC backends update the paused state asynchronously;
-                # retry briefly before falling back to restarting the track.
-                for _ in range(5):
+                # Some VLC backends ignore set_pause(0) for a moment (or
+                # entirely after a Bluetooth device switch); retry with both
+                # unpause calls before falling back to restarting the track.
+                for _ in range(10):
+                    try:
+                        self.media_player.set_pause(0)
+                    except Exception:
+                        pass
+                    try:
+                        self.media_player.play()
+                    except Exception:
+                        pass
+                    time.sleep(0.02)
                     if self.media_player.get_state() != self.vlc.State.Paused:
                         break
-                    time.sleep(0.01)
-                    self.media_player.set_pause(0)
-            elif state in (self.vlc.State.Ended, self.vlc.State.Error):
+            elif state in (self.vlc.State.Ended, self.vlc.State.Error,
+                           self.vlc.State.Stopped):
                 return self._start(self.current)
             else:
                 self.media_player.play()
             state = self.media_player.get_state()
-            if state == self.vlc.State.Paused:
+            if state in (self.vlc.State.Paused, self.vlc.State.Stopped):
                 # Keep the song position if the backend refuses to unpause.
                 position, _length = self.get_position()
                 resumed = self._start(self.current)

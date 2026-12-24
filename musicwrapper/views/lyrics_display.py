@@ -34,6 +34,7 @@ class LyricsDisplay(ttk.Frame):
         self._last_height = 0
         self._base_active_pt = 17
         self._base_muted_pt = 12
+        self._configured_tags: set[str] = set()
 
         self.grid_rowconfigure(0, weight=1)
         self.grid_columnconfigure(0, weight=1)
@@ -48,7 +49,7 @@ class LyricsDisplay(ttk.Frame):
             wrap="word",
             cursor="arrow",
             padx=12,
-            pady=18,
+            pady=0,
             state="disabled",
             takefocus=False,
             exportselection=False,
@@ -103,6 +104,7 @@ class LyricsDisplay(ttk.Frame):
         active_pt, muted_pt = self._scaled_sizes()
         self._base_active_pt = active_pt
         self._base_muted_pt = muted_pt
+        self._configured_tags.clear()
 
         self.text.tag_configure(
             "empty",
@@ -116,48 +118,58 @@ class LyricsDisplay(ttk.Frame):
             justify="center",
         )
 
-        for state_name, base_pt, fg, display, sp1, sp3 in (
-            ("muted", muted_pt, theme.MUTED, False, 6, 6),
-            ("active", active_pt, theme.TEXT, True, 12, 12),
-        ):
-            family = theme.DISPLAY if display else theme.FAMILY
-            self.text.tag_configure(
-                state_name,
-                foreground=fg,
-                font=theme.font(base_pt, "normal", display=display),
-                justify="center",
-                spacing1=sp1,
-                spacing3=sp3,
-            )
-            self.text.tag_configure(
-                f"{state_name}_accent",
-                foreground=theme.ACCENT,
-            )
-            for size_key, pt in (
-                ("", base_pt),
-                ("_small", max(8, int(round(base_pt * 0.72)))),
-            ):
-                if size_key:
-                    self.text.tag_configure(
-                        f"{state_name}{size_key}",
-                        foreground=fg,
-                        font=theme.font(pt, "normal", display=display),
-                    )
-                self.text.tag_configure(
-                    f"{state_name}{size_key}_bold",
-                    foreground=fg,
-                    font=theme.font(pt, "bold", display=display),
-                )
-                self.text.tag_configure(
-                    f"{state_name}{size_key}_italic",
-                    foreground=fg,
-                    font=theme.font(pt, "italic", display=display),
-                )
-                self.text.tag_configure(
-                    f"{state_name}{size_key}_bold_italic",
-                    foreground=fg,
-                    font=(family, max(8, pt), "bold", "italic"),
-                )
+    def _chunk_pt(self, styles: frozenset[str], base_pt: int) -> int:
+        """Resolve the font size in points for one styled text chunk."""
+        for style in styles:
+            if style.startswith("fs") and style[2:].isdigit():
+                percent = int(style[2:])
+                return max(8, min(64, int(round(base_pt * percent / 100))))
+        if "large" in styles:
+            return max(8, int(round(base_pt * 1.4)))
+        if "small" in styles:
+            return max(8, int(round(base_pt * 0.72)))
+        return base_pt
+
+    def _ensure_tag(self, name: str, *, state: str, align: str, pt: int,
+                    style: str, accent: bool) -> None:
+        """Create a text tag on demand for one style combination."""
+        if name in self._configured_tags:
+            return
+        self._configured_tags.add(name)
+        display = state == "active"
+        family = theme.DISPLAY if display else theme.FAMILY
+        fg = theme.ACCENT if accent else (
+            theme.TEXT if display else theme.MUTED
+        )
+        if style == "b":
+            font = theme.font(pt, "bold", display=display)
+        elif style == "i":
+            font = theme.font(pt, "italic", display=display)
+        elif style == "bi":
+            font = (family, max(8, pt), "bold", "italic")
+        else:
+            font = theme.font(pt, "normal", display=display)
+        spacing = (12, 12) if display else (6, 6)
+        self.text.tag_configure(
+            name,
+            foreground=fg,
+            font=font,
+            justify=align,
+            spacing1=spacing[0],
+            spacing3=spacing[1],
+        )
+
+    def _chunk_tag(self, state: str, align: str, styles: frozenset[str],
+                   base_pt: int) -> str:
+        pt = self._chunk_pt(styles, base_pt)
+        bold = "bold" in styles
+        italic = "italic" in styles
+        style = "bi" if bold and italic else "b" if bold else "i" if italic else "n"
+        accent = "accent" in styles
+        name = f"lyr_{state}_{align[0]}_{pt}_{style}{'_acc' if accent else ''}"
+        self._ensure_tag(name, state=state, align=align, pt=pt,
+                         style=style, accent=accent)
+        return name
 
     def _render(self) -> None:
         self._line_ranges.clear()
@@ -175,7 +187,10 @@ class LyricsDisplay(ttk.Frame):
         for idx, line in enumerate(self._lines):
             start = self.text.index("end-1c")
             is_active = idx == self._active_index
-            base_tag = "active" if is_active else "muted"
+            state = "active" if is_active else "muted"
+            base_pt = self._base_active_pt if is_active else self._base_muted_pt
+            align = lyrics.line_alignment(line.text)
+            base_tag = self._chunk_tag(state, align, frozenset(), base_pt)
             rows = lyrics.parse_lyric_segments(line.text)
             if not any(rows):
                 self.text.insert("end", "♪", (base_tag,))
@@ -187,19 +202,8 @@ class LyricsDisplay(ttk.Frame):
                         self.text.insert("end", " ", (base_tag,))
                         continue
                     for chunk, styles in row:
-                        tags = [base_tag]
-                        size_key = "_small" if "small" in styles else ""
-                        if "bold" in styles and "italic" in styles:
-                            tags.append(f"{base_tag}{size_key}_bold_italic")
-                        elif "bold" in styles:
-                            tags.append(f"{base_tag}{size_key}_bold")
-                        elif "italic" in styles:
-                            tags.append(f"{base_tag}{size_key}_italic")
-                        elif size_key:
-                            tags.append(f"{base_tag}{size_key}")
-                        if "accent" in styles:
-                            tags.append(f"{base_tag}_accent")
-                        self.text.insert("end", chunk, tuple(tags))
+                        tags = (self._chunk_tag(state, align, styles, base_pt),)
+                        self.text.insert("end", chunk, tags)
             self.text.insert("end", "\n", (base_tag,))
             end = self.text.index("end-1c")
             self._line_ranges.append((start, end))
@@ -293,8 +297,10 @@ class LyricsDisplay(ttk.Frame):
 
     def _apply_resize(self) -> None:
         self._resize_after = None
+        # Font sizes are derived from the widget size, so tags must be
+        # rebuilt and the text re-rendered on resize.
         self._configure_tags()
-        self._scroll_to_active(animate=False)
+        self._render()
 
     def _on_click(self, event: tk.Event) -> None:
         if self._on_seek_ms is None or not self._line_ranges:

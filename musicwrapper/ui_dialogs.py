@@ -139,6 +139,145 @@ def ask_string(parent: tk.Misc, title: str, message: str,
     return dialog.result
 
 
+class _TextDialog(tk.Toplevel):
+    """A modal multi-line text editor used for per-track notes."""
+
+    def __init__(self, master: tk.Misc, title: str, message: str,
+                 initial: str = "", confirm_text: str = "Save"):
+        super().__init__(master)
+        self.result: str | None = None
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=theme.BG)
+        self.minsize(420, 280)
+        try:
+            self.transient(master.winfo_toplevel())
+        except tk.TclError:
+            pass
+        self._apply_icon()
+        self._build(message, initial, confirm_text)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.bind("<Control-s>", lambda _event: self._accept())
+
+        self.update_idletasks()
+        self._center(master)
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+            win_theme.apply_window(self)
+        except tk.TclError:
+            pass
+        self.after(120, self._apply_native_theme)
+        self.text.focus_set()
+        try:
+            self.text.mark_set("insert", "1.0")
+            self.text.see("insert")
+        except tk.TclError:
+            pass
+
+    def _apply_icon(self) -> None:
+        if config.LOGO_ICO.exists():
+            try:
+                self.iconbitmap(default=str(config.LOGO_ICO))
+            except tk.TclError:
+                pass
+
+    def _apply_native_theme(self) -> None:
+        try:
+            if self.winfo_exists():
+                win_theme.apply_window(self)
+        except Exception:
+            pass
+
+    def _build(self, message: str, initial: str, confirm_text: str) -> None:
+        card = ttk.Frame(self, style="Outlined.TFrame", padding=16)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        card.grid_rowconfigure(1, weight=1)
+        card.grid_columnconfigure(0, weight=1)
+
+        ttk.Label(card, text=message, style="Card.TLabel",
+                  wraplength=520, justify="left").grid(
+            row=0, column=0, sticky="w", pady=(0, 10)
+        )
+        frame = ttk.Frame(card, style="Card.TFrame")
+        frame.grid(row=1, column=0, sticky="nsew")
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+        self.text = tk.Text(
+            frame, wrap="word", bd=0, highlightthickness=1,
+            highlightbackground=theme.BORDER, highlightcolor=theme.ACCENT,
+            bg=theme.PANEL, fg=theme.TEXT,
+            insertbackground=theme.TEXT,
+            font=theme.font(10), padx=10, pady=8,
+        )
+        self.text.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical",
+                                  command=self.text.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.text.configure(yscrollcommand=scrollbar.set)
+        if initial:
+            self.text.insert("1.0", initial)
+
+        buttons = ttk.Frame(card, style="Card.TFrame")
+        buttons.grid(row=2, column=0, sticky="e", pady=(12, 0))
+        RoundButton(
+            buttons, text="Cancel", command=self._cancel, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(0, 8))
+        RoundButton(
+            buttons, text=confirm_text, command=self._accept, kind="accent",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left")
+
+    def _center(self, master: tk.Misc) -> None:
+        parent = master.winfo_toplevel()
+        width = min(560, max(440, int(self.winfo_reqwidth())))
+        height = min(460, max(320, int(self.winfo_reqheight())))
+        try:
+            x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+            y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        except tk.TclError:
+            x = (self.winfo_screenwidth() - width) // 2
+            y = (self.winfo_screenheight() - height) // 2
+        x = max(8, min(x, self.winfo_screenwidth() - width - 8))
+        y = max(8, min(y, self.winfo_screenheight() - height - 8))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def _accept(self) -> None:
+        try:
+            self.result = self.text.get("1.0", "end-1c")
+        except tk.TclError:
+            self.result = ""
+        self._close()
+
+    def _cancel(self) -> None:
+        self.result = None
+        self._close()
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+def edit_text(parent: tk.Misc, title: str, message: str,
+              initial: str = "", confirm_text: str = "Save") -> str | None:
+    """Edit multi-line text. Returns the new text, or None when cancelled."""
+    dialog = _TextDialog(parent, title, message, initial, confirm_text)
+    try:
+        parent.wait_window(dialog)
+    except tk.TclError:
+        return dialog.result
+    return dialog.result
+
+
 class _ChoiceDialog(tk.Toplevel):
     """A modal single-selection list used for small pickers."""
 

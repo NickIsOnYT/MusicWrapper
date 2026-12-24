@@ -106,6 +106,9 @@ class SettingsView(ttk.Frame):
         self.lyrics_enabled = tk.BooleanVar(
             value=self._lyrics_enabled()
         )
+        self.lyrics_hide_info = tk.BooleanVar(
+            value=self._lyrics_hide_info()
+        )
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
         )
@@ -669,6 +672,17 @@ class SettingsView(ttk.Frame):
             text="Use the fullscreen player's top-right button to show or hide them.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(
+            lyrics_card,
+            text="Hide cover art and song info when lyrics are shown",
+            variable=self.lyrics_hide_info, style="Settings.TCheckbutton",
+            command=self._toggle_lyrics_hide_info,
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            lyrics_card,
+            text="Useful on smaller screens: the lyrics take over the whole panel.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
 
         visualizer = self._card(tab, "Visualizer")
         ttk.Checkbutton(
@@ -1176,6 +1190,17 @@ class SettingsView(ttk.Frame):
 
     def _toggle_lyrics(self) -> None:
         self.app.set_lyrics_enabled(bool(self.lyrics_enabled.get()))
+
+    def _lyrics_hide_info(self) -> bool:
+        try:
+            return (
+                self.app.db.get_setting("lyrics_hide_info", "0") or "0"
+            ) == "1"
+        except Exception:
+            return False
+
+    def _toggle_lyrics_hide_info(self) -> None:
+        self.app.set_lyrics_hide_info(bool(self.lyrics_hide_info.get()))
 
     def _speed_controls_enabled(self) -> bool:
         try:

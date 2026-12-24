@@ -3015,6 +3015,10 @@ class LibraryView(ttk.Frame):
             self._add_playlist_menu(menu, self._visible, bulk=True)
         if not multiple:
             menu.add_command(
+                label="Notes\u2026",
+                command=lambda: self.app.edit_track_notes(track),
+            )
+            menu.add_command(
                 label="Edit metadata\u2026",
                 command=lambda: self.app.edit_metadata(track),
             )

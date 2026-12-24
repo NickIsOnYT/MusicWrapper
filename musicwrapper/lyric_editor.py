@@ -283,6 +283,9 @@ class _LyricRow:
         )
         self.text_entry.grid(row=0, column=1, padx=(0, 8), pady=6, sticky="ew")
         self.text_var.trace_add("write", lambda *_a: self.editor._on_text_changed())
+        self.text_entry.bind(
+            "<FocusIn>", lambda _e, r=self: editor._set_tag_row(r)
+        )
 
         actions = tk.Frame(self.frame, bg=theme.PANEL, bd=0)
         actions.grid(row=0, column=2, padx=(0, 8), pady=4, sticky="e")
@@ -323,6 +326,20 @@ class _LyricRow:
 
 class LyricEditorApp:
     """Standalone Lyric Editor window for MusicWrapper."""
+
+    # (button label, opening tag, closing tag or "") for the tag helper bar
+    _TAG_INSERTS: tuple[tuple[str, str, str], ...] = (
+        ("[L]", "[L]", ""),
+        ("B", "[B]", "[/B]"),
+        ("I", "[I]", "[/I]"),
+        ("M", "[M]", "[/M]"),
+        ("S", "[S]", "[/S]"),
+        ("H", "[H]", "[/H]"),
+        ("Size", "[FS=120]", "[/FS]"),
+        ("Left", "[AL]", ""),
+        ("Center", "[AC]", ""),
+        ("Right", "[AR]", ""),
+    )
 
     def __init__(self) -> None:
         self.db = Database()
@@ -391,6 +408,7 @@ class LyricEditorApp:
         self._sort_asc = True
         self._current_track: dict[str, Any] | None = None
         self._rows: list[_LyricRow] = []
+        self._tag_row: _LyricRow | None = None
         self._dirty = False
         self._last_play_pos_ms = 0
         self._position_ms = 0
@@ -512,7 +530,7 @@ class LyricEditorApp:
         )
         return [
             ("Preview lyrics window", self.open_preview, "Ctrl+P"),
-            ("Tag reference ([L], [B], [I], [M], [S])", self._show_tag_help, ""),
+            ("Tag reference", self._show_tag_help, ""),
             None,
             (toggle_label, self._toggle_theme_mode, ""),
         ]
@@ -1004,7 +1022,7 @@ class LyricEditorApp:
     def _build_editor_view(self) -> None:
         frame = ttk.Frame(self.stage, style="TFrame", padding=(18, 12, 18, 14))
         self.editor_frame = frame
-        frame.grid_rowconfigure(1, weight=1)
+        frame.grid_rowconfigure(2, weight=1)
         frame.grid_columnconfigure(0, weight=1)
 
         # Top header: Song Title - Artist + action buttons
@@ -1036,9 +1054,23 @@ class LyricEditorApp:
             command=self._back_to_list, kind="normal", surface=theme.BG, radius=8,
         ).pack(side="left")
 
+        # Tag helper buttons: insert a tag at the cursor of the focused row
+        tag_bar = ttk.Frame(frame, style="TFrame")
+        tag_bar.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        ttk.Label(tag_bar, text="Tags:", style="Muted.TLabel").pack(
+            side="left", padx=(0, 6)
+        )
+        for label, open_tag, close_tag in self._TAG_INSERTS:
+            RoundButton(
+                tag_bar, text=label,
+                command=lambda o=open_tag, c=close_tag: self._insert_tag(o, c),
+                kind="normal", surface=theme.BG, radius=6,
+                pad_x=6, pad_y=3, font=theme.font(8),
+            ).pack(side="left", padx=(0, 4))
+
         # Main lyric rows area with both vertical and horizontal scrollbars
         rows_card = ttk.Frame(frame, style="Outlined.TFrame", padding=6)
-        rows_card.grid(row=1, column=0, sticky="nsew", pady=(0, 12))
+        rows_card.grid(row=2, column=0, sticky="nsew", pady=(0, 12))
         rows_card.grid_rowconfigure(0, weight=1)
         rows_card.grid_columnconfigure(0, weight=1)
 
@@ -1063,7 +1095,7 @@ class LyricEditorApp:
 
         # Bottom transport & timeline card (matches c2.png)
         transport = ttk.Frame(frame, style="Outlined.TFrame", padding=(16, 12))
-        transport.grid(row=2, column=0, sticky="ew")
+        transport.grid(row=3, column=0, sticky="ew")
         transport.grid_columnconfigure(0, weight=1, uniform="ed_tr")
         transport.grid_columnconfigure(1, weight=1, uniform="ed_tr")
         transport.grid_columnconfigure(2, weight=1, uniform="ed_tr")
@@ -1626,6 +1658,57 @@ class LyricEditorApp:
         if self._current_track is not None:
             title = f"{self._current_track.get('title') or ''} - {self._current_track.get('artist') or ''}"
         self._preview_win.update_state(title, self._collect_lines(), self._position_ms)
+
+    def _set_tag_row(self, row: _LyricRow) -> None:
+        self._tag_row = row
+
+    def _insert_tag(self, open_tag: str, close_tag: str = "") -> None:
+        """Insert a lyric tag at the cursor (or around the selection) of the
+        lyric row that most recently had keyboard focus."""
+        row = self._tag_row
+        if row is not None:
+            try:
+                if not row.frame.winfo_exists():
+                    row = None
+            except tk.TclError:
+                row = None
+        if row is None and self._rows:
+            row = self._rows[0]
+        if row is None or self._view_mode != "editor":
+            self.toast_widget.show("Click a lyric line first.")
+            return
+        entry = row.text_entry
+        text = entry.get()
+        try:
+            if entry.selection_present():
+                sel_first = int(entry.index("sel.first"))
+                sel_last = int(entry.index("sel.last"))
+            else:
+                sel_first = sel_last = int(entry.index("insert"))
+        except (tk.TclError, ValueError):
+            sel_first = sel_last = len(text)
+        sel_first = max(0, min(sel_first, len(text)))
+        sel_last = max(sel_first, min(sel_last, len(text)))
+        if close_tag and sel_first != sel_last:
+            new_text = (
+                text[:sel_first] + open_tag + text[sel_first:sel_last]
+                + close_tag + text[sel_last:]
+            )
+            cursor = (sel_first + len(open_tag)
+                      + (sel_last - sel_first) + len(close_tag))
+        elif close_tag:
+            new_text = text[:sel_first] + open_tag + close_tag + text[sel_first:]
+            cursor = sel_first + len(open_tag)
+        else:
+            new_text = text[:sel_first] + open_tag + text[sel_first:]
+            cursor = sel_first + len(open_tag)
+        row.text_var.set(new_text)
+        try:
+            entry.icursor(cursor)
+            entry.select_clear()
+            entry.focus_set()
+        except tk.TclError:
+            pass
 
     def _show_tag_help(self) -> None:
         lines = [f"{tag}  \u2014  {desc}" for tag, desc in lyrics.TAG_HELP]

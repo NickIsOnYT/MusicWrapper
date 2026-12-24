@@ -16,19 +16,33 @@ class LyricLine:
 
 
 # Supported inline tags (case-insensitive):
-#   [L]        Line break (moves following text down a row)
-#   [B]...[/B] Bold text
-#   [I]...[/I] Italic text
-#   [M]...[/M] Highlighted / accent-coloured text
+#   [L]              Line break (moves following text down a row)
+#   [B]...[/B]       Bold text
+#   [I]...[/I]       Italic text
+#   [M]...[/M]       Highlighted / accent-coloured text
+#   [S]...[/S]       Small text
+#   [H]...[/H]       Large text
+#   [FS=NN]...[/FS]  Custom font size (NN percent of the line size)
+#   [AL] [AR] [AC]   Align the whole lyric line left / right / center
 TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[L]", "Line break: moves the text after it down to a new row."),
     ("[B]...[/B]", "Bold: renders text in bold."),
     ("[I]...[/I]", "Italic: renders text in italics."),
     ("[M]...[/M]", "Highlight: renders text in the active accent colour."),
     ("[S]...[/S]", "Small: renders text in a smaller font size."),
+    ("[H]...[/H]", "Large: renders text in a bigger font size."),
+    ("[FS=NN]...[/FS]", "Font size: renders text at NN percent of the line size."),
+    ("[AL]", "Align left: aligns the whole lyric line to the left."),
+    ("[AR]", "Align right: aligns the whole lyric line to the right."),
+    ("[AC]", "Align center: aligns the whole lyric line to the center."),
 )
 
-_TAG_TOKEN_RE = re.compile(r"(\[/?(?:L|B|I|M|S)\])", re.IGNORECASE)
+_TAG_TOKEN_RE = re.compile(
+    r"(\[/?(?:L|B|I|M|S|H|AL|AR|AC)\]|\[FS=\d+\]|\[/FS\])",
+    re.IGNORECASE,
+)
+_LINE_ALIGN_RE = re.compile(r"\[/?(AL|AR|AC)\]", re.IGNORECASE)
+_ALIGN_VALUES = {"AL": "left", "AR": "right", "AC": "center"}
 _LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
@@ -110,45 +124,74 @@ def format_timestamp_ms(ms: int, *, dot_minutes: bool = False) -> str:
 
 
 def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
-    """Parse lyric text with ``[L]``, ``[B]``, ``[I]``, ``[M]`` tags.
+    """Parse lyric text with ``[L]``, ``[B]``, ``[I]``, ``[M]``, ``[S]``,
+    ``[H]``, ``[FS=NN]`` and ``[AL]``/``[AR]``/``[AC]`` tags.
 
     Returns a list of visual rows; each row is a list of ``(text, styles)``
     tuples where ``styles`` is a ``frozenset`` containing any of
-    ``{"bold", "italic", "accent"}``.
+    ``{"bold", "italic", "accent", "small", "large"}`` plus an optional
+    ``"fs<percent>"`` entry for a custom font size.  Alignment tags are
+    consumed here; use :func:`line_alignment` to read them per line.
     """
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows: list[list[tuple[str, frozenset[str]]]] = [[]]
     active_styles: set[str] = set()
-    tag_map = {"B": "bold", "I": "italic", "M": "accent", "S": "small"}
+    tag_map = {"B": "bold", "I": "italic", "M": "accent",
+               "S": "small", "H": "large"}
+    current_fs: int | None = None
 
     def push_text(chunk: str) -> None:
         if not chunk:
             return
+        extra = {f"fs{current_fs}"} if current_fs is not None else set()
         for idx, part in enumerate(chunk.split("\n")):
             if idx > 0:
                 rows.append([])
             if part:
-                rows[-1].append((part, frozenset(active_styles)))
+                rows[-1].append((part, frozenset(active_styles | extra)))
 
     pos = 0
     for match in _TAG_TOKEN_RE.finditer(raw):
         if match.start() > pos:
             push_text(raw[pos:match.start()])
         token = match.group(1).upper()
+        body = token[1:-1]
         if token == "[L]":
             rows.append([])
-        elif token.startswith("[/"):
-            style = tag_map.get(token[2:-1])
+        elif body.startswith("FS="):
+            try:
+                current_fs = max(10, min(500, int(body[3:])))
+            except ValueError:
+                current_fs = None
+        elif body == "/FS":
+            current_fs = None
+        elif body.lstrip("/") in _ALIGN_VALUES:
+            # Alignment applies to the whole lyric line; see line_alignment().
+            pass
+        elif body.startswith("/"):
+            style = tag_map.get(body[1:])
             if style:
                 active_styles.discard(style)
         else:
-            style = tag_map.get(token[1:-1])
+            style = tag_map.get(body)
             if style:
                 active_styles.add(style)
         pos = match.end()
     if pos < len(raw):
         push_text(raw[pos:])
     return rows
+
+
+def line_alignment(text: str) -> str:
+    """Return ``"left"``, ``"right"`` or ``"center"`` for a lyric line.
+
+    Determined by the last ``[AL]``, ``[AR]`` or ``[AC]`` tag in *text*;
+    defaults to ``"center"``.
+    """
+    align = "center"
+    for match in _LINE_ALIGN_RE.finditer(str(text or "")):
+        align = _ALIGN_VALUES[match.group(1).upper()]
+    return align
 
 
 def plain_text_from_tags(text: str) -> str:
