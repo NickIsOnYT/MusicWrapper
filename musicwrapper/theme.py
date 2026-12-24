@@ -338,6 +338,19 @@ def font_choice_for_label(label: str) -> str | None:
     return None
 
 
+def font_family_choices() -> tuple[str, ...]:
+    """Font families that can be referenced by name (e.g. in lyric tags)."""
+    names = [ORIGINAL_FAMILY, ORIGINAL_DISPLAY, *_BUILTIN_FONTS.values()]
+    names.extend(family for _label, family, _source in EXTRA_FONT_OPTIONS)
+    seen: set[str] = set()
+    choices: list[str] = []
+    for name in names:
+        if name and name not in seen:
+            seen.add(name)
+            choices.append(name)
+    return tuple(choices)
+
+
 def extra_font_for_label(label: str) -> tuple[str, str] | None:
     for option_label, family, source in EXTRA_FONT_OPTIONS:
         if option_label == label:

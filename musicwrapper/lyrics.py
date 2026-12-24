@@ -23,6 +23,7 @@ class LyricLine:
 #   [S]...[/S]       Small text
 #   [H]...[/H]       Large text
 #   [FS=NN]...[/FS]  Custom font size (NN percent of the line size)
+#   [FF=Name]...[/FF] Custom font family (any installed or imported font)
 #   [AL] [AR] [AC]   Align the whole lyric line left / right / center
 TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[L]", "Line break: moves the text after it down to a new row."),
@@ -32,13 +33,14 @@ TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[S]...[/S]", "Small: renders text in a smaller font size."),
     ("[H]...[/H]", "Large: renders text in a bigger font size."),
     ("[FS=NN]...[/FS]", "Font size: renders text at NN percent of the line size."),
+    ("[FF=Name]...[/FF]", "Font: renders text in the named font family."),
     ("[AL]", "Align left: aligns the whole lyric line to the left."),
     ("[AR]", "Align right: aligns the whole lyric line to the right."),
     ("[AC]", "Align center: aligns the whole lyric line to the center."),
 )
 
 _TAG_TOKEN_RE = re.compile(
-    r"(\[/?(?:L|B|I|M|S|H|AL|AR|AC)\]|\[FS=\d+\]|\[/FS\])",
+    r"(\[/?(?:L|B|I|M|S|H|AL|AR|AC)\]|\[FS=\d+\]|\[/FS\]|\[FF=[^\]\r\n]+\]|\[/FF\])",
     re.IGNORECASE,
 )
 _LINE_ALIGN_RE = re.compile(r"\[/?(AL|AR|AC)\]", re.IGNORECASE)
@@ -129,9 +131,10 @@ def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
 
     Returns a list of visual rows; each row is a list of ``(text, styles)``
     tuples where ``styles`` is a ``frozenset`` containing any of
-    ``{"bold", "italic", "accent", "small", "large"}`` plus an optional
-    ``"fs<percent>"`` entry for a custom font size.  Alignment tags are
-    consumed here; use :func:`line_alignment` to read them per line.
+    ``{"bold", "italic", "accent", "small", "large"}`` plus optional
+    ``"fs<percent>"`` (custom font size) and ``"ff:<family>"`` (custom font
+    family) entries.  Alignment tags are consumed here; use
+    :func:`line_alignment` to read them per line.
     """
     raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
     rows: list[list[tuple[str, frozenset[str]]]] = [[]]
@@ -139,11 +142,16 @@ def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
     tag_map = {"B": "bold", "I": "italic", "M": "accent",
                "S": "small", "H": "large"}
     current_fs: int | None = None
+    current_family: str | None = None
 
     def push_text(chunk: str) -> None:
         if not chunk:
             return
-        extra = {f"fs{current_fs}"} if current_fs is not None else set()
+        extra = set()
+        if current_fs is not None:
+            extra.add(f"fs{current_fs}")
+        if current_family:
+            extra.add(f"ff:{current_family}")
         for idx, part in enumerate(chunk.split("\n")):
             if idx > 0:
                 rows.append([])
@@ -165,6 +173,12 @@ def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
                 current_fs = None
         elif body == "/FS":
             current_fs = None
+        elif body == "/FF":
+            current_family = None
+        elif body.startswith("FF="):
+            # Font names are case-sensitive, so read the family from the raw token.
+            inner = match.group(1)[1:-1]
+            current_family = inner[3:].strip() if inner[:3].upper() == "FF=" else ""
         elif body.lstrip("/") in _ALIGN_VALUES:
             # Alignment applies to the whole lyric line; see line_alignment().
             pass

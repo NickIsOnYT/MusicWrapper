@@ -311,6 +311,15 @@ class _LyricRow:
         )
         self.del_btn.pack(side="left")
 
+        # Mouse-wheel events don't propagate to parent widgets, so each row
+        # control needs its own binding for the rows canvas to keep scrolling.
+        for widget in (self.frame, self.time_entry, self.text_entry, actions,
+                       self.stamp_btn, self.jump_btn, self.del_btn):
+            widget.bind(
+                "<MouseWheel>",
+                lambda e: editor._on_rows_wheel(e),
+            )
+
     def set_active(self, active: bool) -> None:
         if active == self.active:
             return
@@ -330,12 +339,12 @@ class LyricEditorApp:
     # (button label, opening tag, closing tag or "") for the tag helper bar
     _TAG_INSERTS: tuple[tuple[str, str, str], ...] = (
         ("[L]", "[L]", ""),
-        ("B", "[B]", "[/B]"),
-        ("I", "[I]", "[/I]"),
-        ("M", "[M]", "[/M]"),
-        ("S", "[S]", "[/S]"),
-        ("H", "[H]", "[/H]"),
-        ("Size", "[FS=120]", "[/FS]"),
+        ("[B]", "[B]", "[/B]"),
+        ("[I]", "[I]", "[/I]"),
+        ("[M]", "[M]", "[/M]"),
+        ("[S]", "[S]", "[/S]"),
+        ("[H]", "[H]", "[/H]"),
+        ("Font size", "[FS=120]", "[/FS]"),
         ("Left", "[AL]", ""),
         ("Center", "[AC]", ""),
         ("Right", "[AR]", ""),
@@ -1067,6 +1076,12 @@ class LyricEditorApp:
                 kind="normal", surface=theme.BG, radius=6,
                 pad_x=6, pad_y=3, font=theme.font(8),
             ).pack(side="left", padx=(0, 4))
+        RoundButton(
+            tag_bar, text="Font",
+            command=self._show_font_tag_menu,
+            kind="normal", surface=theme.BG, radius=6,
+            pad_x=6, pad_y=3, font=theme.font(8),
+        ).pack(side="left", padx=(0, 4))
 
         # Main lyric rows area with both vertical and horizontal scrollbars
         rows_card = ttk.Frame(frame, style="Outlined.TFrame", padding=6)
@@ -1372,9 +1387,13 @@ class LyricEditorApp:
             pass
 
     def _on_rows_wheel(self, event: tk.Event) -> str:
-        delta = -1 if event.delta > 0 else 1
         try:
-            self.rows_canvas.yview_scroll(delta * 3, "units")
+            if event.state & 0x1:  # Shift: scroll horizontally
+                delta = -1 if event.delta > 0 else 1
+                self.rows_canvas.xview_scroll(delta * 3, "units")
+            else:
+                delta = -1 if event.delta > 0 else 1
+                self.rows_canvas.yview_scroll(delta * 3, "units")
         except tk.TclError:
             pass
         return "break"
@@ -1658,6 +1677,24 @@ class LyricEditorApp:
         if self._current_track is not None:
             title = f"{self._current_track.get('title') or ''} - {self._current_track.get('artist') or ''}"
         self._preview_win.update_state(title, self._collect_lines(), self._position_ms)
+
+    def _show_font_tag_menu(self) -> None:
+        """Offer installed/imported font families for a [FF=...] tag."""
+        families = theme.font_family_choices()
+        if not families:
+            self.toast_widget.show("No extra fonts available.")
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        for family in families:
+            menu.add_command(
+                label=family,
+                command=lambda f=family: self._insert_tag(f"[FF={f}]", "[/FF]"),
+            )
+        try:
+            menu.tk_popup(self.root.winfo_pointerx(),
+                          self.root.winfo_pointery())
+        except tk.TclError:
+            pass
 
     def _set_tag_row(self, row: _LyricRow) -> None:
         self._tag_row = row

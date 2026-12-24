@@ -1,7 +1,10 @@
 """Spotify-style auto-scrolling timed lyrics display widget."""
 from __future__ import annotations
 
+import re
 import tkinter as tk
+import zlib
+from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Callable
 
@@ -26,6 +29,7 @@ class LyricsDisplay(ttk.Frame):
         self._lines: list[lyrics.LyricLine] = []
         self._active_index: int | None = None
         self._line_ranges: list[tuple[str, str]] = []
+        self._line_render: list[tuple[list, str]] = []
         self._scroll_after: str | None = None
         self._scroll_target: float = 0.0
         self._scroll_current: float = 0.0
@@ -71,6 +75,7 @@ class LyricsDisplay(ttk.Frame):
         self._lines = ordered
         self._active_index = None
         self._render()
+        self._scroll_to_active(animate=False)
 
     def update_position(self, position_ms: int) -> None:
         if not self._lines:
@@ -89,6 +94,7 @@ class LyricsDisplay(ttk.Frame):
         self.text.configure(bg=self._surface, fg=theme.MUTED)
         self._configure_tags()
         self._render()
+        self._scroll_to_active(animate=False)
 
     # ------------------------------------------------------------------ rendering
     def _scaled_sizes(self) -> tuple[int, int]:
@@ -125,28 +131,47 @@ class LyricsDisplay(ttk.Frame):
                 percent = int(style[2:])
                 return max(8, min(64, int(round(base_pt * percent / 100))))
         if "large" in styles:
-            return max(8, int(round(base_pt * 1.4)))
+            return max(8, int(round(base_pt * 1.7)))
         if "small" in styles:
             return max(8, int(round(base_pt * 0.72)))
         return base_pt
 
     def _ensure_tag(self, name: str, *, state: str, align: str, pt: int,
-                    style: str, accent: bool) -> None:
+                    style: str, accent: bool,
+                    family: str | None = None) -> None:
         """Create a text tag on demand for one style combination."""
         if name in self._configured_tags:
             return
         self._configured_tags.add(name)
         display = state == "active"
-        family = theme.DISPLAY if display else theme.FAMILY
         fg = theme.ACCENT if accent else (
             theme.TEXT if display else theme.MUTED
         )
-        if style == "b":
+        bold = style in ("b", "bi")
+        italic = style in ("i", "bi")
+        if family:
+            try:
+                if family not in tkfont.families(self):
+                    family = None
+            except tk.TclError:
+                family = None
+        if family:
+            sized = max(1, round(pt * theme.FONT_SCALE / 100))
+            if bold and italic:
+                font = (family, sized, "bold", "italic")
+            elif bold:
+                font = (family, sized, "bold")
+            elif italic:
+                font = (family, sized, "normal", "italic")
+            else:
+                font = (family, sized)
+        elif style == "b":
             font = theme.font(pt, "bold", display=display)
         elif style == "i":
             font = theme.font(pt, "italic", display=display)
         elif style == "bi":
-            font = (family, max(8, pt), "bold", "italic")
+            font = (theme.DISPLAY if display else theme.FAMILY,
+                    max(8, pt), "bold", "italic")
         else:
             font = theme.font(pt, "normal", display=display)
         spacing = (12, 12) if display else (6, 6)
@@ -166,18 +191,33 @@ class LyricsDisplay(ttk.Frame):
         italic = "italic" in styles
         style = "bi" if bold and italic else "b" if bold else "i" if italic else "n"
         accent = "accent" in styles
-        name = f"lyr_{state}_{align[0]}_{pt}_{style}{'_acc' if accent else ''}"
+        family = next((s[3:] for s in styles if s.startswith("ff:")), None)
+        fam_part = ""
+        if family:
+            safe = re.sub(r"[^0-9A-Za-z]+", "_", family).strip("_")
+            crc = zlib.crc32(family.encode("utf-8", "replace")) & 0xFFFF
+            fam_part = f"_{safe[:24]}_{crc:04x}"
+        name = (f"lyr_{state}_{align[0]}_{pt}_{style}{fam_part}"
+                f"{'_acc' if accent else ''}")
         self._ensure_tag(name, state=state, align=align, pt=pt,
-                         style=style, accent=accent)
+                         style=style, accent=accent, family=family)
         return name
 
     def _render(self) -> None:
         self._line_ranges.clear()
+        self._line_render.clear()
+        # delete/reinsert resets the text widget's scroll offset to the top,
+        # so remember it and restore afterwards to keep scrolling smooth.
+        try:
+            prev_scroll = float(self.text.yview()[0])
+        except (tk.TclError, ValueError, TypeError):
+            prev_scroll = None
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
 
         if not self._lines:
             self.text.insert("end", "\n\n\n" + self._empty_text, ("empty",))
+            self._restore_scroll(prev_scroll)
             self.text.configure(state="disabled")
             return
 
@@ -192,6 +232,7 @@ class LyricsDisplay(ttk.Frame):
             align = lyrics.line_alignment(line.text)
             base_tag = self._chunk_tag(state, align, frozenset(), base_pt)
             rows = lyrics.parse_lyric_segments(line.text)
+            self._line_render.append((rows, align))
             if not any(rows):
                 self.text.insert("end", "♪", (base_tag,))
             else:
@@ -210,15 +251,63 @@ class LyricsDisplay(ttk.Frame):
 
         # Bottom breathing room so the last line can center nicely
         self.text.insert("end", "\n\n\n", ("spacer",))
+        self._restore_scroll(prev_scroll)
         self.text.configure(state="disabled")
-        self._scroll_to_active(animate=False)
+
+    def _restore_scroll(self, fraction: float | None) -> None:
+        if fraction is None:
+            return
+        try:
+            self.text.yview_moveto(fraction)
+        except tk.TclError:
+            pass
+
+    def _render_lyric_line(self, idx: int, state: str) -> None:
+        """Re-insert one lyric line's text with active/muted styling.
+
+        Only the two lines whose state changed are rewritten, so the scroll
+        position and surrounding lines are left completely untouched.
+        """
+        if idx < 0 or idx >= len(self._line_ranges) or idx >= len(self._line_render):
+            return
+        rows, align = self._line_render[idx]
+        start, end = self._line_ranges[idx]
+        base_pt = (self._base_active_pt if state == "active"
+                   else self._base_muted_pt)
+        base_tag = self._chunk_tag(state, align, frozenset(), base_pt)
+
+        # The stored range covers the whole display line including its
+        # terminating newline, so the newline must be re-inserted as well.
+        # "_rpos" tracks the insertion point (right gravity keeps it after
+        # each inserted chunk).
+        self.text.configure(state="normal")
+        self.text.delete(start, end)
+        self.text.mark_set("_rpos", start)
+        if not any(rows):
+            self.text.insert("_rpos", "♪", (base_tag,))
+        else:
+            for r_idx, row in enumerate(rows):
+                if r_idx > 0:
+                    self.text.insert("_rpos", "\n", (base_tag,))
+                if not row:
+                    self.text.insert("_rpos", " ", (base_tag,))
+                    continue
+                for chunk, styles in row:
+                    tag = self._chunk_tag(state, align, styles, base_pt)
+                    self.text.insert("_rpos", chunk, (tag,))
+        self.text.insert("_rpos", "\n", (base_tag,))
+        pos = self.text.index("_rpos")
+        self.text.mark_unset("_rpos")
+        self._line_ranges[idx] = (start, pos)
+        self.text.configure(state="disabled")
 
     def _apply_active_tags(self, old_index: int | None,
                            new_index: int | None) -> None:
         if not self._line_ranges:
             return
-        # Re-render cleanly if inline style tags need switching between active/muted
-        self._render()
+        for idx, state in ((old_index, "muted"), (new_index, "active")):
+            if idx is not None:
+                self._render_lyric_line(idx, state)
 
     # ------------------------------------------------------------------ scrolling
     def _scroll_to_active(self, *, animate: bool = True) -> None:
@@ -301,6 +390,7 @@ class LyricsDisplay(ttk.Frame):
         # rebuilt and the text re-rendered on resize.
         self._configure_tags()
         self._render()
+        self._scroll_to_active(animate=False)
 
     def _on_click(self, event: tk.Event) -> None:
         if self._on_seek_ms is None or not self._line_ranges:
