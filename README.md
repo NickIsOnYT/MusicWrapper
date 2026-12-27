@@ -36,3 +36,8 @@ A lightweight desktop music player and personalized year-in-review for Windows.
 
 - **[Usage Guide](UsageGuide.md):** Learn how to navigate views, build playlists, customize Wrapped schedules, and configure settings.
 - **[Technical Documentation](Documentation.md):** Explore the codebase layout, development workflow, environment variables, and Windows integration details.
+
+---
+
+## Screenshots
+![Main ui + lyrics](https://github.com/NickIsOnYT/MusicWrapper/blob/main/Assets/Screenshots/Main_Lyrics.png) ![Fullscreen player](https://github.com/NickIsOnYT/MusicWrapper/blob/main/Assets/Screenshots/Fullscreen_player.png) ![Wrapped](https://github.com/NickIsOnYT/MusicWrapper/blob/main/Assets/Screenshots/Wrapped.png)
