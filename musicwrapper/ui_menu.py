@@ -143,7 +143,13 @@ class _Popup(tk.Toplevel):
         try:
             self.destroy()
         except tk.TclError:
-            pass
+            # 'can't delete Tcl command' can abort destroy() before the
+            # window is actually destroyed — force it so the grab can't
+            # leak and swallow every later click.
+            try:
+                self.tk.call("destroy", self._w)
+            except tk.TclError:
+                pass
 
 
 class MenuBar(tk.Frame):
