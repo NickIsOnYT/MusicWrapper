@@ -221,6 +221,23 @@ class LyricsPreviewWindow(tk.Toplevel):
         )
         self.time_label.grid(row=0, column=1, sticky="e", padx=(12, 0))
 
+        btns = ttk.Frame(header, style="Card.TFrame")
+        btns.grid(row=0, column=2, sticky="e", padx=(12, 0))
+        self._pinned = False
+        self._no_interact = False
+        self.pin_btn = RoundButton(
+            btns, text="Pin", command=self._toggle_pin,
+            kind="icon", surface=theme.PANEL, radius=6,
+            pad_x=8, pad_y=3, font=theme.font(8),
+        )
+        self.pin_btn.pack(side="left", padx=(0, 4))
+        self.no_interact_btn = RoundButton(
+            btns, text="No interact", command=self._toggle_no_interact,
+            kind="icon", surface=theme.PANEL, radius=6,
+            pad_x=8, pad_y=3, font=theme.font(8),
+        )
+        self.no_interact_btn.pack(side="left")
+
         self.display = LyricsDisplay(
             self,
             surface=theme.PANEL,
@@ -238,6 +255,32 @@ class LyricsPreviewWindow(tk.Toplevel):
             self.display.set_lyrics(lines)
             self.display.update_position(pos_ms)
         except tk.TclError:
+            pass
+
+    def _toggle_pin(self) -> None:
+        self._pinned = not self._pinned
+        try:
+            self.attributes("-topmost", self._pinned)
+        except tk.TclError:
+            pass
+        self.pin_btn.set_kind("icon_active" if self._pinned else "icon")
+
+    def _toggle_no_interact(self) -> None:
+        self._no_interact = not self._no_interact
+        self.display._on_seek_ms = (
+            None if self._no_interact else self.editor.seek_to_ms
+        )
+        self.no_interact_btn.set_kind(
+            "icon_active" if self._no_interact else "icon"
+        )
+
+    def refresh_controls(self) -> None:
+        """Re-apply theme colours to the header toggle buttons."""
+        try:
+            for btn in (self.pin_btn, self.no_interact_btn):
+                btn._surface = theme.PANEL
+                btn._draw()
+        except (tk.TclError, AttributeError):
             pass
 
     def _on_close(self) -> None:
@@ -275,6 +318,8 @@ class _LyricRow:
         self.time_entry.grid(row=0, column=0, padx=(8, 8), pady=6, sticky="w")
         self.time_entry.bind("<FocusOut>", lambda _e: self.editor._on_row_edited(self, resort=False))
         self.time_entry.bind("<Return>", lambda _e: self.editor._on_row_edited(self, resort=True))
+        self.time_entry.bind("<FocusIn>", lambda _e: self.editor._begin_edit_session())
+        self.time_entry.bind("<FocusOut>", lambda _e: self.editor._end_edit_session(), add="+")
 
         self.text_var = tk.StringVar(value=line.text)
         self.text_entry = ttk.Entry(
@@ -285,6 +330,12 @@ class _LyricRow:
         self.text_var.trace_add("write", lambda *_a: self.editor._on_text_changed())
         self.text_entry.bind(
             "<FocusIn>", lambda _e, r=self: editor._set_tag_row(r)
+        )
+        self.text_entry.bind(
+            "<FocusIn>", lambda _e: self.editor._begin_edit_session(), add="+"
+        )
+        self.text_entry.bind(
+            "<FocusOut>", lambda _e: self.editor._end_edit_session()
         )
 
         actions = tk.Frame(self.frame, bg=theme.PANEL, bd=0)
@@ -319,6 +370,10 @@ class _LyricRow:
                 "<MouseWheel>",
                 lambda e: editor._on_rows_wheel(e),
             )
+            widget.bind(
+                "<Button-3>",
+                lambda e, r=self: editor._row_menu(e, r),
+            )
 
     def set_active(self, active: bool) -> None:
         if active == self.active:
@@ -336,19 +391,24 @@ class _LyricRow:
 class LyricEditorApp:
     """Standalone Lyric Editor window for MusicWrapper."""
 
-    # (button label, opening tag, closing tag or "") for the tag helper bar
-    _TAG_INSERTS: tuple[tuple[str, str, str], ...] = (
-        ("[L]", "[L]", ""),
-        ("[B]", "[B]", "[/B]"),
-        ("[I]", "[I]", "[/I]"),
-        ("[M]", "[M]", "[/M]"),
-        ("[S]", "[S]", "[/S]"),
-        ("[H]", "[H]", "[/H]"),
-        ("Font size", "[FS=120]", "[/FS]"),
-        ("Left", "[AL]", ""),
-        ("Center", "[AC]", ""),
-        ("Right", "[AR]", ""),
+    # (button label, opening tag, closing tag or "", tooltip) for the tag
+    # helper bar
+    _TAG_INSERTS: tuple[tuple[str, str, str, str], ...] = (
+        ("[L]", "[L]", "", "Line break: text after it moves down a row."),
+        ("[B]", "[B]", "[/B]", "Bold text."),
+        ("[I]", "[I]", "[/I]", "Italic text."),
+        ("[M]", "[M]", "[/M]", "Accent-coloured text."),
+        ("[S]", "[S]", "[/S]", "Smaller text."),
+        ("[H]", "[H]", "[/H]", "Bigger text."),
+        ("[D]", "[D]", "",
+         "De-highlight: line is not highlighted while it plays."),
+        ("Font size", "[FS=120]", "[/FS]",
+         "Font size: text at 120% of the line size."),
+        ("Left", "[AL]", "", "Align the whole line left."),
+        ("Center", "[AC]", "", "Align the whole line center."),
+        ("Right", "[AR]", "", "Align the whole line right."),
     )
+    _FONT_TAG_TIP = "Font: pick a font family ([FF=Name]...[/FF])."
 
     def __init__(self) -> None:
         self.db = Database()
@@ -429,6 +489,13 @@ class LyricEditorApp:
         self._preview_win: LyricsPreviewWindow | None = None
         self._active_row_idx: int | None = None
         self._view_mode = "list"  # "list" or "editor"
+        self._tag_tip_win: tk.Toplevel | None = None
+        self._tag_tip_after: str | None = None
+        self._undo_stack: list[list[lyrics.LyricLine]] = []
+        self._redo_stack: list[list[lyrics.LyricLine]] = []
+        self._edit_snapshot: list[lyrics.LyricLine] | None = None
+        self._undo_btn: RoundButton | None = None
+        self._redo_btn: RoundButton | None = None
 
         self._build_shell()
         self._bind_keys()
@@ -529,6 +596,7 @@ class LyricEditorApp:
             try:
                 self._preview_win.configure(bg=theme.PANEL)
                 self._preview_win.display.refresh_theme(theme.PANEL)
+                self._preview_win.refresh_controls()
                 win_theme.apply_window(self._preview_win)
             except tk.TclError:
                 pass
@@ -580,6 +648,9 @@ class LyricEditorApp:
         self.root.bind("<Control-s>", lambda _e: self.save_lyrics())
         self.root.bind("<Control-l>", lambda _e: self._back_to_list())
         self.root.bind("<Control-p>", lambda _e: self.open_preview())
+        self.root.bind("<Control-z>", lambda _e: self._undo())
+        self.root.bind("<Control-y>", lambda _e: self._redo())
+        self.root.bind("<Control-Shift-z>", lambda _e: self._redo())
 
     # ------------------------------------------------------------------ song list view
     def _build_song_list_view(self) -> None:
@@ -1046,6 +1117,19 @@ class LyricEditorApp:
 
         top_btns = ttk.Frame(top, style="TFrame")
         top_btns.grid(row=0, column=1, sticky="e")
+        self._undo_btn = RoundButton(
+            top_btns, text="Undo", command=self._undo,
+            kind="normal", surface=theme.BG, radius=8, pad_x=10, pad_y=4,
+        )
+        self._undo_btn.pack(side="left", padx=(0, 6))
+        self._undo_btn.state("disabled")
+        self._redo_btn = RoundButton(
+            top_btns, text="Redo", command=self._redo,
+            kind="normal", surface=theme.BG, radius=8, pad_x=10, pad_y=4,
+        )
+        self._redo_btn.pack(side="left", padx=(0, 6))
+        self._redo_btn.state("disabled")
+        self._sync_undo_buttons()
         RoundButton(
             top_btns, text="Add line", icon=self._icon("plus", 14),
             command=self.add_lyric_line, kind="normal", surface=theme.BG, radius=8,
@@ -1069,19 +1153,23 @@ class LyricEditorApp:
         ttk.Label(tag_bar, text="Tags:", style="Muted.TLabel").pack(
             side="left", padx=(0, 6)
         )
-        for label, open_tag, close_tag in self._TAG_INSERTS:
-            RoundButton(
+        for label, open_tag, close_tag, tip in self._TAG_INSERTS:
+            btn = RoundButton(
                 tag_bar, text=label,
                 command=lambda o=open_tag, c=close_tag: self._insert_tag(o, c),
                 kind="normal", surface=theme.BG, radius=6,
                 pad_x=6, pad_y=3, font=theme.font(8),
-            ).pack(side="left", padx=(0, 4))
-        RoundButton(
+            )
+            btn.pack(side="left", padx=(0, 4))
+            self._bind_tag_tip(btn, tip)
+        font_btn = RoundButton(
             tag_bar, text="Font",
             command=self._show_font_tag_menu,
             kind="normal", surface=theme.BG, radius=6,
             pad_x=6, pad_y=3, font=theme.font(8),
-        ).pack(side="left", padx=(0, 4))
+        )
+        font_btn.pack(side="left", padx=(0, 4))
+        self._bind_tag_tip(font_btn, self._FONT_TAG_TIP)
 
         # Main lyric rows area with both vertical and horizontal scrollbars
         rows_card = ttk.Frame(frame, style="Outlined.TFrame", padding=6)
@@ -1243,8 +1331,12 @@ class LyricEditorApp:
             self.toast_widget.show(self.audio_error, 4500)
 
         lines = lyrics.load_track_lyrics(self.db, track)
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._edit_snapshot = None
         self._rebuild_rows(lines)
         self._dirty = False
+        self._sync_undo_buttons()
 
         self._view_mode = "editor"
         self.list_frame.grid_forget()
@@ -1292,18 +1384,104 @@ class LyricEditorApp:
         self._sync_rows_scrollregion()
         self._draw_timeline()
 
+    # ------------------------------------------------------------------ undo / redo
+    _UNDO_LIMIT = 100
+
+    def _push_undo(self) -> None:
+        """Snapshot the current lyric state before a structural change."""
+        self._flush_edit_session()
+        snap = self._collect_lines()
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > self._UNDO_LIMIT:
+            del self._undo_stack[: len(self._undo_stack) - self._UNDO_LIMIT]
+        self._redo_stack.clear()
+        self._sync_undo_buttons()
+
+    def _begin_edit_session(self) -> None:
+        """Start tracking edits made inside a row entry widget."""
+        if self._view_mode != "editor":
+            return
+        self._flush_edit_session()
+        self._edit_snapshot = self._collect_lines()
+
+    def _end_edit_session(self) -> None:
+        self._flush_edit_session()
+
+    def _flush_edit_session(self) -> None:
+        """Commit a pending entry-edit session to the undo stack if the
+        lyric data actually changed while the entry had focus."""
+        snap = self._edit_snapshot
+        self._edit_snapshot = None
+        if snap is None or self._view_mode != "editor":
+            return
+        if self._collect_lines() == snap:
+            return
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            self._redo_stack.clear()
+            self._sync_undo_buttons()
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > self._UNDO_LIMIT:
+            del self._undo_stack[: len(self._undo_stack) - self._UNDO_LIMIT]
+        self._redo_stack.clear()
+        self._sync_undo_buttons()
+
+    def _restore_lines(self, lines: list[lyrics.LyricLine]) -> None:
+        self._dirty = True
+        self._rebuild_rows(lines)
+        self._update_active_row()
+        self._sync_preview()
+
+    def _undo(self) -> None:
+        self._flush_edit_session()
+        if not self._undo_stack:
+            self.toast_widget.show("Nothing to undo.")
+            return
+        prev = self._undo_stack.pop()
+        self._redo_stack.append(self._collect_lines())
+        self._restore_lines(prev)
+        self._sync_undo_buttons()
+
+    def _redo(self) -> None:
+        self._flush_edit_session()
+        if not self._redo_stack:
+            self.toast_widget.show("Nothing to redo.")
+            return
+        nxt = self._redo_stack.pop()
+        self._undo_stack.append(self._collect_lines())
+        self._restore_lines(nxt)
+        self._sync_undo_buttons()
+
+    def _sync_undo_buttons(self) -> None:
+        if self._undo_btn is not None:
+            self._undo_btn.state("!disabled" if self._undo_stack else "disabled")
+        if self._redo_btn is not None:
+            self._redo_btn.state("!disabled" if self._redo_stack else "disabled")
+
     def add_lyric_line(self) -> None:
         if self._view_mode != "editor":
             return
+        self._push_undo()
         lines = self._collect_lines()
         new_ms = self._position_ms
-        if lines and new_ms <= lines[-1].time_ms:
-            new_ms = lines[-1].time_ms
         lines.append(lyrics.LyricLine(new_ms, ""))
         self._dirty = True
         self._rebuild_rows(lines)
         if self._rows:
-            self._rows[-1].text_entry.focus_set()
+            # The new line sorts by timestamp, so it is not necessarily last;
+            # among equal times the stable sort keeps it last, so pick the
+            # final empty row stamped at the playhead position.
+            target = self._rows[-1]
+            for row in self._rows:
+                try:
+                    if (lyrics.parse_timestamp_ms(row.time_var.get()) == new_ms
+                            and not row.text_var.get()):
+                        target = row
+                except ValueError:
+                    pass
+            target.text_entry.focus_set()
         self._sync_preview()
 
     def _on_row_edited(self, row: _LyricRow, *, resort: bool = False) -> None:
@@ -1339,6 +1517,7 @@ class LyricEditorApp:
         self._sync_preview()
 
     def _stamp_row_time(self, row: _LyricRow) -> None:
+        self._push_undo()
         row.time_var.set(lyrics.format_timestamp_ms(self._position_ms, dot_minutes=True))
         self._dirty = True
         self._rebuild_rows(self._collect_lines())
@@ -1352,6 +1531,7 @@ class LyricEditorApp:
         self.seek_to_ms(ms)
 
     def _delete_row(self, row: _LyricRow) -> None:
+        self._push_undo()
         self._rows.remove(row)
         row.frame.destroy()
         self._dirty = True
@@ -1367,6 +1547,7 @@ class LyricEditorApp:
             confirm_text="Clear",
         ):
             return
+        self._push_undo()
         self._dirty = True
         self._rebuild_rows([])
         self._sync_preview()
@@ -1476,6 +1657,7 @@ class LyricEditorApp:
         except Exception as exc:
             self.toast_widget.show(f"Could not import subtitles: {exc}", 4000)
             return
+        self._push_undo()
         self._dirty = True
         self._rebuild_rows(imported)
         self._sync_preview()
@@ -1678,6 +1860,109 @@ class LyricEditorApp:
             title = f"{self._current_track.get('title') or ''} - {self._current_track.get('artist') or ''}"
         self._preview_win.update_state(title, self._collect_lines(), self._position_ms)
 
+    def _row_menu(self, event: tk.Event, row: _LyricRow) -> None:
+        """Right-click menu on a lyric row: copy or paste its text."""
+        if self._view_mode != "editor":
+            return
+        entry = row.text_entry
+        try:
+            entry.focus_set()
+            entry.icursor(f"@{event.x},{event.y}")
+        except tk.TclError:
+            pass
+        menu = tk.Menu(self.root, tearoff=0)
+
+        def do_copy() -> None:
+            try:
+                if entry.selection_present():
+                    text = entry.get("sel.first", "sel.last")
+                else:
+                    text = entry.get()
+                if text:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(text)
+            except tk.TclError:
+                pass
+
+        def do_paste() -> None:
+            try:
+                text = self.root.clipboard_get()
+            except tk.TclError:
+                return
+            if not text:
+                return
+            self._push_undo()
+            try:
+                if entry.selection_present():
+                    entry.delete("sel.first", "sel.last")
+                entry.insert("insert", text)
+            except tk.TclError:
+                pass
+
+        menu.add_command(label="Copy", command=do_copy)
+        menu.add_command(label="Paste", command=do_paste)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except tk.TclError:
+            pass
+
+    def _bind_tag_tip(self, widget: tk.Misc, text: str) -> None:
+        widget.bind(
+            "<Enter>",
+            lambda _e, w=widget, t=text: self._arm_tag_tip(w, t),
+        )
+        widget.bind("<Leave>", lambda _e: self._hide_tag_tip())
+
+    def _arm_tag_tip(self, widget: tk.Misc, text: str) -> None:
+        self._hide_tag_tip()
+        self._tag_tip_after = widget.after(
+            500, lambda: self._show_tag_tip(widget, text)
+        )
+
+    def _show_tag_tip(self, widget: tk.Misc, text: str) -> None:
+        self._tag_tip_after = None
+        if self._tag_tip_win is not None or not widget.winfo_exists():
+            return
+        win = tk.Toplevel(self.root)
+        win.wm_overrideredirect(True)
+        win.attributes("-topmost", True)
+        # The tooltip floats above the tag bar, near the window's close
+        # button — never let it swallow a click: dismiss on any press.
+        win.bind("<ButtonPress>", lambda _e: self._hide_tag_tip())
+        tk.Label(
+            win, text=text, bg=theme.SURFACE_3, fg=theme.TEXT,
+            padx=8, pady=4, font=theme.font(9), justify="left",
+        ).pack()
+        win.update_idletasks()
+        x = widget.winfo_rootx() + widget.winfo_width() // 2 - win.winfo_width() // 2
+        y = widget.winfo_rooty() - win.winfo_height() - 4
+        if y < 0:
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._tag_tip_win = win
+        if not getattr(self, "_tag_tip_global_binds", False):
+            self._tag_tip_global_binds = True
+            # Clicks anywhere in the editor (the event propagates up to the
+            # root) or the window being unmapped/iconified dismiss the tip.
+            self.root.bind("<ButtonPress>",
+                           lambda _e: self._hide_tag_tip(), add="+")
+            self.root.bind("<Unmap>",
+                           lambda _e: self._hide_tag_tip(), add="+")
+
+    def _hide_tag_tip(self) -> None:
+        if self._tag_tip_after is not None:
+            try:
+                self.root.after_cancel(self._tag_tip_after)
+            except tk.TclError:
+                pass
+            self._tag_tip_after = None
+        if self._tag_tip_win is not None:
+            try:
+                self._tag_tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tag_tip_win = None
+
     def _show_font_tag_menu(self) -> None:
         """Offer installed/imported font families for a [FF=...] tag."""
         families = theme.font_family_choices()
@@ -1739,6 +2024,7 @@ class LyricEditorApp:
         else:
             new_text = text[:sel_first] + open_tag + text[sel_first:]
             cursor = sel_first + len(open_tag)
+        self._push_undo()
         row.text_var.set(new_text)
         try:
             entry.icursor(cursor)
@@ -1777,6 +2063,7 @@ class LyricEditorApp:
         self._tick_after = self.root.after(60, self._tick)
 
     def _on_close(self) -> None:
+        self._hide_tag_tip()
         if self._dirty and self._view_mode == "editor":
             if not ask_confirm(
                 self.root, "Unsaved lyrics",

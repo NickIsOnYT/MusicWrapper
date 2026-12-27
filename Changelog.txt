@@ -1,21 +1,20 @@
-v1.1.2
+v1.1.3
 
 MusicWrapper:
 
-- Added song notes in the right-click menu of the library
-- Fixed an issue where scrolling up in the lyrics would show a black box
-- Added an option to hide the cover art, title, artist & album from the fullscreen player when lyrics is active (good for smaller displays)
+- Fixed the active lyric not staying centered in the lyrics display when scrolling.
+- Fixed an issue where the cover art for tracks using the metadata sidecar were not being displayed in the wrapped ui.
+- Added a "retake media keys" button to settings
 - Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses
-- Made Bluetooth headset media keys reliable by integrating with Windows media session controls
-- Added a "Retake media keys" button to the Playback settings to force MusicWrapper to reclaim the media keys
-- Added a button to the left of the fullscreen player's "Back to library" button to hide or show the queue
-- Fixed an issue where the lyrics animation would jolt sometimes
+- Made media keys more responsive by integrating with Windows media session controls (this should finally fix media keys with bluetooth headsets)
+- Added a button to show/hide the queue
 
 Font editor:
 
-- Added tag helper buttons to the top of the lyrics editor (inserts the desired tag when clicked)
-- Added a tag with more specific font size control ([FS=v])
-- Added tags to align text to the left, center, & right ([AL], [AC], [AR])
-- Added a tag to change the font of a lyric ([FF=@v])
-- Added a tag that's the opposite of the small tag ([H])
-- Fixed an issue where hovering over a text box would prevent scrolling
+- Added a de-highlight tag so a lyric line is just a music note while it's active ([D]).
+- Added hover descriptions to the tag helper buttons.
+- Reduced the gap between rows created by the [L] line break tag.
+- Added undo & redo buttons (Ctrl+Z / Ctrl+Y).
+- Added pin and no-interact buttons to the lyrics preview window.
+- Added copy & paste to the right-click menu of lyric lines.
+- Fixed new lyric lines being stamped with the previous line's timestamp instead of the playhead position.

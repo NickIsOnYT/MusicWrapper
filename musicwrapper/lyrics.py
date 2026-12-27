@@ -25,6 +25,7 @@ class LyricLine:
 #   [FS=NN]...[/FS]  Custom font size (NN percent of the line size)
 #   [FF=Name]...[/FF] Custom font family (any installed or imported font)
 #   [AL] [AR] [AC]   Align the whole lyric line left / right / center
+#   [D]              De-highlight: the line is not highlighted while current
 TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[L]", "Line break: moves the text after it down to a new row."),
     ("[B]...[/B]", "Bold: renders text in bold."),
@@ -37,13 +38,15 @@ TAG_HELP: tuple[tuple[str, str], ...] = (
     ("[AL]", "Align left: aligns the whole lyric line to the left."),
     ("[AR]", "Align right: aligns the whole lyric line to the right."),
     ("[AC]", "Align center: aligns the whole lyric line to the center."),
+    ("[D]", "De-highlight: the line is not highlighted while it plays."),
 )
 
 _TAG_TOKEN_RE = re.compile(
-    r"(\[/?(?:L|B|I|M|S|H|AL|AR|AC)\]|\[FS=\d+\]|\[/FS\]|\[FF=[^\]\r\n]+\]|\[/FF\])",
+    r"(\[/?(?:L|B|I|M|S|H|AL|AR|AC|D)\]|\[FS=\d+\]|\[/FS\]|\[FF=[^\]\r\n]+\]|\[/FF\])",
     re.IGNORECASE,
 )
 _LINE_ALIGN_RE = re.compile(r"\[/?(AL|AR|AC)\]", re.IGNORECASE)
+_LINE_DEHILIGHT_RE = re.compile(r"\[/?D\]", re.IGNORECASE)
 _ALIGN_VALUES = {"AL": "left", "AR": "right", "AC": "center"}
 _LRC_TIME_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _SRT_TIME_RE = re.compile(
@@ -179,8 +182,8 @@ def parse_lyric_segments(text: str) -> list[list[tuple[str, frozenset[str]]]]:
             # Font names are case-sensitive, so read the family from the raw token.
             inner = match.group(1)[1:-1]
             current_family = inner[3:].strip() if inner[:3].upper() == "FF=" else ""
-        elif body.lstrip("/") in _ALIGN_VALUES:
-            # Alignment applies to the whole lyric line; see line_alignment().
+        elif body.lstrip("/") in _ALIGN_VALUES or body.lstrip("/") == "D":
+            # Line-level markers; see line_alignment() / line_dehighlight().
             pass
         elif body.startswith("/"):
             style = tag_map.get(body[1:])
@@ -206,6 +209,11 @@ def line_alignment(text: str) -> str:
     for match in _LINE_ALIGN_RE.finditer(str(text or "")):
         align = _ALIGN_VALUES[match.group(1).upper()]
     return align
+
+
+def line_dehighlight(text: str) -> bool:
+    """Return True when a lyric line carries a ``[D]`` de-highlight marker."""
+    return bool(_LINE_DEHILIGHT_RE.search(str(text or "")))
 
 
 def plain_text_from_tags(text: str) -> str:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 import tkinter as tk
 import zlib
 from tkinter import font as tkfont
@@ -29,11 +30,15 @@ class LyricsDisplay(ttk.Frame):
         self._lines: list[lyrics.LyricLine] = []
         self._active_index: int | None = None
         self._line_ranges: list[tuple[str, str]] = []
-        self._line_render: list[tuple[list, str]] = []
+        self._line_render: list[tuple[list, str, bool, list[str]]] = []
+        self._fine_center_idx: int | None = None
+        self._transitions: dict[int, dict] = {}
+        self._trans_after: str | None = None
         self._scroll_after: str | None = None
         self._scroll_target: float = 0.0
         self._scroll_current: float = 0.0
         self._resize_after: str | None = None
+        self._resize_fine_after: str | None = None
         self._last_width = 0
         self._last_height = 0
         self._base_active_pt = 17
@@ -138,14 +143,15 @@ class LyricsDisplay(ttk.Frame):
 
     def _ensure_tag(self, name: str, *, state: str, align: str, pt: int,
                     style: str, accent: bool,
-                    family: str | None = None) -> None:
+                    family: str | None = None, tight: bool = False,
+                    fg: str | None = None) -> None:
         """Create a text tag on demand for one style combination."""
         if name in self._configured_tags:
             return
         self._configured_tags.add(name)
         display = state == "active"
         fg = theme.ACCENT if accent else (
-            theme.TEXT if display else theme.MUTED
+            fg or (theme.TEXT if display else theme.MUTED)
         )
         bold = style in ("b", "bi")
         italic = style in ("i", "bi")
@@ -174,7 +180,10 @@ class LyricsDisplay(ttk.Frame):
                     max(8, pt), "bold", "italic")
         else:
             font = theme.font(pt, "normal", display=display)
-        spacing = (12, 12) if display else (6, 6)
+        if tight:
+            spacing = (4, 4) if display else (2, 2)
+        else:
+            spacing = (12, 12) if display else (6, 6)
         self.text.tag_configure(
             name,
             foreground=fg,
@@ -185,7 +194,8 @@ class LyricsDisplay(ttk.Frame):
         )
 
     def _chunk_tag(self, state: str, align: str, styles: frozenset[str],
-                   base_pt: int) -> str:
+                   base_pt: int, tight: bool = False,
+                   fg: str | None = None) -> str:
         pt = self._chunk_pt(styles, base_pt)
         bold = "bold" in styles
         italic = "italic" in styles
@@ -197,15 +207,24 @@ class LyricsDisplay(ttk.Frame):
             safe = re.sub(r"[^0-9A-Za-z]+", "_", family).strip("_")
             crc = zlib.crc32(family.encode("utf-8", "replace")) & 0xFFFF
             fam_part = f"_{safe[:24]}_{crc:04x}"
+        fg_part = f"_{fg[1:]}" if fg else ""
         name = (f"lyr_{state}_{align[0]}_{pt}_{style}{fam_part}"
-                f"{'_acc' if accent else ''}")
+                f"{'_t' if tight else ''}{'_acc' if accent else ''}{fg_part}")
         self._ensure_tag(name, state=state, align=align, pt=pt,
-                         style=style, accent=accent, family=family)
+                         style=style, accent=accent, family=family,
+                         tight=tight, fg=fg)
         return name
 
     def _render(self) -> None:
         self._line_ranges.clear()
         self._line_render.clear()
+        self._transitions.clear()
+        if self._trans_after is not None:
+            try:
+                self.after_cancel(self._trans_after)
+            except tk.TclError:
+                pass
+            self._trans_after = None
         # delete/reinsert resets the text widget's scroll offset to the top,
         # so remember it and restore afterwards to keep scrolling smooth.
         try:
@@ -227,24 +246,39 @@ class LyricsDisplay(ttk.Frame):
         for idx, line in enumerate(self._lines):
             start = self.text.index("end-1c")
             is_active = idx == self._active_index
-            state = "active" if is_active else "muted"
-            base_pt = self._base_active_pt if is_active else self._base_muted_pt
+            dehl = lyrics.line_dehighlight(line.text)
+            state = "active" if (is_active and not dehl) else "muted"
+            base_pt = self._base_active_pt if state == "active" else self._base_muted_pt
             align = lyrics.line_alignment(line.text)
-            base_tag = self._chunk_tag(state, align, frozenset(), base_pt)
             rows = lyrics.parse_lyric_segments(line.text)
-            self._line_render.append((rows, align))
+            tight = len(rows) > 1
+            base_tag = self._chunk_tag(state, align, frozenset(), base_pt,
+                                       tight=tight)
+            row_starts: list[str] = []
             if not any(rows):
-                self.text.insert("end", "♪", (base_tag,))
+                # The placeholder note keeps the active (highlighted) style
+                # even on [D] de-highlighted lines.
+                note_state = "active" if is_active else "muted"
+                note_pt = (self._base_active_pt if is_active
+                           else self._base_muted_pt)
+                note_tag = self._chunk_tag(note_state, align, frozenset(),
+                                           note_pt)
+                row_starts.append(self.text.index("end"))
+                self._line_render.append((rows, align, dehl, row_starts))
+                self.text.insert("end", "♪", (note_tag,))
             else:
                 for r_idx, row in enumerate(rows):
                     if r_idx > 0:
                         self.text.insert("end", "\n", (base_tag,))
+                    row_starts.append(self.text.index("end"))
                     if not row:
                         self.text.insert("end", " ", (base_tag,))
                         continue
                     for chunk, styles in row:
-                        tags = (self._chunk_tag(state, align, styles, base_pt),)
+                        tags = (self._chunk_tag(state, align, styles, base_pt,
+                                                tight=tight),)
                         self.text.insert("end", chunk, tags)
+                self._line_render.append((rows, align, dehl, row_starts))
             self.text.insert("end", "\n", (base_tag,))
             end = self.text.index("end-1c")
             self._line_ranges.append((start, end))
@@ -262,19 +296,30 @@ class LyricsDisplay(ttk.Frame):
         except tk.TclError:
             pass
 
-    def _render_lyric_line(self, idx: int, state: str) -> None:
+    def _render_lyric_line(self, idx: int, state: str, *,
+                           size_pt: int | None = None,
+                           note_pt: int | None = None,
+                           fg: str | None = None,
+                           note_fg: str | None = None) -> None:
         """Re-insert one lyric line's text with active/muted styling.
 
         Only the two lines whose state changed are rewritten, so the scroll
-        position and surrounding lines are left completely untouched.
+        position and surrounding lines are left completely untouched. The
+        optional size/colour overrides drive the highlight transition tween.
         """
         if idx < 0 or idx >= len(self._line_ranges) or idx >= len(self._line_render):
             return
-        rows, align = self._line_render[idx]
+        rows, align, dehl, _row_starts = self._line_render[idx]
         start, end = self._line_ranges[idx]
-        base_pt = (self._base_active_pt if state == "active"
-                   else self._base_muted_pt)
-        base_tag = self._chunk_tag(state, align, frozenset(), base_pt)
+        wants_active = state == "active"
+        if wants_active and dehl:
+            state = "muted"
+        base_pt = (size_pt if size_pt is not None
+                   else (self._base_active_pt if state == "active"
+                         else self._base_muted_pt))
+        tight = len(rows) > 1
+        base_tag = self._chunk_tag(state, align, frozenset(), base_pt,
+                                   tight=tight, fg=fg)
 
         # The stored range covers the whole display line including its
         # terminating newline, so the newline must be re-inserted as well.
@@ -284,7 +329,13 @@ class LyricsDisplay(ttk.Frame):
         self.text.delete(start, end)
         self.text.mark_set("_rpos", start)
         if not any(rows):
-            self.text.insert("_rpos", "♪", (base_tag,))
+            note_state = "active" if wants_active else "muted"
+            note_pt = (note_pt if note_pt is not None
+                       else (self._base_active_pt if wants_active
+                             else self._base_muted_pt))
+            note_tag = self._chunk_tag(note_state, align, frozenset(),
+                                       note_pt, fg=note_fg)
+            self.text.insert("_rpos", "♪", (note_tag,))
         else:
             for r_idx, row in enumerate(rows):
                 if r_idx > 0:
@@ -293,7 +344,8 @@ class LyricsDisplay(ttk.Frame):
                     self.text.insert("_rpos", " ", (base_tag,))
                     continue
                 for chunk, styles in row:
-                    tag = self._chunk_tag(state, align, styles, base_pt)
+                    tag = self._chunk_tag(state, align, styles, base_pt,
+                                          tight=tight, fg=fg)
                     self.text.insert("_rpos", chunk, (tag,))
         self.text.insert("_rpos", "\n", (base_tag,))
         pos = self.text.index("_rpos")
@@ -301,15 +353,191 @@ class LyricsDisplay(ttk.Frame):
         self._line_ranges[idx] = (start, pos)
         self.text.configure(state="disabled")
 
+    _TRANSITION_MS = 180
+
+    @staticmethod
+    def _hex_to_rgb(value: str) -> tuple[int, int, int]:
+        value = value.lstrip("#")
+        return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore[return-value]
+
+    @staticmethod
+    def _lerp_color(a: str, b: str, t: float) -> str:
+        ca, cb = LyricsDisplay._hex_to_rgb(a), LyricsDisplay._hex_to_rgb(b)
+        mixed = tuple(round(ca[i] + (cb[i] - ca[i]) * t) for i in range(3))
+        return "#{:02x}{:02x}{:02x}".format(*mixed)
+
+    def _start_line_transition(self, idx: int, state: str,
+                               dehl: bool) -> None:
+        """Animate one line's highlight state over _TRANSITION_MS.
+
+        ``state`` is the requested visual state ("active"/"muted"); a
+        de-highlighted line keeps muted text but its ♪ note still tweens to
+        the active look, matching the final rendered result.
+        """
+        active_pt, muted_pt = self._base_active_pt, self._base_muted_pt
+        wants_active = state == "active"
+        final_text = "muted" if (wants_active and dehl) else state
+        # ``state`` is the target: "muted" means this line was just
+        # deactivated (it looked active), "active" means it was muted.
+        was_active = state == "muted"
+        if dehl:
+            # De-highlighted text never takes the active look; only the
+            # ♪ note does.
+            from_text = (muted_pt, theme.MUTED)
+            to_text = (muted_pt, theme.MUTED)
+        else:
+            from_text = ((active_pt, theme.TEXT) if was_active
+                         else (muted_pt, theme.MUTED))
+            to_text = ((active_pt, theme.TEXT) if final_text == "active"
+                       else (muted_pt, theme.MUTED))
+        from_note = ((active_pt, theme.TEXT) if was_active
+                     else (muted_pt, theme.MUTED))
+        to_note = ((active_pt, theme.TEXT) if wants_active
+                   else (muted_pt, theme.MUTED))
+        # If a tween is already running on this line, continue from its
+        # current visual values instead of snapping back to an endpoint.
+        prev = self._transitions.get(idx)
+        if prev is not None:
+            (from_text_pt, from_note_pt) = prev["cur"]
+            (from_fg, from_note_fg) = prev["cur_fg"]
+            from_text = (from_text_pt, from_fg)
+            from_note = (from_note_pt, from_note_fg)
+        self._transitions[idx] = {
+            "state": state,
+            "t0": time.monotonic(),
+            "text": (from_text[0], to_text[0]),
+            "note": (from_note[0], to_note[0]),
+            "fg": (from_text[1], to_text[1]),
+            "note_fg": (from_note[1], to_note[1]),
+            "cur": (from_text[0], from_note[0]),
+            "cur_fg": (from_text[1], from_note[1]),
+        }
+        self._start_transition_tick()
+
+    def _start_transition_tick(self) -> None:
+        if self._trans_after is None:
+            self._trans_after = self.after(16, self._trans_tick)
+
+    def _trans_tick(self) -> None:
+        self._trans_after = None
+        if not self._transitions:
+            return
+        now = time.monotonic()
+        finished: list[int] = []
+        for idx, tr in list(self._transitions.items()):
+            t = min(1.0, (now - tr["t0"]) / (self._TRANSITION_MS / 1000.0))
+            e = 1.0 - (1.0 - t) ** 3  # ease-out cubic
+            size_pt = round(tr["text"][0] + (tr["text"][1] - tr["text"][0]) * e)
+            note_pt = round(tr["note"][0] + (tr["note"][1] - tr["note"][0]) * e)
+            fg = self._lerp_color(tr["fg"][0], tr["fg"][1], e)
+            note_fg = self._lerp_color(tr["note_fg"][0], tr["note_fg"][1], e)
+            tr["cur"] = (size_pt, note_pt)
+            tr["cur_fg"] = (fg, note_fg)
+            if t >= 1.0:
+                finished.append(idx)
+            else:
+                self._render_lyric_line(
+                    idx, tr["state"], size_pt=size_pt, note_pt=note_pt,
+                    fg=fg, note_fg=note_fg,
+                )
+        for idx in finished:
+            tr = self._transitions.pop(idx)
+            self._render_lyric_line(idx, tr["state"])
+        if self._transitions:
+            self._trans_after = self.after(16, self._trans_tick)
+        else:
+            self._prune_tween_tags()
+
+    def _prune_tween_tags(self) -> None:
+        """Drop the per-frame tags created while tweening — they all carry
+        a trailing ``_rrggbb`` foreground suffix that canonical tags never
+        have."""
+        for name in list(self._configured_tags):
+            if re.search(r"_[0-9a-f]{6}$", name):
+                self._configured_tags.discard(name)
+                try:
+                    self.text.tag_delete(name)
+                except tk.TclError:
+                    pass
+
     def _apply_active_tags(self, old_index: int | None,
                            new_index: int | None) -> None:
         if not self._line_ranges:
             return
         for idx, state in ((old_index, "muted"), (new_index, "active")):
-            if idx is not None:
-                self._render_lyric_line(idx, state)
+            if idx is None or idx >= len(self._line_render):
+                continue
+            dehl = self._line_render[idx][2]
+            self._start_line_transition(idx, state, dehl)
 
     # ------------------------------------------------------------------ scrolling
+    def _center_fraction_for(self, idx: int) -> float | None:
+        """Exact yview fraction that centers lyric *idx*, or None if the
+        line is not currently visible (``dlineinfo`` only reports on-screen
+        display lines)."""
+        if idx >= len(self._line_ranges):
+            return None
+        start, end = self._line_ranges[idx]
+        row_starts = (self._line_render[idx][3]
+                      if idx < len(self._line_render) else [])
+        top_idx = row_starts[0] if row_starts else start
+        # The lyric's last display line ends just before its trailing
+        # newline, i.e. one char before ``end`` (the next line's start).
+        try:
+            bot_idx = self.text.index(f"{end}-1c")
+        except tk.TclError:
+            bot_idx = row_starts[-1] if row_starts else end
+        try:
+            d_top = self.text.dlineinfo(top_idx)
+            d_bot = self.text.dlineinfo(bot_idx)
+        except tk.TclError:
+            return None
+        mid_row = (row_starts[len(row_starts) // 2]
+                   if row_starts else start)
+        if d_top is not None and d_bot is not None:
+            # Centre the whole block: midpoint between the top edge of the
+            # first display line and the bottom edge of the last one. This
+            # stays correct for [L] rows and lines that wrap.
+            block_cy = (d_top[1] + d_bot[1] + d_bot[3]) / 2.0
+        else:
+            try:
+                dline = self.text.dlineinfo(mid_row)
+            except tk.TclError:
+                dline = None
+            if dline is None:
+                dline = d_top if d_top is not None else d_bot
+            if dline is None:
+                return None
+            block_cy = dline[1] + dline[3] / 2.0
+        view_h = max(1, self.text.winfo_height())
+        dy = block_cy - view_h / 2.0
+        first, last = self.text.yview()
+        vis_span = max(0.0001, last - first)
+        # yview fractions are pixel-based: vis_span == view_h / scrollable,
+        # so one pixel of content movement equals vis_span / view_h fraction.
+        df = dy * vis_span / view_h
+        max_first = max(0.0, 1.0 - vis_span)
+        return max(0.0, min(max_first, first + df))
+
+    def _fine_center_active(self) -> None:
+        """Nudge the scroll so the active line is exactly centered, using
+        real pixel positions once the line is on screen."""
+        idx = self._active_index
+        if idx is None:
+            return
+        target = self._center_fraction_for(idx)
+        if target is None:
+            return
+        try:
+            first, _last = self.text.yview()
+        except tk.TclError:
+            return
+        if abs(target - first) < 0.0005:
+            return
+        self._scroll_current = first
+        self._scroll_target = target
+        self._start_scroll_animation()
+
     def _scroll_to_active(self, *, animate: bool = True) -> None:
         if not self._line_ranges:
             return
@@ -319,30 +547,39 @@ class LyricsDisplay(ttk.Frame):
         start, end = self._line_ranges[target_idx]
         try:
             self.text.update_idletasks()
-            total_lines = int(self.text.index("end-1c").split(".")[0])
-            if total_lines <= 1:
-                return
-            dline = self.text.dlineinfo(start)
-            height = max(1, self.text.winfo_height())
-            # Compute target fraction so the active line sits near vertical center
-            start_line = int(start.split(".")[0])
-            end_line = int(end.split(".")[0])
-            mid_line = (start_line + end_line) / 2.0
-            frac = max(0.0, min(1.0, (mid_line - 1.0) / max(1.0, total_lines - 1.0)))
-            # Offset by half the visible fraction
-            first_vis, last_vis = self.text.yview()
-            vis_span = max(0.05, last_vis - first_vis)
-            target = max(0.0, min(max(0.0, 1.0 - vis_span), frac - vis_span * 0.42))
-            if dline is not None and not animate:
+            # Exact pixel centering when the target line is already visible;
+            # otherwise fall back to a line-count estimate and refine once
+            # the animated scroll has brought the line on screen.
+            target = self._center_fraction_for(target_idx)
+            if target is None:
+                total_lines = int(self.text.index("end-1c").split(".")[0])
+                if total_lines <= 1:
+                    return
+                start_line = int(start.split(".")[0])
+                end_line = int(end.split(".")[0])
+                mid_line = (start_line + end_line) / 2.0
+                frac = max(0.0, min(1.0,
+                                    (mid_line - 1.0) / max(1.0, total_lines - 1.0)))
+                first_vis, last_vis = self.text.yview()
+                vis_span = max(0.05, last_vis - first_vis)
+                target = max(0.0, min(max(0.0, 1.0 - vis_span),
+                                      frac - vis_span * 0.5))
+            first_vis, _last_vis = self.text.yview()
+            if not animate:
+                if self._scroll_after is not None:
+                    try:
+                        self.after_cancel(self._scroll_after)
+                    except tk.TclError:
+                        pass
+                    self._scroll_after = None
+                self._fine_center_idx = None
                 self.text.yview_moveto(target)
                 self._scroll_current = target
+                self._fine_center_active()
                 return
             self._scroll_target = target
             self._scroll_current = first_vis
-            if not animate:
-                self.text.yview_moveto(target)
-                self._scroll_current = target
-                return
+            self._fine_center_idx = target_idx
             self._start_scroll_animation()
         except tk.TclError:
             pass
@@ -361,6 +598,10 @@ class LyricsDisplay(ttk.Frame):
             except tk.TclError:
                 pass
             self._scroll_current = self._scroll_target
+            pending = self._fine_center_idx
+            self._fine_center_idx = None
+            if pending is not None:
+                self._fine_center_active()
             return
         self._scroll_current += diff * 0.28
         try:
@@ -391,6 +632,18 @@ class LyricsDisplay(ttk.Frame):
         self._configure_tags()
         self._render()
         self._scroll_to_active(animate=False)
+        # Text relayout can still be settling right after a resize; re-check
+        # the centering once it has had a moment to finish.
+        if self._resize_fine_after is not None:
+            try:
+                self.after_cancel(self._resize_fine_after)
+            except tk.TclError:
+                pass
+        self._resize_fine_after = self.after(150, self._fine_center_settled)
+
+    def _fine_center_settled(self) -> None:
+        self._resize_fine_after = None
+        self._fine_center_active()
 
     def _on_click(self, event: tk.Event) -> None:
         if self._on_seek_ms is None or not self._line_ranges:
@@ -418,7 +671,8 @@ class LyricsDisplay(ttk.Frame):
     def _on_destroy(self, event: tk.Event) -> None:
         if event.widget is not self:
             return
-        for after_id in (self._scroll_after, self._resize_after):
+        for after_id in (self._scroll_after, self._resize_after,
+                         self._resize_fine_after, self._trans_after):
             if after_id is not None:
                 try:
                     self.after_cancel(after_id)
@@ -426,3 +680,5 @@ class LyricsDisplay(ttk.Frame):
                     pass
         self._scroll_after = None
         self._resize_after = None
+        self._resize_fine_after = None
+        self._trans_after = None
