@@ -7,7 +7,7 @@ MusicWrapper:
 - Added a "retake media keys" button to settings
 - Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses
 - Made media keys more responsive by integrating with Windows media session controls (this should finally fix media keys with bluetooth headsets)
-- Added a button to show/hide the queue
+- Added a button to show/hide the queue (persistent)
 
 Font editor:
 

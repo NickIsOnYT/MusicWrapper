@@ -36,7 +36,7 @@ class PlayerScreen(ttk.Frame):
         self._updating_shuffle = False
         self._queue_signature: Any = None
         self._queue_dirty = False
-        self._queue_visible = True
+        self._queue_visible = self._setting_flag("queue_visible", "1")
         self._queue_row_ids: list[Any] = []
         self._queue_row_keys: list[Any] = []
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
@@ -1108,6 +1108,7 @@ class PlayerScreen(ttk.Frame):
     def set_queue_visible(self, visible: bool) -> None:
         """Show or hide the queue panel, expanding the details when hidden."""
         self._queue_visible = bool(visible)
+        self.app.db.set_setting("queue_visible", "1" if visible else "0")
         self._sync_queue_widgets()
         if self._queue_visible:
             self.refresh_queue()

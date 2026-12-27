@@ -2787,6 +2787,7 @@ class MusicWrapperApp:
             "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
             "visualizer_enabled", "visualizer_visible",
             "lyrics_enabled", "lyrics_visible", "lyrics_hide_info",
+            "queue_visible",
             "speed_controls_enabled", "playback_speed", "playback_pitch",
             "speed_pitch_controls_enabled",
             "wrapped_tracking_enabled",

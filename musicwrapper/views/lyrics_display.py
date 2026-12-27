@@ -297,15 +297,13 @@ class LyricsDisplay(ttk.Frame):
             pass
 
     def _render_lyric_line(self, idx: int, state: str, *,
-                           size_pt: int | None = None,
-                           note_pt: int | None = None,
                            fg: str | None = None,
                            note_fg: str | None = None) -> None:
         """Re-insert one lyric line's text with active/muted styling.
 
         Only the two lines whose state changed are rewritten, so the scroll
         position and surrounding lines are left completely untouched. The
-        optional size/colour overrides drive the highlight transition tween.
+        optional colour overrides drive the highlight transition tween.
         """
         if idx < 0 or idx >= len(self._line_ranges) or idx >= len(self._line_render):
             return
@@ -314,9 +312,8 @@ class LyricsDisplay(ttk.Frame):
         wants_active = state == "active"
         if wants_active and dehl:
             state = "muted"
-        base_pt = (size_pt if size_pt is not None
-                   else (self._base_active_pt if state == "active"
-                         else self._base_muted_pt))
+        base_pt = (self._base_active_pt if state == "active"
+                   else self._base_muted_pt)
         tight = len(rows) > 1
         base_tag = self._chunk_tag(state, align, frozenset(), base_pt,
                                    tight=tight, fg=fg)
@@ -330,9 +327,8 @@ class LyricsDisplay(ttk.Frame):
         self.text.mark_set("_rpos", start)
         if not any(rows):
             note_state = "active" if wants_active else "muted"
-            note_pt = (note_pt if note_pt is not None
-                       else (self._base_active_pt if wants_active
-                             else self._base_muted_pt))
+            note_pt = (self._base_active_pt if wants_active
+                       else self._base_muted_pt)
             note_tag = self._chunk_tag(note_state, align, frozenset(),
                                        note_pt, fg=note_fg)
             self.text.insert("_rpos", "♪", (note_tag,))
@@ -368,49 +364,40 @@ class LyricsDisplay(ttk.Frame):
 
     def _start_line_transition(self, idx: int, state: str,
                                dehl: bool) -> None:
-        """Animate one line's highlight state over _TRANSITION_MS.
+        """Animate one line's highlight colour over _TRANSITION_MS.
 
-        ``state`` is the requested visual state ("active"/"muted"); a
-        de-highlighted line keeps muted text but its ♪ note still tweens to
-        the active look, matching the final rendered result.
+        ``state`` is the requested visual state ("active"/"muted"). The
+        size/style snaps to the final look immediately — tweening the font
+        size made lines re-wrap mid-animation — and only the foreground
+        colour fades. A de-highlighted line keeps muted text but its ♪
+        note still fades to the active colour, matching the final render.
         """
-        active_pt, muted_pt = self._base_active_pt, self._base_muted_pt
         wants_active = state == "active"
-        final_text = "muted" if (wants_active and dehl) else state
-        # ``state`` is the target: "muted" means this line was just
-        # deactivated (it looked active), "active" means it was muted.
         was_active = state == "muted"
         if dehl:
-            # De-highlighted text never takes the active look; only the
-            # ♪ note does.
-            from_text = (muted_pt, theme.MUTED)
-            to_text = (muted_pt, theme.MUTED)
+            # De-highlighted text never takes the active look.
+            from_text_fg = to_text_fg = theme.MUTED
         else:
-            from_text = ((active_pt, theme.TEXT) if was_active
-                         else (muted_pt, theme.MUTED))
-            to_text = ((active_pt, theme.TEXT) if final_text == "active"
-                       else (muted_pt, theme.MUTED))
-        from_note = ((active_pt, theme.TEXT) if was_active
-                     else (muted_pt, theme.MUTED))
-        to_note = ((active_pt, theme.TEXT) if wants_active
-                   else (muted_pt, theme.MUTED))
+            from_text_fg = theme.TEXT if was_active else theme.MUTED
+            to_text_fg = theme.TEXT if wants_active else theme.MUTED
+        from_note_fg = theme.TEXT if was_active else theme.MUTED
+        to_note_fg = theme.TEXT if wants_active else theme.MUTED
         # If a tween is already running on this line, continue from its
-        # current visual values instead of snapping back to an endpoint.
+        # current colour instead of snapping back to an endpoint.
         prev = self._transitions.get(idx)
         if prev is not None:
-            (from_text_pt, from_note_pt) = prev["cur"]
-            (from_fg, from_note_fg) = prev["cur_fg"]
-            from_text = (from_text_pt, from_fg)
-            from_note = (from_note_pt, from_note_fg)
+            from_text_fg, from_note_fg = prev["cur"]
+        # Apply the final size/style right away so wrapping settles before
+        # the colour fade begins, but paint the "from" colours so the fade
+        # has somewhere to start from.
+        self._render_lyric_line(idx, state, fg=from_text_fg,
+                                note_fg=from_note_fg)
         self._transitions[idx] = {
             "state": state,
             "t0": time.monotonic(),
-            "text": (from_text[0], to_text[0]),
-            "note": (from_note[0], to_note[0]),
-            "fg": (from_text[1], to_text[1]),
-            "note_fg": (from_note[1], to_note[1]),
-            "cur": (from_text[0], from_note[0]),
-            "cur_fg": (from_text[1], from_note[1]),
+            "fg": (from_text_fg, to_text_fg),
+            "note_fg": (from_note_fg, to_note_fg),
+            "cur": (from_text_fg, from_note_fg),
         }
         self._start_transition_tick()
 
@@ -427,19 +414,14 @@ class LyricsDisplay(ttk.Frame):
         for idx, tr in list(self._transitions.items()):
             t = min(1.0, (now - tr["t0"]) / (self._TRANSITION_MS / 1000.0))
             e = 1.0 - (1.0 - t) ** 3  # ease-out cubic
-            size_pt = round(tr["text"][0] + (tr["text"][1] - tr["text"][0]) * e)
-            note_pt = round(tr["note"][0] + (tr["note"][1] - tr["note"][0]) * e)
             fg = self._lerp_color(tr["fg"][0], tr["fg"][1], e)
             note_fg = self._lerp_color(tr["note_fg"][0], tr["note_fg"][1], e)
-            tr["cur"] = (size_pt, note_pt)
-            tr["cur_fg"] = (fg, note_fg)
+            tr["cur"] = (fg, note_fg)
             if t >= 1.0:
                 finished.append(idx)
             else:
-                self._render_lyric_line(
-                    idx, tr["state"], size_pt=size_pt, note_pt=note_pt,
-                    fg=fg, note_fg=note_fg,
-                )
+                self._render_lyric_line(idx, tr["state"], fg=fg,
+                                        note_fg=note_fg)
         for idx in finished:
             tr = self._transitions.pop(idx)
             self._render_lyric_line(idx, tr["state"])
