@@ -1905,6 +1905,17 @@ class LyricEditorApp:
             menu.tk_popup(event.x_root, event.y_root)
         except tk.TclError:
             pass
+        finally:
+            # tk_popup can leave the menu posted (invisible) if its grab was
+            # interrupted — that silently swallows every later click.
+            try:
+                menu.unpost()
+            except tk.TclError:
+                pass
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
 
     def _bind_tag_tip(self, widget: tk.Misc, text: str) -> None:
         widget.bind(
@@ -1980,6 +1991,15 @@ class LyricEditorApp:
                           self.root.winfo_pointery())
         except tk.TclError:
             pass
+        finally:
+            try:
+                menu.unpost()
+            except tk.TclError:
+                pass
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
 
     def _set_tag_row(self, row: _LyricRow) -> None:
         self._tag_row = row
@@ -2064,6 +2084,13 @@ class LyricEditorApp:
 
     def _on_close(self) -> None:
         self._hide_tag_tip()
+        # An open menu-bar dropdown holds a grab that can swallow the
+        # confirmation dialog's clicks — dismiss it first.
+        try:
+            if getattr(self, "menu_bar", None) is not None:
+                self.menu_bar.close_popup()
+        except tk.TclError:
+            pass
         if self._dirty and self._view_mode == "editor":
             if not ask_confirm(
                 self.root, "Unsaved lyrics",

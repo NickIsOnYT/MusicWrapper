@@ -10,6 +10,10 @@ MusicWrapper:
 - Added a button to show/hide the queue (persistent).
 - Fixed an issue with the wrapped data where separate artists in one album would create multiple entries.
 - Fixed an issue where album wrapped data would not use the album's cover art.
+- Added a setting that shows a button that refreshes the lyrics.
+- Fixed a few lyrics scroll bugs.
+- Added a setting to enable lyric click seeking (default = off)
+- Fixed an issue where clicking on a lyric would seek to it by default
 
 Font editor:
 
@@ -19,4 +23,4 @@ Font editor:
 - Added undo & redo buttons (Ctrl+Z / Ctrl+Y).
 - Added pin and no-interact buttons to the lyrics preview window.
 - Added copy & paste to the right-click menu of lyric lines.
-- Fixed new lyric lines being stamped with the previous line's timestamp instead of the playhead position.
+- Fixed new lyric lines being stamped with the previous line's timestamp instead of the playhead position. (if your playhead was before the lyric in front)

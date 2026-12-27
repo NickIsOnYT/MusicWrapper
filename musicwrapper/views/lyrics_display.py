@@ -39,6 +39,11 @@ class LyricsDisplay(ttk.Frame):
         self._scroll_current: float = 0.0
         self._resize_after: str | None = None
         self._resize_fine_after: str | None = None
+        self._recenter_after: str | None = None
+        self._recenter_retries = 0
+        self._refine_after: str | None = None
+        self._refine_retries = 0
+        self._fine_iters = 0
         self._last_width = 0
         self._last_height = 0
         self._base_active_pt = 17
@@ -92,6 +97,29 @@ class LyricsDisplay(ttk.Frame):
         self._active_index = new_index
         self._apply_active_tags(old_index, new_index)
         self._scroll_to_active(animate=True)
+
+    def recenter(self) -> None:
+        """Scroll the active lyric back to center once the widget has been
+        re-shown and its geometry has settled."""
+        if self._recenter_after is not None:
+            try:
+                self.after_cancel(self._recenter_after)
+            except tk.TclError:
+                pass
+        self._recenter_retries = 0
+        self._recenter_after = self.after_idle(self._do_recenter)
+
+    def _do_recenter(self) -> None:
+        self._recenter_after = None
+        if self._viewport_ready():
+            self._recenter_retries = 0
+            self._scroll_to_active(animate=False)
+            return
+        # Geometry may not have settled yet right after grid(); retry a
+        # few times, then give up (widget may legitimately be hidden).
+        self._recenter_retries += 1
+        if self._recenter_retries <= 10:
+            self._recenter_after = self.after(50, self._do_recenter)
 
     def refresh_theme(self, surface: str | None = None) -> None:
         if surface is not None:
@@ -263,14 +291,14 @@ class LyricsDisplay(ttk.Frame):
                            else self._base_muted_pt)
                 note_tag = self._chunk_tag(note_state, align, frozenset(),
                                            note_pt)
-                row_starts.append(self.text.index("end"))
+                row_starts.append(self.text.index("end-1c"))
                 self._line_render.append((rows, align, dehl, row_starts))
                 self.text.insert("end", "♪", (note_tag,))
             else:
                 for r_idx, row in enumerate(rows):
                     if r_idx > 0:
                         self.text.insert("end", "\n", (base_tag,))
-                    row_starts.append(self.text.index("end"))
+                    row_starts.append(self.text.index("end-1c"))
                     if not row:
                         self.text.insert("end", " ", (base_tag,))
                         continue
@@ -470,27 +498,22 @@ class LyricsDisplay(ttk.Frame):
         except tk.TclError:
             bot_idx = row_starts[-1] if row_starts else end
         try:
+            # dlineinfo can report stale positions until pending scroll
+            # geometry is processed.
+            self.text.update_idletasks()
             d_top = self.text.dlineinfo(top_idx)
             d_bot = self.text.dlineinfo(bot_idx)
         except tk.TclError:
             return None
-        mid_row = (row_starts[len(row_starts) // 2]
-                   if row_starts else start)
-        if d_top is not None and d_bot is not None:
-            # Centre the whole block: midpoint between the top edge of the
-            # first display line and the bottom edge of the last one. This
-            # stays correct for [L] rows and lines that wrap.
-            block_cy = (d_top[1] + d_bot[1] + d_bot[3]) / 2.0
-        else:
-            try:
-                dline = self.text.dlineinfo(mid_row)
-            except tk.TclError:
-                dline = None
-            if dline is None:
-                dline = d_top if d_top is not None else d_bot
-            if dline is None:
-                return None
-            block_cy = dline[1] + dline[3] / 2.0
+        if d_top is None or d_bot is None:
+            # Only part of the block is on screen (common for wrapped
+            # lyrics) — a partial measurement gives a wrong target, so
+            # keep refining until the whole block is visible.
+            return None
+        # Centre the whole block: midpoint between the top edge of the
+        # first display line and the bottom edge of the last one. This
+        # stays correct for [L] rows and lines that wrap.
+        block_cy = (d_top[1] + d_bot[1] + d_bot[3]) / 2.0
         view_h = max(1, self.text.winfo_height())
         dy = block_cy - view_h / 2.0
         first, last = self.text.yview()
@@ -505,28 +528,120 @@ class LyricsDisplay(ttk.Frame):
         """Nudge the scroll so the active line is exactly centered, using
         real pixel positions once the line is on screen."""
         idx = self._active_index
-        if idx is None:
+        if idx is None or not self._viewport_ready():
             return
         target = self._center_fraction_for(idx)
         if target is None:
+            self._refine_step(idx)
             return
         try:
             first, _last = self.text.yview()
         except tk.TclError:
             return
         if abs(target - first) < 0.0005:
+            self._refine_retries = 0
+            self._fine_iters = 0
             return
+        # Keep _fine_center_idx set so the scroll completion re-measures
+        # and corrects again — a single measurement can be thrown off by
+        # a relayout mid-scroll.
+        self._fine_iters += 1
+        if self._fine_iters > 8:
+            self._fine_center_idx = None
+            self._fine_iters = 0
+            return
+        self._fine_center_idx = idx
         self._scroll_current = first
         self._scroll_target = target
         self._start_scroll_animation()
 
+    def _refine_step(self, idx: int) -> None:
+        """The target line is still offscreen, so the estimate overshot.
+        Nudge the viewport toward it and retry a bounded number of times."""
+        if (self._refine_retries <= 0 or self._refine_after is not None
+                or self._scroll_after is not None):
+            # Don't nudge while a scroll animation is still running — its
+            # per-tick yview_moveto would stomp the correction.
+            return
+        self._refine_retries -= 1
+        try:
+            self.text.update_idletasks()
+            h = max(1, self.text.winfo_height())
+            top_pos = self.text.index("@0,0")
+            bot_pos = self.text.index(f"@0,{h - 1}")
+        except tk.TclError:
+            return
+        s, _end = self._line_ranges[idx]
+        row_starts = (self._line_render[idx][3]
+                      if idx < len(self._line_render) else [])
+        target_pos = row_starts[0] if row_starts else s
+        target_line = int(target_pos.split(".")[0])
+        top_line = int(top_pos.split(".")[0])
+        bot_line = int(bot_pos.split(".")[0])
+        # Compare character lines, not scroll fractions — the two diverge
+        # with mixed font sizes, which made the old direction test oscillate.
+        if target_line < top_line:
+            delta = -int(h * 0.6)
+        elif target_line > bot_line:
+            delta = int(h * 0.6)
+        else:
+            # Char line is in range but the block may still be partially
+            # offscreen (wrapped lines): check which end is missing.
+            try:
+                _s, end = self._line_ranges[idx]
+                d_top = self.text.dlineinfo(target_pos)
+                d_bot = self.text.dlineinfo(f"{end}-1c")
+            except tk.TclError:
+                d_top = d_bot = None
+            if d_top is None and d_bot is not None:
+                delta = -int(h * 0.6)
+            elif d_bot is None and d_top is not None:
+                delta = int(h * 0.6)
+            else:
+                delta = 0
+        try:
+            if delta:
+                first, last = self.text.yview()
+                vis_span = max(0.0001, last - first)
+                # Pixels -> yview fraction: vis_span == h / scrollable_px.
+                df = delta * vis_span / h
+                new_first = max(0.0, min(max(0.0, 1.0 - vis_span),
+                                         first + df))
+                self.text.yview_moveto(new_first)
+                self._scroll_current = new_first
+            self._refine_after = self.after(80, self._refine_tick)
+        except tk.TclError:
+            pass
+
+    def _refine_tick(self) -> None:
+        self._refine_after = None
+        self._fine_center_active()
+
+    def _viewport_ready(self) -> bool:
+        """True when the text widget has real, settled geometry.
+
+        While hidden or mid-relayout ``yview`` can transiently report the
+        whole content as visible (span ≈ 1), which would collapse any scroll
+        target to 0 and fling the lyrics back to the top.
+        """
+        try:
+            if not self.text.winfo_ismapped():
+                return False
+            if self.text.winfo_height() < 20:
+                return False
+            first, last = self.text.yview()
+        except tk.TclError:
+            return False
+        return (last - first) <= 0.98
+
     def _scroll_to_active(self, *, animate: bool = True) -> None:
-        if not self._line_ranges:
+        if not self._line_ranges or not self._viewport_ready():
             return
         target_idx = 0 if self._active_index is None else self._active_index
         if target_idx < 0 or target_idx >= len(self._line_ranges):
             return
         start, end = self._line_ranges[target_idx]
+        self._fine_iters = 0
         try:
             self.text.update_idletasks()
             # Exact pixel centering when the target line is already visible;
@@ -557,11 +672,13 @@ class LyricsDisplay(ttk.Frame):
                 self._fine_center_idx = None
                 self.text.yview_moveto(target)
                 self._scroll_current = target
+                self._refine_retries = 12
                 self._fine_center_active()
                 return
             self._scroll_target = target
             self._scroll_current = first_vis
             self._fine_center_idx = target_idx
+            self._refine_retries = 12
             self._start_scroll_animation()
         except tk.TclError:
             pass
@@ -580,9 +697,9 @@ class LyricsDisplay(ttk.Frame):
             except tk.TclError:
                 pass
             self._scroll_current = self._scroll_target
-            pending = self._fine_center_idx
+            done = self._fine_center_idx
             self._fine_center_idx = None
-            if pending is not None:
+            if done is not None:
                 self._fine_center_active()
             return
         self._scroll_current += diff * 0.28
@@ -644,6 +761,13 @@ class LyricsDisplay(ttk.Frame):
 
     def _on_mousewheel(self, event: tk.Event) -> str:
         delta = -1 if event.delta > 0 else 1
+        self._refine_retries = 0
+        if self._refine_after is not None:
+            try:
+                self.after_cancel(self._refine_after)
+            except tk.TclError:
+                pass
+            self._refine_after = None
         try:
             self.text.yview_scroll(delta * 2, "units")
         except tk.TclError:
@@ -654,7 +778,8 @@ class LyricsDisplay(ttk.Frame):
         if event.widget is not self:
             return
         for after_id in (self._scroll_after, self._resize_after,
-                         self._resize_fine_after, self._trans_after):
+                         self._resize_fine_after, self._trans_after,
+                         self._recenter_after, self._refine_after):
             if after_id is not None:
                 try:
                     self.after_cancel(after_id)

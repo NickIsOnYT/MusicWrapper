@@ -48,6 +48,7 @@ class PlayerScreen(ttk.Frame):
         self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
         self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
         self._lyrics_hide_info = self._setting_flag("lyrics_hide_info", "0")
+        self._lyrics_click_seek = self._setting_flag("lyrics_click_seek", "0")
         self._lyrics_after: str | None = None
         self._lyrics_revision: Any = None
         self._current_track: dict[str, Any] | None = None
@@ -106,25 +107,31 @@ class PlayerScreen(ttk.Frame):
             kind="normal", surface=theme.BG, radius=8,
         )
         self.lyrics_toggle_button.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.lyrics_refresh_button = RoundButton(
+            header, text="Refresh lyrics",
+            icon=self._icon("repeat", 14), command=self._refresh_lyrics,
+            kind="normal", surface=theme.BG, radius=8,
+        )
+        self.lyrics_refresh_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
         self.viz_toggle_button = RoundButton(
             header, text="Show visualizer",
             icon=self._icon("music", 14), command=self._toggle_visualizer,
             kind="normal", surface=theme.BG, radius=8,
         )
-        self.viz_toggle_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        self.viz_toggle_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
         self.queue_toggle_button = RoundButton(
             header, text="Hide queue",
             icon=self._icon("playlist", 14), command=self._toggle_queue,
             kind="normal", surface=theme.BG, radius=8,
         )
-        self.queue_toggle_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
+        self.queue_toggle_button.grid(row=0, column=4, sticky="e", padx=(0, 8))
         self.back_button = RoundButton(
             header, text="Back to library",
             icon=self._icon("collapse", 16),
             command=self.app.hide_player_screen, kind="normal",
             surface=theme.BG, radius=8,
         )
-        self.back_button.grid(row=0, column=4, sticky="e")
+        self.back_button.grid(row=0, column=5, sticky="e")
 
         self._build_details()
         self._build_queue()
@@ -625,15 +632,32 @@ class PlayerScreen(ttk.Frame):
         self._lyrics_enabled = self._setting_flag("lyrics_enabled", "0")
         self._lyrics_visible = self._setting_flag("lyrics_visible", "0")
         self._lyrics_hide_info = self._setting_flag("lyrics_hide_info", "0")
+        self._lyrics_refresh_enabled = self._setting_flag(
+            "lyrics_refresh_button", "0"
+        )
+        self._lyrics_click_seek = self._setting_flag("lyrics_click_seek", "0")
         if not hasattr(self, "lyrics_toggle_button"):
             return
         if not self._lyrics_enabled:
             self._lyrics_visible = False
             self.lyrics_toggle_button.grid_remove()
+            if hasattr(self, "lyrics_refresh_button"):
+                self.lyrics_refresh_button.grid_remove()
             self._sync_lyrics_widgets()
             return
         self.lyrics_toggle_button.grid()
+        if self._lyrics_refresh_enabled:
+            self.lyrics_refresh_button.grid()
+        else:
+            self.lyrics_refresh_button.grid_remove()
         self._sync_lyrics_widgets()
+
+    def _refresh_lyrics(self) -> None:
+        """Force a lyrics reload for the current track."""
+        self._reload_current_lyrics(force=True)
+        if hasattr(self, "lyrics_display"):
+            self.lyrics_display.update_position(self._position)
+            self.lyrics_display.recenter()
 
     def set_lyrics_visible(self, visible: bool) -> None:
         self._lyrics_visible = bool(visible) and self._lyrics_enabled
@@ -646,10 +670,15 @@ class PlayerScreen(ttk.Frame):
     def _sync_lyrics_widgets(self) -> None:
         if not hasattr(self, "lyrics_toggle_button"):
             return
+        self.lyrics_display._on_seek_ms = (
+            self._seek_from_lyrics if self._lyrics_click_seek else None
+        )
         self.lyrics_toggle_button.set_text(
             "Hide lyrics" if self._lyrics_visible else "Show lyrics"
         )
         if self._lyrics_visible:
+            was_hidden = not getattr(self, "_lyrics_displayed", False)
+            self._lyrics_displayed = True
             if self._lyrics_hide_info:
                 # Minimal mode: lyrics take over the whole details panel.
                 self._track_info_frame.grid_remove()
@@ -670,9 +699,12 @@ class PlayerScreen(ttk.Frame):
                 )
             self._reload_current_lyrics(force=True)
             self.lyrics_display.update_position(self._position)
+            if was_hidden:
+                self.lyrics_display.recenter()
             if self._playing:
                 self._schedule_lyrics_poll()
         else:
+            self._lyrics_displayed = False
             self.lyrics_display.grid_remove()
             self._track_info_frame.grid(row=0, column=0, sticky="n")
             self.title_label.configure(wraplength=440)

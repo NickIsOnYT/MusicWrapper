@@ -109,6 +109,12 @@ class SettingsView(ttk.Frame):
         self.lyrics_hide_info = tk.BooleanVar(
             value=self._lyrics_hide_info()
         )
+        self.lyrics_refresh_button = tk.BooleanVar(
+            value=self._lyrics_refresh_button()
+        )
+        self.lyrics_click_seek = tk.BooleanVar(
+            value=self._lyrics_click_seek()
+        )
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
         )
@@ -699,6 +705,28 @@ class SettingsView(ttk.Frame):
             text="Useful on smaller screens: the lyrics take over the whole panel.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(
+            lyrics_card,
+            text="Show a refresh lyrics button in the fullscreen player",
+            variable=self.lyrics_refresh_button, style="Settings.TCheckbutton",
+            command=self._toggle_lyrics_refresh_button,
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            lyrics_card,
+            text="Reloads the current track's lyrics on demand.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(
+            lyrics_card,
+            text="Seek to a lyric when clicking it",
+            variable=self.lyrics_click_seek, style="Settings.TCheckbutton",
+            command=self._toggle_lyrics_click_seek,
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            lyrics_card,
+            text="Off by default so stray clicks don't interrupt playback.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
 
         visualizer = self._card(tab, "Visualizer")
         ttk.Checkbutton(
@@ -1230,6 +1258,28 @@ class SettingsView(ttk.Frame):
 
     def _toggle_lyrics_hide_info(self) -> None:
         self.app.set_lyrics_hide_info(bool(self.lyrics_hide_info.get()))
+
+    def _lyrics_refresh_button(self) -> bool:
+        try:
+            return (self.app.db.get_setting("lyrics_refresh_button", "0")
+                    or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_lyrics_refresh_button(self) -> None:
+        self.app.set_lyrics_refresh_button(
+            bool(self.lyrics_refresh_button.get())
+        )
+
+    def _lyrics_click_seek(self) -> bool:
+        try:
+            return (self.app.db.get_setting("lyrics_click_seek", "0")
+                    or "0") == "1"
+        except Exception:
+            return False
+
+    def _toggle_lyrics_click_seek(self) -> None:
+        self.app.set_lyrics_click_seek(bool(self.lyrics_click_seek.get()))
 
     def _speed_controls_enabled(self) -> bool:
         try:
