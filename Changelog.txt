@@ -4,10 +4,12 @@ MusicWrapper:
 
 - Fixed the active lyric not staying centered in the lyrics display when scrolling.
 - Fixed an issue where the cover art for tracks using the metadata sidecar were not being displayed in the wrapped ui.
-- Added a "retake media keys" button to settings
-- Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses
-- Made media keys more responsive by integrating with Windows media session controls (this should finally fix media keys with bluetooth headsets)
-- Added a button to show/hide the queue (persistent)
+- Added a "retake media keys" button to settings.
+- Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses.
+- Made media keys more responsive by integrating with Windows media session controls (this should finally fix media keys with bluetooth headsets).
+- Added a button to show/hide the queue (persistent).
+- Fixed an issue with the wrapped data where separate artists in one album would create multiple entries.
+- Fixed an issue where album wrapped data would not use the album's cover art.
 
 Font editor:
 

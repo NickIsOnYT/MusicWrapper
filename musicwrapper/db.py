@@ -2384,16 +2384,31 @@ class Database:
                    ORDER BY plays DESC, seconds DESC, title COLLATE NOCASE
                    LIMIT 10"""
             ).fetchall()
-            top_albums = c.execute(
-                f"""SELECT {album_expr} AS album, {artist_expr} AS artist, COUNT(*) AS plays,
-                          COALESCE(SUM(p.listened_seconds), 0) AS seconds,
-                          MIN({art_key_expr}) AS art_key, MIN(t.id) AS rep_track_id
+            # Per-track aggregates; albums are merged in Python below using
+            # album_identity_key so entries follow the same grouping rules
+            # (artist/folder splits, manual groups) as the library sidebar.
+            album_track_rows = c.execute(
+                f"""SELECT p.track_id AS track_id,
+                          {artist_expr} AS artist, {album_expr} AS album,
+                          {art_key_expr} AS art_key, t.path AS path,
+                          COUNT(*) AS plays,
+                          COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {album_expr} NOT IN ('', 'Unknown Album')
-                   GROUP BY {album_expr} COLLATE NOCASE, {artist_expr} COLLATE NOCASE
-                   ORDER BY plays DESC, seconds DESC
-                   LIMIT 10"""
+                   GROUP BY p.track_id
+                   ORDER BY plays DESC, seconds DESC"""
+            ).fetchall()
+            # Every library track's effective album/art, so merged Wrapped
+            # albums can show the same cover art the sidebar picks (the
+            # lexicographically largest art_key across all album tracks,
+            # including ones that were never played).
+            album_art_rows = c.execute(
+                f"""SELECT t.id AS track_id, {artist_expr} AS artist,
+                          {album_expr} AS album, {art_key_expr} AS art_key,
+                          t.path AS path
+                   FROM tracks t
+                   LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id"""
             ).fetchall()
             top_genres = c.execute(
                 f"""SELECT {genre_expr} AS name, COUNT(*) AS plays,
@@ -2470,6 +2485,99 @@ class Database:
         longest_streak = _longest_streak(dates)
         peak_hour = max(range(24), key=lambda h: (hour_plays[h], hour_seconds[h]), default=0)
         peak_month = max(range(12), key=lambda m: (month_plays[m], month_seconds[m]), default=0)
+
+        # Merge per-track album rows into album entries using the same
+        # identity rules as the library sidebar, so an album shared by
+        # several artist strings becomes a single entry.
+        try:
+            album_splits = self.album_splits()
+        except Exception:
+            album_splits = {}
+        try:
+            album_groups = self.album_groups()
+        except Exception:
+            album_groups = {}
+        group_tracks = (album_groups or {}).get("tracks") or {}
+
+        # Canonical cover art per album identity, mirroring the sidebar's
+        # "largest art_key wins" rule across every track in the album.
+        canonical_art: dict[str, str] = {}
+        for row in album_art_rows:
+            try:
+                track_id = int(row["track_id"])
+            except (TypeError, ValueError):
+                continue
+            art_key = row["art_key"]
+            if not art_key:
+                continue
+            key = album_identity_key(
+                row["album"], row["artist"], row["path"],
+                album_splits, group_tracks.get(track_id),
+            )
+            if key not in canonical_art or str(art_key) > str(canonical_art[key]):
+                canonical_art[key] = art_key
+
+        merged_albums: dict[str, dict[str, Any]] = {}
+        for row in album_track_rows:
+            try:
+                track_id = int(row["track_id"])
+            except (TypeError, ValueError):
+                continue
+            plays = int(row["plays"] or 0)
+            seconds = float(row["seconds"] or 0)
+            key = album_identity_key(
+                row["album"], row["artist"], row["path"],
+                album_splits, group_tracks.get(track_id),
+            )
+            entry = merged_albums.get(key)
+            if entry is None:
+                entry = merged_albums[key] = {
+                    "album": str(row["album"] or ""),
+                    "artist_plays": {},
+                    "plays": 0, "seconds": 0.0,
+                    "art_key": None, "rep_track_id": track_id,
+                    "rep_plays": -1,
+                }
+            entry["plays"] += plays
+            entry["seconds"] += seconds
+            # Artist tags can list collaborations ("A, B"); count each
+            # name separately so the subtitle doesn't repeat shared names.
+            for part in str(row["artist"] or "").replace(";", ",").split(","):
+                name = part.strip()
+                if name:
+                    entry["artist_plays"][name] = (
+                        entry["artist_plays"].get(name, 0) + plays
+                    )
+            if plays > entry["rep_plays"]:
+                entry["rep_plays"] = plays
+                entry["rep_track_id"] = track_id
+            # The album's canonical art (all tracks, like the sidebar)
+            # includes every played track, so it is always the best pick.
+            entry["art_key"] = canonical_art.get(key)
+
+        top_albums = []
+        for entry in merged_albums.values():
+            artists = sorted(
+                entry["artist_plays"].items(),
+                key=lambda kv: (-kv[1], kv[0].casefold(), kv[0]),
+            )
+            names = [name for name, _ in artists]
+            subtitle = ", ".join(names[:3])
+            if len(names) > 3:
+                subtitle += ", …"
+            top_albums.append({
+                "album": entry["album"],
+                "artist": subtitle,
+                "plays": entry["plays"],
+                "seconds": entry["seconds"],
+                "art_key": entry["art_key"],
+                "rep_track_id": entry["rep_track_id"],
+            })
+        top_albums.sort(
+            key=lambda r: (-int(r["plays"]), -float(r["seconds"]),
+                           str(r["album"]).casefold())
+        )
+        top_albums = top_albums[:10]
 
         track_items = [dict(r) for r in top_tracks]
         album_items = [dict(r) for r in top_albums]
