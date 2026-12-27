@@ -29,6 +29,19 @@ _FONT_CACHE: OrderedDict[tuple[int, str], ImageFont.FreeTypeFont] = OrderedDict(
 _FONT_CACHE_LIMIT = 64
 
 
+def _item_art(item: dict[str, Any], size: int, bg: str) -> Image.Image:
+    """Artwork for a Wrapped row: custom album cover, else embedded art."""
+    cover = item.get("cover")
+    if cover:
+        image = artwork.cover_from_bytes(cover, size, bg)
+        if image is not None:
+            return image
+    art = artwork.load_art(item.get("art_key"), size)
+    if art is None:
+        art = artwork.placeholder(size, bg)
+    return art
+
+
 def _font(size: int, weight: str = "regular") -> ImageFont.ImageFont:
     key = (size, weight)
     cached = _FONT_CACHE.get(key)
@@ -275,9 +288,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
         peak = max([t.get("plays", 0) for t in tracks] or [1])
         for index, track in enumerate(tracks):
             row_y = panel_y + 10 + index * row_h
-            art = artwork.load_art(track.get("art_key"), u(40))
-            if art is None:
-                art = artwork.placeholder(u(40), bar_bg)
+            art = _item_art(track, u(40), bar_bg)
             base.paste(
                 artwork.rounded(art, u(6), bar_bg),
                 (u(x + 16), u(row_y)),
@@ -368,9 +379,7 @@ def generate_poster(stats: dict[str, Any], path: str | os.PathLike[str],
             return panel_y + panel_h
         for index, album in enumerate(albums):
             row_y = panel_y + 8 + index * row_h
-            art = artwork.load_art(album.get("art_key"), u(30))
-            if art is None:
-                art = artwork.placeholder(u(30), bar_bg)
+            art = _item_art(album, u(30), bar_bg)
             base.paste(
                 artwork.rounded(art, u(4), bar_bg),
                 (u(x + 14), u(row_y + 8)),

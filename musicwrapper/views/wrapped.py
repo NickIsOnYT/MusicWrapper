@@ -179,7 +179,9 @@ class WrappedView(ttk.Frame):
             row.pack(fill="x", pady=(0, 7))
             column = 0
             if art:
-                image = artwork.cover_photo(item.get("art_key"), 36, row)
+                image = artwork.album_cover_photo(
+                    item.get("cover"), item.get("art_key"), 36, row
+                )
                 self._art_photos.append(image)
                 label = tk.Label(row, image=image, bg=theme.PANEL, bd=0)
                 label.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 10))
@@ -411,6 +413,7 @@ class WrappedView(ttk.Frame):
                 "value": formatting.plays_label(int(track.get("plays", 0))),
                 "fraction": track.get("plays", 0) / peak if peak else 0,
                 "art_key": track.get("art_key"),
+                "cover": track.get("cover"),
                 "raw": track,
             }
             for track in tracks
@@ -432,6 +435,7 @@ class WrappedView(ttk.Frame):
                 "value": formatting.plays_label(int(album.get("plays", 0))),
                 "fraction": album.get("plays", 0) / peak if peak else 0,
                 "art_key": album.get("art_key"),
+                "cover": album.get("cover"),
                 "raw": album,
             }
             for album in albums

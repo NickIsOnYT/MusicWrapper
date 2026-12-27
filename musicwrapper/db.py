@@ -2274,16 +2274,18 @@ class Database:
             c.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS _wrapped_meta "
                 "(track_id INTEGER PRIMARY KEY, title TEXT, artist TEXT, "
-                "album TEXT, genre TEXT)"
+                "album TEXT, genre TEXT, art_key TEXT)"
             )
             c.execute("DELETE FROM _wrapped_meta")
             if metadata_overrides:
                 c.executemany(
                     "INSERT INTO _wrapped_meta "
-                    "(track_id, title, artist, album, genre) VALUES (?, ?, ?, ?, ?)",
+                    "(track_id, title, artist, album, genre, art_key) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     [
                         (int(track_id), meta.get("title"), meta.get("artist"),
-                         meta.get("album"), meta.get("genre"))
+                         meta.get("album"), meta.get("genre"),
+                         meta.get("art_key"))
                         for track_id, meta in metadata_overrides.items()
                     ],
                 )
@@ -2291,6 +2293,11 @@ class Database:
             artist_expr = "COALESCE(wm.artist, t.artist)"
             album_expr = "COALESCE(wm.album, t.album)"
             genre_expr = "COALESCE(wm.genre, t.genre)"
+            # Sidecar art_key: NULL = no override, '' = art removed, else key.
+            art_key_expr = (
+                "CASE WHEN wm.art_key IS NULL THEN t.art_key "
+                "WHEN wm.art_key = '' THEN NULL ELSE wm.art_key END"
+            )
             if all_time and settings.pause_enabled:
                 span = c.execute(
                     "SELECT MIN(started_at) AS min_ts, MAX(started_at) AS max_ts FROM plays"
@@ -2369,7 +2376,7 @@ class Database:
             top_tracks = c.execute(
                 f"""SELECT t.id, {title_expr} AS title, {artist_expr} AS artist,
                           {album_expr} AS album, {genre_expr} AS genre, t.duration,
-                          t.art_key, COUNT(*) AS plays,
+                          {art_key_expr} AS art_key, t.path, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds
                    FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
@@ -2380,7 +2387,7 @@ class Database:
             top_albums = c.execute(
                 f"""SELECT {album_expr} AS album, {artist_expr} AS artist, COUNT(*) AS plays,
                           COALESCE(SUM(p.listened_seconds), 0) AS seconds,
-                          MIN(t.art_key) AS art_key
+                          MIN({art_key_expr}) AS art_key, MIN(t.id) AS rep_track_id
                    FROM _wrapped_plays p JOIN tracks t ON t.id = p.track_id
                    LEFT JOIN _wrapped_meta wm ON wm.track_id = t.id
                    WHERE {album_expr} NOT IN ('', 'Unknown Album')
@@ -2464,6 +2471,10 @@ class Database:
         peak_hour = max(range(24), key=lambda h: (hour_plays[h], hour_seconds[h]), default=0)
         peak_month = max(range(12), key=lambda m: (month_plays[m], month_seconds[m]), default=0)
 
+        track_items = [dict(r) for r in top_tracks]
+        album_items = [dict(r) for r in top_albums]
+        self._apply_wrapped_album_covers(track_items, album_items)
+
         stats = {
             "year": year,
             "plays": int(totals["plays"] or 0),
@@ -2472,8 +2483,8 @@ class Database:
             "artists": int(totals["artists"] or 0),
             "albums": int(totals["albums"] or 0),
             "top_artists": [dict(r) for r in top_artists],
-            "top_tracks": [dict(r) for r in top_tracks],
-            "top_albums": [dict(r) for r in top_albums],
+            "top_tracks": track_items,
+            "top_albums": album_items,
             "top_genres": [dict(r) for r in top_genres],
             "month_plays": month_plays,
             "month_seconds": month_seconds,
@@ -2491,6 +2502,85 @@ class Database:
             "has_data": int(totals["plays"] or 0) > 0,
         }
         return stats
+
+    def _apply_wrapped_album_covers(
+        self,
+        tracks: list[dict[str, Any]],
+        albums: list[dict[str, Any]],
+    ) -> None:
+        """Attach custom album cover overrides to Wrapped top lists.
+
+        Mirrors the sidebar: a cover row either supplies image bytes
+        (``cover``) or a chosen song ``art_key`` that replaces the default.
+        """
+        try:
+            covers = self.album_covers()
+        except Exception:
+            return
+        if not covers:
+            return
+        try:
+            splits = self.album_splits()
+        except Exception:
+            splits = {}
+        try:
+            groups = self.album_groups()
+        except Exception:
+            groups = {}
+        group_tracks = groups.get("tracks") if isinstance(groups, dict) else None
+        group_tracks = group_tracks or {}
+
+        rep_ids: list[int] = []
+        for row in albums:
+            try:
+                rep_ids.append(int(row.get("rep_track_id")))
+            except (TypeError, ValueError):
+                pass
+        rep_paths: dict[int, Any] = {}
+        if rep_ids:
+            marks = ",".join("?" for _ in rep_ids)
+            with self._lock:
+                for r in self._conn.execute(
+                    f"SELECT id, path FROM tracks WHERE id IN ({marks})",
+                    tuple(rep_ids),
+                ):
+                    rep_paths[int(r["id"])] = r["path"]
+
+        def apply(row: dict[str, Any], key: str | None) -> None:
+            if not key:
+                return
+            cover = covers.get(key)
+            if not cover:
+                return
+            if cover.get("cover"):
+                row["cover"] = cover["cover"]
+            if cover.get("art_key"):
+                row["art_key"] = cover["art_key"]
+
+        for row in tracks:
+            try:
+                track_id = int(row.get("id"))
+            except (TypeError, ValueError):
+                track_id = None
+            apply(row, album_identity_key(
+                row.get("album"), row.get("artist"), row.get("path"),
+                splits,
+                group_tracks.get(track_id) if track_id is not None else None,
+            ))
+        for row in albums:
+            try:
+                track_id = int(row.get("rep_track_id"))
+            except (TypeError, ValueError):
+                track_id = None
+            if track_id is None:
+                continue
+            apply(row, album_identity_key(
+                row.get("album"), row.get("artist"), rep_paths.get(track_id),
+                splits, group_tracks.get(track_id),
+            ))
+        for row in tracks + albums:
+            row.pop("rep_track_id", None)
+            row.pop("path", None)
 
     def album_art_key(self, album: str, artist: str) -> str | None:
         with self._lock:

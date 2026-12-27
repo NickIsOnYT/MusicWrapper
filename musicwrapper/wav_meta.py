@@ -419,10 +419,11 @@ class WavMetaStore:
         return total
 
     def wrapped_overrides(self) -> dict[int, dict[str, Any]]:
-        """Return text metadata overrides used by Wrapped's SQL aggregations."""
+        """Return metadata overrides used by Wrapped's SQL aggregations."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT track_id, title, artist, album, genre FROM wav_metadata"
+                "SELECT track_id, title, artist, album, genre, art_key "
+                "FROM wav_metadata"
             ).fetchall()
         return {int(row["track_id"]): dict(row) for row in rows}
 
