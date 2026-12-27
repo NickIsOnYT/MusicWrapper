@@ -1,26 +1,6 @@
-v1.1.3
 
 MusicWrapper:
 
-- Fixed the active lyric not staying centered in the lyrics display when scrolling.
-- Fixed an issue where the cover art for tracks using the metadata sidecar were not being displayed in the wrapped ui.
-- Added a "retake media keys" button to settings.
-- Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses.
-- Made media keys more responsive by integrating with Windows media session controls (this should finally fix media keys with bluetooth headsets).
-- Added a button to show/hide the queue (persistent).
-- Fixed an issue with the wrapped data where separate artists in one album would create multiple entries.
-- Fixed an issue where album wrapped data would not use the album's cover art.
-- Added a setting that shows a button that refreshes the lyrics.
-- Fixed a few lyrics scroll bugs.
-- Added a setting to enable lyric click seeking (default = off)
-- Fixed an issue where clicking on a lyric would seek to it by default
 
 Font editor:
 
-- Added a de-highlight tag so a lyric line is just a music note while it's active ([D]).
-- Added hover descriptions to the tag helper buttons.
-- Reduced the gap between rows created by the [L] line break tag.
-- Added undo & redo buttons (Ctrl+Z / Ctrl+Y).
-- Added pin and no-interact buttons to the lyrics preview window.
-- Added copy & paste to the right-click menu of lyric lines.
-- Fixed new lyric lines being stamped with the previous line's timestamp instead of the playhead position. (if your playhead was before the lyric in front)
