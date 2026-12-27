@@ -5,7 +5,10 @@ MusicWrapper:
 - Added song notes in the right-click menu of the library
 - Fixed an issue where scrolling up in the lyrics would show a black box
 - Added an option to hide the cover art, title, artist & album from the fullscreen player when lyrics is active (good for smaller displays)
-- Attempted to fix media keys AGAIN
+- Fixed media keys not reliably unpausing after a quick pause, and stopped the duplicate-press filter from swallowing genuine play/pause presses
+- Made Bluetooth headset media keys reliable by integrating with Windows media session controls
+- Added a "Retake media keys" button to the Playback settings to force MusicWrapper to reclaim the media keys
+- Added a button to the left of the fullscreen player's "Back to library" button to hide or show the queue
 - Fixed an issue where the lyrics animation would jolt sometimes
 
 Font editor:

@@ -1,13 +1,15 @@
 """Global media-key control for Bluetooth headsets and multimedia keyboards.
 
-Windows turns headset transport buttons and keyboard media keys into the
-standard ``VK_MEDIA_*`` virtual keys. Registering those keys as global hotkeys
-lets MusicWrapper respond while it is minimised to the tray or another window
-has focus, without needing a native media session.
+Keyboard media keys are captured with ``RegisterHotKey`` so MusicWrapper
+responds while it is minimised to the tray or another window has focus.  On
+Windows, a System Media Transport Controls (SMTC) session tied to the main
+window also receives Bluetooth AVRCP and ``WM_APPCOMMAND`` transport buttons,
+and exposes the current track and playback state to the OS media overlay.
 
 The hotkeys are owned by a small background thread with its own message loop.
-Commands are delivered to the callback on that thread, so callers should hand
-them to the UI thread (for example through a ``queue.Queue``).
+Commands are delivered from whichever listener thread saw the press, so
+callers should hand them to the UI thread (for example through a
+``queue.Queue``).
 """
 from __future__ import annotations
 
@@ -15,8 +17,9 @@ import ctypes
 import logging
 import os
 import threading
+import time
 from ctypes import wintypes
-from typing import Callable
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +28,12 @@ WM_QUIT = 0x0012
 WM_TIMER = 0x0113
 PM_NOREMOVE = 0x0000
 MOD_NOREPEAT = 0x4000
+_GA_ROOT = 2
+# Hotkeys and the media session can both report one physical press.  Collapse
+# only cross-source duplicates; fast consecutive presses from one source are
+# genuine.  A tiny same-source window absorbs repeated OS callbacks.
+_CROSS_SOURCE_DUPLICATE_WINDOW = 0.25
+_SAME_SOURCE_DUPLICATE_WINDOW = 0.03
 
 # Thread-message timer used to retry hotkey registration.  Another program
 # can steal a media key at runtime; when it exits we want to grab it back.
@@ -57,8 +66,29 @@ def available() -> bool:
     return os.name == "nt"
 
 
+def _top_level_hwnd(hwnd: int) -> int:
+    """Return the top-level window for a Tk widget handle."""
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        root = user32.GetAncestor(wintypes.HWND(hwnd), _GA_ROOT)
+        if root:
+            return int(root)
+    except Exception:
+        pass
+    return int(hwnd)
+
+
 class MediaKeyListener:
-    """Register the standard media keys and report presses to a callback."""
+    """Register the standard media keys and report presses to a callback.
+
+    On Windows, keyboard media keys are captured with global hotkeys and a
+    System Media Transport Controls session receives Bluetooth AVRCP and
+    WM_APPCOMMAND button presses.  The session also exposes the current track
+    to the Windows media controls and keeps the Play/Pause button in sync with
+    the playback state.
+    """
 
     def __init__(self, on_command: Callable[[str], None]):
         self._on_command = on_command
@@ -68,40 +98,57 @@ class MediaKeyListener:
         self._ready = threading.Event()
         self._stop = threading.Event()
         self._registered: tuple[str, ...] = ()
+        self._smtc: Any = None
+        self._smtc_token: Any = None
+        self._smtc_handler: Any = None
+        self._smtc_status: Any = None
+        self._smtc_type: Any = None
+        self._delivery_lock = threading.Lock()
+        self._last_delivery: dict[str, tuple[str, float]] = {}
 
     @property
     def registered(self) -> tuple[str, ...]:
         with self._lock:
             return self._registered
 
-    def start(self) -> bool:
-        """Start listening; return True if at least one media key is active."""
+    @property
+    def session_active(self) -> bool:
+        """Return whether the Windows media session is active."""
+        return self._smtc is not None
+
+    def start(self, hwnd: int | None = None) -> bool:
+        """Start listening; return True if hotkeys or a media session are active."""
         if not available():
             return False
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
-                return bool(self._registered)
-            self._ready.clear()
-            self._stop.clear()
-            self._registered = ()
-            thread = threading.Thread(
-                target=self._run, name="musicwrapper-media-keys", daemon=True
-            )
-            self._thread = thread
+            existing = self._thread is not None and self._thread.is_alive()
+            if not existing:
+                self._ready.clear()
+                self._stop.clear()
+                self._registered = ()
+                thread = threading.Thread(
+                    target=self._run, name="musicwrapper-media-keys", daemon=True
+                )
+                self._thread = thread
+        if existing:
+            if hwnd is not None:
+                self._start_session(hwnd)
+            return True
         thread.start()
         self._ready.wait(1.2)
         with self._lock:
             running = self._thread is thread and thread.is_alive()
-        if not running:
+        if hwnd is not None:
+            self._start_session(hwnd)
+        if not running and self._smtc is None:
             self.stop()
             return False
-        # Registration may be incomplete (another app can hold the keys);
-        # the worker keeps retrying, so the listener stays useful.
         return True
 
     def stop(self) -> None:
         """Unregister the hotkeys and stop the message-loop thread."""
         self._stop.set()
+        self._stop_session()
         with self._lock:
             thread, self._thread = self._thread, None
             thread_id, self._thread_id = self._thread_id, 0
@@ -115,6 +162,147 @@ class MediaKeyListener:
                 pass
         if thread is not threading.current_thread():
             thread.join(timeout=1.5)
+
+    # ----------------------------------------------------------- media session
+    def _start_session(self, hwnd: int) -> None:
+        if self._smtc is not None:
+            return
+        try:
+            import winrt.runtime as winrt_runtime
+            from winrt.windows.media import (
+                MediaPlaybackStatus,
+                MediaPlaybackType,
+                SystemMediaTransportControlsButton,
+            )
+            from winrt.windows.media.interop import get_for_window
+        except Exception as exc:
+            log.info("Windows media session controls unavailable: %s", exc)
+            return
+        try:
+            try:
+                winrt_runtime.init_apartment(
+                    winrt_runtime.ApartmentType.SINGLE_THREADED
+                )
+            except Exception:
+                pass
+            smtc = get_for_window(_top_level_hwnd(hwnd))
+            smtc.is_enabled = True
+            for name in (
+                "is_play_enabled", "is_pause_enabled", "is_next_enabled",
+                "is_previous_enabled", "is_stop_enabled",
+            ):
+                try:
+                    setattr(smtc, name, True)
+                except Exception:
+                    pass
+            commands = {
+                SystemMediaTransportControlsButton.PLAY: "play",
+                SystemMediaTransportControlsButton.PAUSE: "pause",
+                SystemMediaTransportControlsButton.STOP: "stop",
+                SystemMediaTransportControlsButton.NEXT: "next",
+                SystemMediaTransportControlsButton.PREVIOUS: "previous",
+            }
+
+            def on_button_pressed(_sender: Any, args: Any) -> None:
+                try:
+                    command = commands.get(args.button)
+                except Exception:
+                    command = None
+                if command is None:
+                    return
+                self._deliver(command, "session")
+
+            token = smtc.add_button_pressed(on_button_pressed)
+            smtc.playback_status = MediaPlaybackStatus.STOPPED
+            self._smtc = smtc
+            self._smtc_token = token
+            self._smtc_handler = on_button_pressed
+            self._smtc_status = MediaPlaybackStatus
+            self._smtc_type = MediaPlaybackType
+            log.info("Windows media session controls ready")
+        except Exception:
+            log.exception("Could not start Windows media session controls")
+
+    def _stop_session(self) -> None:
+        smtc, self._smtc = self._smtc, None
+        token, self._smtc_token = self._smtc_token, None
+        self._smtc_handler = None
+        if smtc is None:
+            return
+        if token is not None:
+            try:
+                smtc.remove_button_pressed(token)
+            except Exception:
+                pass
+        try:
+            smtc.is_enabled = False
+        except Exception:
+            pass
+        self._smtc_status = None
+        self._smtc_type = None
+
+    def set_track(self, track: dict[str, Any] | None) -> None:
+        """Show the current track in the Windows media session."""
+        smtc = self._smtc
+        if smtc is None:
+            return
+        try:
+            updater = smtc.display_updater
+            if not track:
+                updater.clear_all()
+                updater.update()
+                return
+            updater.type = self._smtc_type.MUSIC
+            props = updater.music_properties
+            props.title = str(track.get("title") or "")
+            props.artist = str(
+                track.get("artist") or track.get("album_artist") or ""
+            )
+            props.album_title = str(track.get("album") or "")
+            updater.update()
+        except Exception:
+            log.debug("Could not update the Windows media session", exc_info=True)
+
+    def update_playback_state(
+        self, playing: bool, has_track: bool = True
+    ) -> None:
+        """Keep the Windows media session status in sync with playback."""
+        smtc = self._smtc
+        statuses = self._smtc_status
+        if smtc is None or statuses is None:
+            return
+        try:
+            if not has_track:
+                smtc.playback_status = statuses.STOPPED
+            elif playing:
+                smtc.playback_status = statuses.PLAYING
+            else:
+                smtc.playback_status = statuses.PAUSED
+        except Exception:
+            log.debug("Could not update the Windows media session state",
+                      exc_info=True)
+
+    # ------------------------------------------------------------------ delivery
+    def _deliver(self, command: str, source: str) -> None:
+        key = "play_pause" if command in {"play", "pause", "toggle"} else command
+        now = time.monotonic()
+        with self._delivery_lock:
+            previous = self._last_delivery.get(key)
+            if previous is not None:
+                previous_source, previous_at = previous
+                window = (
+                    _CROSS_SOURCE_DUPLICATE_WINDOW
+                    if previous_source != source
+                    else _SAME_SOURCE_DUPLICATE_WINDOW
+                )
+                delta = now - previous_at
+                if 0.0 <= delta < window:
+                    return
+            self._last_delivery[key] = (source, now)
+        try:
+            self._on_command(command)
+        except Exception:
+            log.exception("Media-key handler failed")
 
     # ------------------------------------------------------------------ worker
     def _run(self) -> None:
@@ -165,10 +353,7 @@ class MediaKeyListener:
                     command = registered.get(int(msg.wParam))
                     if command is None:
                         continue
-                    try:
-                        self._on_command(command)
-                    except Exception:
-                        log.exception("Media-key handler failed")
+                    self._deliver(command, "hotkey")
         finally:
             try:
                 user32.KillTimer(None, _RETRY_TIMER_ID)

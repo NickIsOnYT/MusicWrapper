@@ -159,10 +159,11 @@ class MusicWrapperApp:
         self._tray: TrayIcon | None = None
         self._thumbar: thumbar.ThumbarButtons | None = None
         self._tray_events: queue.Queue[str] = queue.Queue()
-        self._media_events: queue.Queue[str] = queue.Queue()
+        self._media_events: queue.Queue[tuple[str, float] | str] = queue.Queue()
         self._media_listener: media_keys.MediaKeyListener | None = None
         self._media_poll_after: str | None = None
         self._media_last: dict[str, float] = {}
+        self._media_duplicate_window = 0.04
         self._hidden_to_tray = False
         self._tray_hidden_windows: list[tk.Misc] = []
         self._normal_geometry: str | None = None
@@ -566,6 +567,14 @@ class MusicWrapperApp:
         if self.player is not None:
             self.player.toggle()
 
+    def _play_media(self) -> None:
+        if self.player is not None:
+            self.player.play()
+
+    def _pause_media(self) -> None:
+        if self.player is not None:
+            self.player.pause()
+
     def _toggle_shuffle(self) -> None:
         if self.player is not None:
             self.player_bar.set_shuffle(self.player.toggle_shuffle())
@@ -664,18 +673,56 @@ class MusicWrapperApp:
                 "Media keys are already in use by another program."
             )
 
+    def retake_media_keys(self) -> bool:
+        """Re-register hotkeys and recreate the Windows media session."""
+        if not media_keys.available():
+            self.toast("Media-key control requires Windows.")
+            return False
+        if not self._media_keys_enabled():
+            self.toast("Enable media-key control first.")
+            return False
+        log.info("Retaking media keys")
+        self._stop_media_keys()
+        self._start_media_keys()
+        if self._media_listener is None:
+            self.toast("Could not take over the media keys.", 4200)
+            return False
+        self.toast("Media keys taken over.")
+        return True
+
+    def _enqueue_media_event(self, event: str) -> None:
+        """Timestamp media-key commands on the listener thread."""
+        self._media_events.put((event, time.monotonic()))
+
     def _start_media_keys(self) -> None:
         if self._media_listener is not None or not media_keys.available():
             return
-        listener = media_keys.MediaKeyListener(self._media_events.put)
-        if listener.start():
+        listener = media_keys.MediaKeyListener(self._enqueue_media_event)
+        try:
+            hwnd = int(self.root.winfo_id())
+        except tk.TclError:
+            hwnd = 0
+        if listener.start(hwnd or None):
             self._media_listener = listener
+            self._sync_media_session()
             self._schedule_media_poll()
-            log.info(
-                "Media keys ready: %s", ", ".join(listener.registered)
-            )
+            ready = list(listener.registered)
+            if listener.session_active:
+                ready.append("Windows media session")
+            log.info("Media keys ready: %s", ", ".join(ready))
         else:
             log.warning("No global media keys could be registered")
+
+    def _sync_media_session(self) -> None:
+        listener = self._media_listener
+        if listener is None:
+            return
+        player = self.player
+        track = player.current if player is not None else None
+        listener.set_track(track)
+        listener.update_playback_state(
+            bool(player is not None and player.playing), bool(track)
+        )
 
     def _stop_media_keys(self) -> None:
         if self._media_poll_after is not None:
@@ -3115,6 +3162,10 @@ class MusicWrapperApp:
         if screen is not None and self._player_expanded:
             screen.set_track(track)
         self.library_view.set_now_playing(track.get("id") if track else None)
+        if self._media_listener is not None:
+            self._media_listener.set_track(track)
+            if track is None:
+                self._media_listener.update_playback_state(False, False)
         self.mark_wrapped_dirty()
         self._update_title()
 
@@ -3126,6 +3177,9 @@ class MusicWrapperApp:
             screen.set_playing(playing)
         if self._thumbar is not None:
             self._thumbar.set_playing(playing)
+        if self._media_listener is not None:
+            has_track = self.player is not None and self.player.current is not None
+            self._media_listener.update_playback_state(playing, has_track)
 
     def _on_player_error(self, message: str) -> None:
         self.toast(message, 4200)
@@ -3393,24 +3447,35 @@ class MusicWrapperApp:
                 self._activate_window()
 
     def _poll_media_events(self) -> None:
-        events: list[str] = []
+        now = time.monotonic()
+        events: list[tuple[str, float]] = []
         while True:
             try:
-                events.append(self._media_events.get_nowait())
+                item = self._media_events.get_nowait()
             except queue.Empty:
                 break
-        now = time.monotonic()
-        for event in events:
-            # Bluetooth headsets and some keyboards deliver a media press as
-            # two near-simultaneous hotkey messages; collapse repeats so a
-            # play/pause pair does not cancel itself out.
+            if isinstance(item, tuple) and len(item) == 2:
+                event, received_at = str(item[0]), float(item[1])
+            else:
+                event, received_at = str(item), now
+            events.append((event, received_at))
+        for event, received_at in events:
+            # Bluetooth headsets and some keyboards can deliver one press as
+            # two near-simultaneous messages; collapse only those duplicates.
+            # Genuine presses (including a quick pause followed by unpause)
+            # must not be swallowed.
             last = self._media_last.get(event)
-            if last is not None and now - last < 0.28:
+            if (last is not None
+                    and 0.0 <= received_at - last < self._media_duplicate_window):
                 continue
-            self._media_last[event] = now
+            self._media_last[event] = received_at
             try:
                 if event == "toggle":
                     self._toggle_playback()
+                elif event == "play":
+                    self._play_media()
+                elif event == "pause":
+                    self._pause_media()
                 elif event == "next":
                     self._transport_next()
                 elif event == "previous":

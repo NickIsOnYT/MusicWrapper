@@ -36,6 +36,7 @@ class PlayerScreen(ttk.Frame):
         self._updating_shuffle = False
         self._queue_signature: Any = None
         self._queue_dirty = False
+        self._queue_visible = True
         self._queue_row_ids: list[Any] = []
         self._queue_row_keys: list[Any] = []
         self._icons: dict[tuple[str, int, str | None], ImageTk.PhotoImage] = {}
@@ -111,16 +112,23 @@ class PlayerScreen(ttk.Frame):
             kind="normal", surface=theme.BG, radius=8,
         )
         self.viz_toggle_button.grid(row=0, column=2, sticky="e", padx=(0, 8))
+        self.queue_toggle_button = RoundButton(
+            header, text="Hide queue",
+            icon=self._icon("playlist", 14), command=self._toggle_queue,
+            kind="normal", surface=theme.BG, radius=8,
+        )
+        self.queue_toggle_button.grid(row=0, column=3, sticky="e", padx=(0, 8))
         self.back_button = RoundButton(
             header, text="Back to library",
             icon=self._icon("collapse", 16),
             command=self.app.hide_player_screen, kind="normal",
             surface=theme.BG, radius=8,
         )
-        self.back_button.grid(row=0, column=3, sticky="e")
+        self.back_button.grid(row=0, column=4, sticky="e")
 
         self._build_details()
         self._build_queue()
+        self._sync_queue_widgets()
 
     def _build_details(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=(22, 22, 22, 0))
@@ -313,6 +321,7 @@ class PlayerScreen(ttk.Frame):
     def _build_queue(self) -> None:
         card = ttk.Frame(self, style="Outlined.TFrame", padding=18)
         card.grid(row=1, column=1, sticky="nsew", padx=(12, 24), pady=(0, 20))
+        self._queue_card = card
         card.grid_columnconfigure(0, weight=1)
         card.grid_rowconfigure(2, weight=1)
 
@@ -1093,6 +1102,29 @@ class PlayerScreen(ttk.Frame):
             self.app.player_bar.set_repeat(mode)
 
     # ------------------------------------------------------------------ queue
+    def _toggle_queue(self) -> None:
+        self.set_queue_visible(not self._queue_visible)
+
+    def set_queue_visible(self, visible: bool) -> None:
+        """Show or hide the queue panel, expanding the details when hidden."""
+        self._queue_visible = bool(visible)
+        self._sync_queue_widgets()
+        if self._queue_visible:
+            self.refresh_queue()
+
+    def _sync_queue_widgets(self) -> None:
+        if not hasattr(self, "queue_toggle_button"):
+            return
+        self.queue_toggle_button.set_text(
+            "Hide queue" if self._queue_visible else "Show queue"
+        )
+        if self._queue_visible:
+            self._queue_card.grid()
+            self._details_card.grid_configure(columnspan=1, padx=(24, 12))
+        else:
+            self._queue_card.grid_remove()
+            self._details_card.grid_configure(columnspan=2, padx=(24, 24))
+
     def mark_queue_dirty(self) -> None:
         """Defer queue refresh while the player screen is hidden."""
         self._queue_dirty = True

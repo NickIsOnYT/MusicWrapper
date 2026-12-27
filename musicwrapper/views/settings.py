@@ -140,6 +140,7 @@ class SettingsView(ttk.Frame):
         self._tray_available = TrayIcon.available()
         self._single_instance_available = single_instance.available()
         self._media_keys_available = media_keys.available()
+        self.retake_media_keys_button: RoundButton | None = None
 
         self.wrapped_tracking_enabled = tk.BooleanVar(
             value=settings.tracking_enabled
@@ -644,6 +645,21 @@ class SettingsView(ttk.Frame):
                 text="Works in the background and takes over system media keys.",
                 style="CardMuted.TLabel", wraplength=560, justify="left",
             ).pack(anchor="w", pady=(2, 0))
+            key_actions = ttk.Frame(keys, style="Card.TFrame")
+            key_actions.pack(anchor="w", pady=(8, 0))
+            self.retake_media_keys_button = RoundButton(
+                key_actions, text="Retake media keys",
+                icon=icons.photo(key_actions, "repeat", 14, theme.ICON),
+                command=self._retake_media_keys, kind="normal",
+                surface=theme.PANEL, radius=8,
+            )
+            self.retake_media_keys_button.pack(side="left")
+            ttk.Label(
+                key_actions,
+                text="Use if the headset stops responding or another app has claimed them.",
+                style="CardMuted.TLabel", wraplength=420, justify="left",
+            ).pack(side="left", padx=(9, 0))
+            self._sync_media_keys_controls()
         else:
             check.state(["disabled"])
             ttk.Label(
@@ -1142,6 +1158,19 @@ class SettingsView(ttk.Frame):
 
     def _toggle_media_keys(self) -> None:
         self.app.set_media_keys(bool(self.media_keys.get()))
+        self._sync_media_keys_controls()
+
+    def _sync_media_keys_controls(self) -> None:
+        button = self.retake_media_keys_button
+        if button is None:
+            return
+        if self._media_keys_available and self.media_keys.get():
+            button.state(["!disabled"])
+        else:
+            button.state(["disabled"])
+
+    def _retake_media_keys(self) -> None:
+        self.app.retake_media_keys()
 
     def _close_to_tray_enabled(self) -> bool:
         try:
