@@ -24,25 +24,6 @@ from .wav_meta import WavMetaStore
 log = logging.getLogger("musicwrapper.lyric_editor")
 
 
-def _dbg(msg: str) -> None:
-    """Append a timestamped line to a debug log (the editor runs under
-    pythonw, so Tk callback exceptions would otherwise be invisible)."""
-    try:
-        import tempfile
-        import traceback as _tb
-        path = Path(tempfile.gettempdir()) / "musicwrapper_lyric_editor_debug.log"
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
-            if _dbg._exc_info:
-                fh.write("".join(_tb.format_exception(*_dbg._exc_info)))
-                _dbg._exc_info = None
-    except Exception:
-        pass
-
-
-_dbg._exc_info = None  # type: ignore[attr-defined]
-
-
 def _destroy_tree(widget: tk.Misc) -> None:
     """Destroy a widget tree, tolerating ``can't delete Tcl command``.
 
@@ -62,23 +43,9 @@ def _destroy_tree(widget: tk.Misc) -> None:
         widget.destroy()
     except tk.TclError:
         try:
-            _dbg(f"destroy fallback for {widget}")
             widget.tk.call("destroy", widget._w)
         except tk.TclError:
             pass
-
-
-def _report_callback_exception(exc, val, tb):
-    """Route Tk callback exceptions into the debug log instead of losing
-    them on pythonw's missing stderr."""
-    try:
-        _dbg._exc_info = (exc, val, tb)
-        _dbg(f"CALLBACK EXC {exc.__name__}: {val}")
-    except Exception:
-        pass
-    # Still print to stderr for console runs.
-    import traceback as _tb
-    _tb.print_exception(exc, val, tb)
 
 
 class _EditorAudio:
@@ -561,8 +528,6 @@ class LyricEditorApp:
         win_theme.apply_window(self.root)
         self.root.bind("<FocusIn>", lambda _e: self._sync_theme_from_db(), add="+")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.report_callback_exception = _report_callback_exception
-        _dbg("editor started")
         self._tick()
 
     def _icon(self, name: str, size: int = 16,
@@ -588,7 +553,6 @@ class LyricEditorApp:
         sig = self._read_theme_signature()
         if sig == self._theme_signature:
             return
-        _dbg(f"theme sync changed {self._theme_signature} -> {sig}")
         self._theme_signature = sig
         mode, accent, btn, sq = sig
         theme.set_mode(mode)
@@ -604,7 +568,6 @@ class LyricEditorApp:
         self._sync_theme_from_db()
 
     def _rebuild_ui(self) -> None:
-        _dbg(f"_rebuild_ui enter mode={self._view_mode}")
         view_mode = self._view_mode
         current_track = self._current_track
         dirty = self._dirty
@@ -661,7 +624,6 @@ class LyricEditorApp:
                 win_theme.apply_window(self._preview_win)
             except tk.TclError:
                 pass
-        _dbg("_rebuild_ui exit")
 
     def _view_menu_entries(self) -> list[tuple[str, Any, str] | None]:
         toggle_label = (
@@ -696,19 +658,6 @@ class LyricEditorApp:
         ]
         self.menu_bar = MenuBar(self.root, menus)
         self.menu_bar.grid(row=0, column=0, sticky="ew")
-        _orig_mb_open = self.menu_bar._open
-        _orig_mb_close = self.menu_bar._close
-
-        def _mb_open(button, source):
-            _dbg("menu popup open")
-            return _orig_mb_open(button, source)
-
-        def _mb_close():
-            _dbg("menu popup close")
-            return _orig_mb_close()
-
-        self.menu_bar._open = _mb_open
-        self.menu_bar._close = _mb_close
 
         self.stage = ttk.Frame(self.root, style="TFrame")
         self.stage.grid(row=1, column=0, sticky="nsew")
@@ -2158,7 +2107,6 @@ class LyricEditorApp:
         self._tick_after = self.root.after(60, self._tick)
 
     def _on_close(self) -> None:
-        _dbg(f"_on_close enter dirty={self._dirty} mode={self._view_mode}")
         self._hide_tag_tip()
         # An open menu-bar dropdown holds a grab that can swallow the
         # confirmation dialog's clicks — dismiss it first.
@@ -2168,18 +2116,11 @@ class LyricEditorApp:
         except tk.TclError:
             pass
         if self._dirty and self._view_mode == "editor":
-            _dbg("asking confirm")
-            try:
-                confirmed = ask_confirm(
-                    self.root, "Unsaved lyrics",
-                    "You have unsaved lyric changes. Exit without saving?",
-                    confirm_text="Exit",
-                )
-            except Exception as exc:
-                _dbg(f"ask_confirm raised {exc!r}")
-                confirmed = True
-            _dbg(f"confirm result={confirmed}")
-            if not confirmed:
+            if not ask_confirm(
+                self.root, "Unsaved lyrics",
+                "You have unsaved lyric changes. Exit without saving?",
+                confirm_text="Exit",
+            ):
                 return
         if self._tick_after is not None:
             try:
@@ -2188,11 +2129,7 @@ class LyricEditorApp:
                 pass
             self._tick_after = None
         if self.audio is not None:
-            _dbg("audio shutdown")
-            try:
-                self.audio.shutdown()
-            except Exception as exc:
-                _dbg(f"audio.shutdown raised {exc!r}")
+            self.audio.shutdown()
         try:
             self.wav_meta.close()
         except Exception:
@@ -2201,9 +2138,7 @@ class LyricEditorApp:
             self.db.close()
         except Exception:
             pass
-        _dbg("destroying root")
         _destroy_tree(self.root)
-        _dbg("_on_close done")
 
     def run(self) -> None:
         self.root.mainloop()
