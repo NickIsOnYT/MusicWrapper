@@ -395,8 +395,8 @@ class LyricsDisplay(ttk.Frame):
         """Animate one line's highlight colour over _TRANSITION_MS.
 
         ``state`` is the requested visual state ("active"/"muted"). The
-        size/style snaps to the final look immediately — tweening the font
-        size made lines re-wrap mid-animation — and only the foreground
+        size/style snaps to the final look immediately - tweening the font
+        size made lines re-wrap mid-animation - and only the foreground
         colour fades. A de-highlighted line keeps muted text but its ♪
         note still fades to the active colour, matching the final render.
         """
@@ -459,7 +459,7 @@ class LyricsDisplay(ttk.Frame):
             self._prune_tween_tags()
 
     def _prune_tween_tags(self) -> None:
-        """Drop the per-frame tags created while tweening — they all carry
+        """Drop the per-frame tags created while tweening - they all carry
         a trailing ``_rrggbb`` foreground suffix that canonical tags never
         have."""
         for name in list(self._configured_tags):
@@ -507,7 +507,7 @@ class LyricsDisplay(ttk.Frame):
             return None
         if d_top is None or d_bot is None:
             # Only part of the block is on screen (common for wrapped
-            # lyrics) — a partial measurement gives a wrong target, so
+            # lyrics) - a partial measurement gives a wrong target, so
             # keep refining until the whole block is visible.
             return None
         # Centre the whole block: midpoint between the top edge of the
@@ -543,7 +543,7 @@ class LyricsDisplay(ttk.Frame):
             self._fine_iters = 0
             return
         # Keep _fine_center_idx set so the scroll completion re-measures
-        # and corrects again — a single measurement can be thrown off by
+        # and corrects again - a single measurement can be thrown off by
         # a relayout mid-scroll.
         self._fine_iters += 1
         if self._fine_iters > 8:
@@ -560,7 +560,7 @@ class LyricsDisplay(ttk.Frame):
         Nudge the viewport toward it and retry a bounded number of times."""
         if (self._refine_retries <= 0 or self._refine_after is not None
                 or self._scroll_after is not None):
-            # Don't nudge while a scroll animation is still running — its
+            # Don't nudge while a scroll animation is still running - its
             # per-tick yview_moveto would stomp the correction.
             return
         self._refine_retries -= 1
@@ -578,7 +578,7 @@ class LyricsDisplay(ttk.Frame):
         target_line = int(target_pos.split(".")[0])
         top_line = int(top_pos.split(".")[0])
         bot_line = int(bot_pos.split(".")[0])
-        # Compare character lines, not scroll fractions — the two diverge
+        # Compare character lines, not scroll fractions - the two diverge
         # with mixed font sizes, which made the old direction test oscillate.
         if target_line < top_line:
             delta = -int(h * 0.6)

@@ -55,10 +55,18 @@ class _Popup(tk.Toplevel):
         height = self.winfo_reqheight()
         x = button.winfo_rootx()
         y = button.winfo_rooty() + button.winfo_height()
-        screen_w = self.winfo_screenwidth()
-        screen_h = self.winfo_screenheight()
-        x = max(0, min(x, screen_w - width - 8))
-        y = max(0, min(y, screen_h - height - 8))
+        try:
+            virtual_x = bar.winfo_vrootx()
+            virtual_y = bar.winfo_vrooty()
+            virtual_w = bar.winfo_vrootwidth()
+            virtual_h = bar.winfo_vrootheight()
+        except (tk.TclError, AttributeError):
+            virtual_x = 0
+            virtual_y = 0
+            virtual_w = self.winfo_screenwidth()
+            virtual_h = self.winfo_screenheight()
+        x = max(virtual_x + 8, min(x, virtual_x + virtual_w - width - 8))
+        y = max(virtual_y + 8, min(y, virtual_y + virtual_h - height - 8))
         self.geometry(f"{width}x{height}+{x}+{y}")
         self.deiconify()
         self.lift()
@@ -144,7 +152,7 @@ class _Popup(tk.Toplevel):
             self.destroy()
         except tk.TclError:
             # 'can't delete Tcl command' can abort destroy() before the
-            # window is actually destroyed — force it so the grab can't
+            # window is actually destroyed - force it so the grab can't
             # leak and swallow every later click.
             try:
                 self.tk.call("destroy", self._w)

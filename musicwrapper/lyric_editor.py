@@ -29,7 +29,7 @@ def _destroy_tree(widget: tk.Misc) -> None:
 
     ``Misc.destroy`` deletes each child's Tcl commands before destroying
     the window; if one was already deleted the call raises *after* the
-    children are gone but *before* the window itself is destroyed — which
+    children are gone but *before* the window itself is destroyed - which
     leaves a half-dismantled window that can never be closed. Isolate each
     widget and force-destroy the window when command cleanup fails.
     """
@@ -453,6 +453,27 @@ class LyricEditorApp:
         self._theme_poll_counter = 0
 
         self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.tk_setPalette(
+            background=theme.BG,
+            foreground=theme.TEXT,
+            activeBackground=theme.BUTTON_HOVER,
+            activeForeground=theme.TEXT,
+            selectColor=theme.SELECT,
+            selectBackground=theme.SELECT,
+            selectForeground=theme.TEXT,
+            highlightBackground=theme.BG,
+            highlightColor=theme.ACCENT,
+        )
+        self.root.option_add("*Toplevel*background", theme.BG)
+        self.root.option_add("*Frame.background", theme.BG)
+        self.root.option_add("*Canvas.background", theme.PANEL)
+        self.root.option_add("*Text.background", theme.PANEL)
+        self.root.option_add("*Text.foreground", theme.TEXT)
+        try:
+            self.root.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
         self.root.title("Lyric editor")
         self.root.geometry("1040x720")
         self.root.minsize(780, 520)
@@ -497,8 +518,15 @@ class LyricEditorApp:
         )
         if self._list_view_style not in {"details", "details_plus", "grid"}:
             self._list_view_style = "details"
-        self._sort_key = "artist"
-        self._sort_asc = True
+        self._sort_key = (
+            self.db.get_setting("lyric_editor_sort", "artist") or "artist"
+        )
+        if self._sort_key not in {"artist", "title", "album", "time"}:
+            self._sort_key = "artist"
+        self._sort_asc = (
+            (self.db.get_setting("lyric_editor_sort_dir", "asc") or "asc")
+            == "asc"
+        )
         self._current_track: dict[str, Any] | None = None
         self._rows: list[_LyricRow] = []
         self._tag_row: _LyricRow | None = None
@@ -526,9 +554,43 @@ class LyricEditorApp:
         self.show_song_list()
         self.root.update_idletasks()
         win_theme.apply_window(self.root)
+        self.root.after_idle(self._show_prepared_root)
         self.root.bind("<FocusIn>", lambda _e: self._sync_theme_from_db(), add="+")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._tick()
+
+    def _show_prepared_root(self) -> None:
+        try:
+            self.root.update_idletasks()
+            win_theme.apply_window(self.root)
+            self.root.deiconify()
+            try:
+                self.root.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+            self.root.update_idletasks()
+            win_theme.apply_window(self.root)
+            self.root.lift()
+            self.root.focus_force()
+            self.root.after(120, self._reveal_prepared_root)
+        except tk.TclError:
+            pass
+
+    def _reveal_prepared_root(self) -> None:
+        try:
+            self.root.update_idletasks()
+            win_theme.apply_window(self.root)
+            self.root.after(32, self._finish_prepared_root_reveal)
+        except tk.TclError:
+            pass
+
+    def _finish_prepared_root_reveal(self) -> None:
+        try:
+            self.root.update_idletasks()
+            win_theme.apply_window(self.root)
+            self.root.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
 
     def _icon(self, name: str, size: int = 16,
               color: str | None = None) -> ImageTk.PhotoImage:
@@ -691,7 +753,7 @@ class LyricEditorApp:
         )
         ttk.Label(
             header,
-            text="Choose a song from your MusicWrapper library, then click Edit lyrics.",
+            text="Select a song, then edit its timed lyrics.",
             style="Muted.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
@@ -847,10 +909,14 @@ class LyricEditorApp:
         key = mapping.get(self.list_sort_var.get(), "artist")
         if key != self._sort_key:
             self._sort_key = key
+            self.db.set_setting("lyric_editor_sort", key)
             self._filter_song_list()
 
     def _toggle_list_sort_dir(self) -> None:
         self._sort_asc = not self._sort_asc
+        self.db.set_setting(
+            "lyric_editor_sort_dir", "asc" if self._sort_asc else "desc"
+        )
         self.list_dir_btn.set_icon(
             self._icon("arrow_up" if self._sort_asc else "arrow_down", 15)
         )
@@ -1931,7 +1997,7 @@ class LyricEditorApp:
             pass
         finally:
             # tk_popup can leave the menu posted (invisible) if its grab was
-            # interrupted — that silently swallows every later click.
+            # interrupted - that silently swallows every later click.
             try:
                 menu.unpost()
             except tk.TclError:
@@ -1962,7 +2028,7 @@ class LyricEditorApp:
         win.wm_overrideredirect(True)
         win.attributes("-topmost", True)
         # The tooltip floats above the tag bar, near the window's close
-        # button — never let it swallow a click: dismiss on any press.
+        # button - never let it swallow a click: dismiss on any press.
         win.bind("<ButtonPress>", lambda _e: self._hide_tag_tip())
         tk.Label(
             win, text=text, bg=theme.SURFACE_3, fg=theme.TEXT,
@@ -2109,7 +2175,7 @@ class LyricEditorApp:
     def _on_close(self) -> None:
         self._hide_tag_tip()
         # An open menu-bar dropdown holds a grab that can swallow the
-        # confirmation dialog's clicks — dismiss it first.
+        # confirmation dialog's clicks - dismiss it first.
         try:
             if getattr(self, "menu_bar", None) is not None:
                 self.menu_bar.close_popup()

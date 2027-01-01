@@ -946,6 +946,43 @@ def apply_ttk(root: tk.Misc) -> None:
     )
 
     style.configure(
+        "TSpinbox",
+        fieldbackground=PANEL,
+        background=BUTTON_BG,
+        foreground=TEXT,
+        arrowcolor=TEXT_SOFT,
+        bordercolor=BORDER,
+        lightcolor=PANEL,
+        darkcolor=PANEL,
+        insertcolor=TEXT,
+        padding=(4, 3),
+        relief="flat",
+    )
+    style.map(
+        "TSpinbox",
+        fieldbackground=[("disabled", PANEL), ("!disabled", PANEL)],
+        background=[
+            ("pressed", BUTTON_PRESSED),
+            ("active", BUTTON_HOVER),
+            ("disabled", BUTTON_DISABLED),
+        ],
+        foreground=[("disabled", FAINT), ("!disabled", TEXT)],
+        arrowcolor=[
+            ("pressed", TEXT),
+            ("active", TEXT),
+            ("disabled", FAINT),
+            ("!disabled", TEXT_SOFT),
+        ],
+        bordercolor=[
+            ("disabled", BORDER),
+            ("focus", ACCENT),
+            ("!disabled", BORDER),
+        ],
+        lightcolor=[("focus", ACCENT), ("!disabled", PANEL)],
+        darkcolor=[("focus", ACCENT), ("!disabled", PANEL)],
+    )
+
+    style.configure(
         "TCombobox",
         fieldbackground=PANEL,
         background=BUTTON_BG,

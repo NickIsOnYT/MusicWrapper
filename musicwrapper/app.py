@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import os
 import queue
 import subprocess
@@ -89,6 +90,11 @@ class MusicWrapperApp:
             self._instance_guard = guard
 
         self.root = tk.Tk()
+        self.root.withdraw()
+        try:
+            self.root.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
         self.root.title(config.APP_NAME)
         screen_w = int(self.root.winfo_screenwidth())
         screen_h = int(self.root.winfo_screenheight())
@@ -137,6 +143,7 @@ class MusicWrapperApp:
         self._scan_queue: queue.Queue | None = None
         self._scan_after: str | None = None
         self._closing = False
+        self._restoring_remembered_track = False
         self._tick_after: str | None = None
         self._theme_after: str | None = None
         self._native_theme_after: str | None = None
@@ -198,6 +205,12 @@ class MusicWrapperApp:
         self._update_title()
         self.root.update_idletasks()
         win_theme.apply_window(self.root)
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self.root.update_idletasks()
+        win_theme.apply_window(self.root)
+        self.root.after_idle(self._show_prepared_root)
         self._tick()
         self._wrapped_popup_after = self.root.after(4000, self._check_wrapped_popup)
         # Re-apply once the window is actually mapped; some Windows versions
@@ -207,6 +220,17 @@ class MusicWrapperApp:
         self._schedule_misc_after(200, self._init_thumbar)
         self._schedule_misc_after(200, self._start_tray_if_enabled)
         self._schedule_misc_after(500, self._scan_on_startup)
+        self._schedule_misc_after(600, self._restore_remembered_track)
+
+    def _show_prepared_root(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.update_idletasks()
+            win_theme.apply_window(self.root)
+            self.root.attributes("-alpha", 1.0)
+        except tk.TclError:
+            pass
 
     def _schedule_misc_after(self, delay: int, callback,
                              *, idle: bool = False) -> str | None:
@@ -549,7 +573,9 @@ class MusicWrapperApp:
         widget = self.root.focus_get()
         if widget is None:
             return False
-        return widget.winfo_class() in {"Entry", "TEntry", "Text", "TCombobox", "Spinbox"}
+        return widget.winfo_class() in {
+            "Entry", "TEntry", "Text", "TCombobox", "Spinbox", "TSpinbox"
+        }
 
     def _key_space(self, _event=None):
         if self._text_focus():
@@ -917,6 +943,136 @@ class MusicWrapperApp:
         if getattr(self, "menu_bar", None) is not None:
             self.menu_bar.close_popup()
         self.wrapped_settings_changed()
+
+    def set_remember_current_track(self, enabled: bool) -> None:
+        """Enable or disable restoring the current song after a restart."""
+        enabled = bool(enabled)
+        self.db.set_setting("remember_current_track", "1" if enabled else "0")
+        if enabled:
+            self._persist_remembered_track()
+        else:
+            self.db.set_setting("remember_queue", "0")
+            self.db.set_setting("remembered_track_id", "")
+            self.db.set_setting("remembered_track_position", "0")
+            self.db.set_setting("remembered_queue", "[]")
+            self.db.set_setting("remembered_queue_index", "0")
+            window = getattr(self, "settings_window", None)
+            if window is not None and window.winfo_exists():
+                try:
+                    window.view.remember_queue.set(False)
+                    window.view._sync_remember_track_controls()
+                except Exception:
+                    pass
+
+    def set_remember_queue(self, enabled: bool) -> None:
+        """Persist the queue only while last-song restoration is enabled."""
+        enabled = bool(enabled) and (
+            (self.db.get_setting("remember_current_track", "0") or "0") == "1"
+        )
+        self.db.set_setting("remember_queue", "1" if enabled else "0")
+        if enabled:
+            self._persist_remembered_track()
+        else:
+            self.db.set_setting("remembered_queue", "[]")
+            self.db.set_setting("remembered_queue_index", "0")
+
+    def _persist_remembered_track(self) -> None:
+        if getattr(self, "_restoring_remembered_track", False):
+            return
+        if (self.db.get_setting("remember_current_track", "0") or "0") != "1":
+            return
+        player = self.player
+        if player is None or player.current is None:
+            self.db.set_setting("remembered_track_id", "")
+            self.db.set_setting("remembered_track_position", "0")
+            return
+        track_id = player.current.get("id")
+        if track_id is None:
+            return
+        try:
+            position, _length = player.get_position()
+        except Exception:
+            position = 0
+        self.db.set_setting("remembered_track_id", str(int(track_id)))
+        self.db.set_setting("remembered_track_position", str(max(0, position / 1000.0)))
+        if (self.db.get_setting("remember_queue", "0") or "0") == "1":
+            queue_ids: list[int] = []
+            for track in player.queue:
+                queued_id = track.get("id")
+                if queued_id is not None:
+                    try:
+                        queue_ids.append(int(queued_id))
+                    except (TypeError, ValueError):
+                        pass
+            self.db.set_setting("remembered_queue", json.dumps(queue_ids))
+            self.db.set_setting(
+                "remembered_queue_index",
+                str(max(0, int(player.index)) if player.index is not None else 0),
+            )
+
+    def _restore_remembered_track(self) -> None:
+        if (self.db.get_setting("remember_current_track", "0") or "0") != "1":
+            return
+        raw_id = self.db.get_setting("remembered_track_id", "") or ""
+        if not raw_id:
+            return
+        try:
+            track_id = int(raw_id)
+            position = float(
+                self.db.get_setting("remembered_track_position", "0") or 0
+            )
+        except (TypeError, ValueError):
+            return
+        track = self.db.get_track(track_id)
+        if track is None or self.player is None:
+            return
+        track = self.wav_meta.apply_to_track(track)
+        self._restoring_remembered_track = True
+        try:
+            self.player.restore_track(track, max(0.0, position))
+            if (self.db.get_setting("remember_queue", "0") or "0") == "1":
+                try:
+                    raw_queue = json.loads(
+                        self.db.get_setting("remembered_queue", "[]") or "[]"
+                    )
+                    queue_ids = [int(value) for value in raw_queue]
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    queue_ids = []
+                if queue_ids:
+                    tracks_by_id = {
+                        int(track_row["id"]): track_row
+                        for track_row in self.db.all_tracks(include_missing=True)
+                    }
+                    restored_queue: list[dict[str, Any]] = []
+                    for queued_id in queue_ids:
+                        queued_track = tracks_by_id.get(queued_id)
+                        if queued_track is None:
+                            continue
+                        restored_queue.append(
+                            self.wav_meta.apply_to_track(dict(queued_track))
+                        )
+                    if restored_queue:
+                        try:
+                            saved_index = int(
+                                self.db.get_setting("remembered_queue_index", "0") or 0
+                            )
+                        except (TypeError, ValueError):
+                            saved_index = 0
+                        self.player.queue = restored_queue
+                        self.player.index = max(
+                            0, min(saved_index, len(restored_queue) - 1)
+                        )
+                        self.player.current = restored_queue[self.player.index]
+                        self.player._seed_shuffle_bag()
+                        self.player_bar.set_track(self.player.current)
+                        screen = self._screen()
+                        if screen is not None:
+                            screen.set_track(self.player.current)
+        except Exception as exc:
+            log.exception("Could not restore the remembered playback track")
+            self.toast(f"Could not restore the remembered song: {exc}")
+        finally:
+            self._restoring_remembered_track = False
 
     def wrapped_settings_changed(self) -> None:
         self.mark_wrapped_dirty()
@@ -1929,6 +2085,7 @@ class MusicWrapperApp:
             self.toast(f"Added {added:,} song{suffix} to the queue.")
 
     def _refresh_queue_views(self) -> None:
+        self._persist_remembered_track()
         screen = self._screen()
         if screen is None:
             return
@@ -2801,6 +2958,8 @@ class MusicWrapperApp:
             "square_artwork", "square_buttons",
             "open_maximized", "taskbar_controls", "single_instance",
             "media_keys", "minimize_to_tray", "close_to_tray", "tray_always",
+            "remember_current_track", "remembered_track_id", "remembered_track_position",
+            "remember_queue", "remembered_queue", "remembered_queue_index",
             "visualizer_enabled", "visualizer_visible",
             "lyrics_enabled", "lyrics_visible", "lyrics_hide_info",
             "lyrics_refresh_button", "lyrics_click_seek",
@@ -2820,6 +2979,7 @@ class MusicWrapperApp:
             *(f"wrapped_show_{key}" for key, _label in wrapped_config.COMPONENTS),
             "favorites_enabled", "sidebar_width", "sidebar_mode",
             "library_column_widths",
+            "lyric_editor_view", "lyric_editor_sort", "lyric_editor_sort_dir",
             "volume", "shuffle", "repeat",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
@@ -3176,6 +3336,7 @@ class MusicWrapperApp:
 
     # ------------------------------------------------------------------ player callbacks
     def _on_track_changed(self, track: dict[str, Any] | None) -> None:
+        self._persist_remembered_track()
         if self.player_bar is None:
             return
         self.player_bar.set_track(track)
@@ -3545,6 +3706,7 @@ class MusicWrapperApp:
                 self.db.set_setting("log_geometry", log_window.geometry())
             except Exception:
                 pass
+        self._persist_remembered_track()
         self._closing = True
         if self._instance_guard is not None:
             self._instance_guard.release()

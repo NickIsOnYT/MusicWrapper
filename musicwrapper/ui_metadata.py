@@ -174,7 +174,7 @@ class MetadataDialog(tk.Toplevel):
         ttk.Entry(numbers, textvariable=self.disc_var, width=6,
                   justify="center").pack(side="left")
         ttk.Label(
-            form, text="Leave a field blank to clear that tag.",
+            form, text="Blank fields clear their existing tags.",
             style="CardMuted.TLabel",
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(10, 0))
 

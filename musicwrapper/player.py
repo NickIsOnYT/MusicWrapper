@@ -156,6 +156,35 @@ class Player:
             index = 0
         return self.play_queue(queue, index)
 
+    def restore_track(self, track: dict[str, Any], position_seconds: float = 0.0) -> bool:
+        """Open a track without starting playback or creating a listening-history row."""
+        if not track:
+            return False
+        self.queue = [dict(track)]
+        self.index = 0
+        self._history.clear()
+        self._replace_shuffle_bag(())
+        if not self._start(track, count_as_play=False):
+            return False
+        try:
+            position_ms = max(0, int(float(position_seconds) * 1000))
+            length = max(0, int(self.media_player.get_length()))
+            if length > 0:
+                position_ms = min(position_ms, max(0, length - 250))
+            self.media_player.set_time(position_ms)
+            self.media_player.set_pause(1)
+        except Exception:
+            try:
+                self.media_player.pause()
+            except Exception:
+                pass
+        self.playing = False
+        self._pending = 0.0
+        self._play_id = None
+        self._last_tick = time.monotonic()
+        self.on_state_changed(False)
+        return True
+
     def play_next(self, track: dict[str, Any]) -> None:
         if self.current is None or not self.queue or self.index is None:
             self.play_queue([track], 0)
@@ -425,6 +454,11 @@ class Player:
                 if resumed and position > 500:
                     self.seek(position / 1000.0)
                 return resumed
+            if self._play_id is None and self._tracking_enabled():
+                try:
+                    self._play_id = self.db.add_play(int(self.current["id"]))
+                except Exception:
+                    self._play_id = None
             self.playing = True
             self._end_handled = False
             self._last_tick = time.monotonic()

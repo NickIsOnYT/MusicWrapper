@@ -2240,6 +2240,50 @@ class Database:
             self._conn.execute("DELETE FROM plays WHERE id=?", (play_id,))
             self._conn.commit()
 
+    def wrapped_plays(self, year: int | str | None = None) -> list[dict[str, Any]]:
+        """Return raw listening-history rows, optionally inside a Wrapped year."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if year is not None and year != "all":
+            settings = wrapped_config.load(self)
+            start, stop = wrapped_config.bounds(int(year), settings)
+            clauses.append("p.started_at >= ? AND p.started_at < ?")
+            params.extend((start.timestamp(), stop.timestamp()))
+        where = " AND ".join(clauses) if clauses else "1=1"
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT p.id, p.track_id, p.started_at, p.listened_seconds,
+                           t.path, t.title, t.artist, t.album
+                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                    WHERE {where}
+                    ORDER BY p.started_at DESC, p.id DESC""",
+                tuple(params),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def all_settings(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value FROM settings ORDER BY key"
+            ).fetchall()
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
+    def sidecar_metadata(self) -> dict[str, list[dict[str, Any]]]:
+        """Export database-backed metadata sidecars with stable file paths."""
+        with self._lock:
+            lyrics = self._conn.execute(
+                "SELECT track_id, track_path, lines_json, updated_at "
+                "FROM track_lyrics ORDER BY track_id"
+            ).fetchall()
+            notes = self._conn.execute(
+                "SELECT track_id, track_path, note_text, updated_at "
+                "FROM track_notes ORDER BY track_id"
+            ).fetchall()
+        return {
+            "lyrics": [dict(row) for row in lyrics],
+            "notes": [dict(row) for row in notes],
+        }
+
     def play_years(self) -> list[int]:
         settings = wrapped_config.load(self)
         with self._lock:

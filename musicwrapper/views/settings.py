@@ -4,14 +4,17 @@ from __future__ import annotations
 import math
 import os
 import tkinter as tk
+import base64
+import json
 from datetime import datetime
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from typing import Any
 
 from .. import (config, icons, media_keys, single_instance, theme,
                 visualizer_config, wrapped_config)
 from ..thumbar import ThumbarButtons
 from ..tray import TrayIcon
+from .. import win_theme
 from ..ui_controls import RoundButton, ScrollFrame
 from ..ui_dialogs import ListDialog, ask_confirm
 from ..ui_pickers import ColorPickerPopup, DatePickerPopup, TimePickerPopup
@@ -70,6 +73,279 @@ class _PageStack(ttk.Frame):
         return "" if option else {}
 
 
+class _BackupRestoreDialog(tk.Toplevel):
+    """Separate backup selection window with themed controls."""
+
+    def __init__(self, master: tk.Misc, app: Any):
+        super().__init__(master)
+        self.app = app
+        self.withdraw()
+        self.title("Backup & Restore")
+        self.configure(bg=theme.BG)
+        self.minsize(520, 420)
+        try:
+            self.transient(master.winfo_toplevel())
+        except tk.TclError:
+            pass
+        if config.LOGO_ICO.exists():
+            try:
+                self.iconbitmap(default=str(config.LOGO_ICO))
+            except tk.TclError:
+                pass
+
+        self.include_settings = tk.BooleanVar(value=True)
+        self.include_metadata = tk.BooleanVar(value=True)
+        self.include_stats = tk.BooleanVar(value=True)
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _event: self._close())
+        self.update_idletasks()
+        parent = master.winfo_toplevel()
+        width, height = 520, 420
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+            win_theme.apply_window(self)
+        except tk.TclError:
+            pass
+
+    def _build(self) -> None:
+        header = ttk.Frame(self, style="TFrame")
+        header.pack(fill="x", padx=20, pady=(18, 10))
+        ttk.Label(header, text="Backup & Restore",
+                  style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Choose what to include in a backup or restore.",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(2, 0))
+
+        card = ttk.Frame(self, style="Outlined.TFrame", padding=16)
+        card.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        ttk.Label(card, text="Data to include", style="CardTitle.TLabel").pack(
+            anchor="w", pady=(0, 8)
+        )
+        ttk.Checkbutton(
+            card, text="Settings and preferences",
+            variable=self.include_settings, style="Settings.TCheckbutton",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Checkbutton(
+            card, text="Metadata sidecar data",
+            variable=self.include_metadata, style="Settings.TCheckbutton",
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            card,
+            text="Includes saved lyrics, track notes and WAV/unsupported-file metadata overrides.",
+            style="CardMuted.TLabel", wraplength=440, justify="left",
+        ).pack(anchor="w", padx=(22, 0), pady=(0, 10))
+        ttk.Checkbutton(
+            card, text="Wrapped listening statistics",
+            variable=self.include_stats, style="Settings.TCheckbutton",
+        ).pack(anchor="w")
+        ttk.Label(
+            card,
+            text="Includes the raw listening history used to calculate Wrapped.",
+            style="CardMuted.TLabel", wraplength=440, justify="left",
+        ).pack(anchor="w", padx=(22, 0), pady=(3, 0))
+
+        footer = ttk.Frame(self, style="TFrame")
+        footer.pack(fill="x", padx=20, pady=(0, 18))
+        RoundButton(
+            footer, text="Close", command=self._close, kind="normal",
+            surface=theme.BG, radius=8,
+        ).pack(side="right")
+        RoundButton(
+            footer, text="Restore backup\u2026", command=self._restore,
+            kind="normal", surface=theme.BG, radius=8,
+        ).pack(side="right", padx=(0, 8))
+        RoundButton(
+            footer, text="Create backup\u2026", command=self._create,
+            kind="accent", surface=theme.BG, radius=8,
+        ).pack(side="right", padx=(0, 8))
+
+    def _selected(self) -> tuple[bool, bool, bool]:
+        return (
+            bool(self.include_settings.get()),
+            bool(self.include_metadata.get()),
+            bool(self.include_stats.get()),
+        )
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+    def _create(self) -> None:
+        settings, metadata, stats = self._selected()
+        if not any((settings, metadata, stats)):
+            self.app.toast("Select at least one data type to back up.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Create MusicWrapper Backup",
+            defaultextension=".json",
+            filetypes=[("JSON file", "*.json"), ("All files", "*.*")],
+            initialfile=f"MusicWrapper-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json",
+        )
+        if not path:
+            return
+
+        payload: dict[str, Any] = {
+            "format": "MusicWrapperBackup",
+            "version": 1,
+            "created_at": datetime.now().isoformat(),
+        }
+        if settings:
+            payload["settings"] = self.app.db.all_settings()
+        if metadata:
+            sidecars = self.app.db.sidecar_metadata()
+            wav_entries: list[dict[str, Any]] = []
+            for entry in self.app.wav_meta.entries():
+                track = self.app.db.get_track(int(entry["track_id"]))
+                wav_entries.append({
+                    **entry,
+                    "track_path": str(track["path"]) if track else "",
+                })
+            wav_art = [
+                {"key": entry["key"], "data": base64.b64encode(entry["data"]).decode("ascii")}
+                for entry in self.app.wav_meta.art_entries()
+            ]
+            payload["metadata"] = {
+                **sidecars,
+                "wav": wav_entries,
+                "wav_art": wav_art,
+            }
+        if stats:
+            payload["stats"] = {
+                "plays": self.app.db.wrapped_plays("all"),
+            }
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            self.app.toast(f"Backup created: {os.path.basename(path)}")
+        except Exception as exc:
+            self.app.toast(f"Could not create backup: {exc}")
+
+    def _restore(self) -> None:
+        settings, metadata, stats = self._selected()
+        if not any((settings, metadata, stats)):
+            self.app.toast("Select at least one data type to restore.")
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title="Restore MusicWrapper Backup",
+            filetypes=[("JSON file", "*.json"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except Exception as exc:
+            self.app.toast(f"Could not read backup: {exc}")
+            return
+        if not isinstance(payload, dict) or payload.get("format") != "MusicWrapperBackup":
+            self.app.toast("This is not a valid MusicWrapper backup.")
+            return
+        if not ask_confirm(
+            self, "Restore backup",
+            "Restore the selected data types from this backup?\n\n"
+            "Existing values in the selected categories may be replaced.",
+            confirm_text="Restore",
+        ):
+            return
+
+        restored: list[str] = []
+        try:
+            if settings and isinstance(payload.get("settings"), dict):
+                for key, value in payload["settings"].items():
+                    self.app.db.set_setting(str(key), str(value))
+                restored.append("settings")
+
+            if metadata and isinstance(payload.get("metadata"), dict):
+                data = payload["metadata"]
+                tracks = self.app.db.all_tracks(include_missing=True)
+                by_path: dict[str, int] = {}
+                for track in tracks:
+                    path_key = os.path.normcase(os.path.normpath(str(track["path"])))
+                    by_path[path_key] = int(track["id"])
+
+                for row in data.get("lyrics", []) or []:
+                    track_path = str(row.get("track_path") or "")
+                    track_id = by_path.get(os.path.normcase(os.path.normpath(track_path)))
+                    if track_id is not None:
+                        self.app.db.set_track_lyrics(
+                            track_id, track_path, str(row.get("lines_json") or "[]")
+                        )
+                for row in data.get("notes", []) or []:
+                    track_path = str(row.get("track_path") or "")
+                    track_id = by_path.get(os.path.normcase(os.path.normpath(track_path)))
+                    if track_id is not None:
+                        self.app.db.set_track_note(
+                            track_id, track_path, str(row.get("note_text") or "")
+                        )
+
+                art: dict[str, bytes] = {}
+                for item in data.get("wav_art", []) or []:
+                    try:
+                        art[str(item["key"])] = base64.b64decode(str(item["data"]), validate=True)
+                    except Exception:
+                        continue
+                for entry in data.get("wav", []) or []:
+                    track_path = str(entry.get("track_path") or "")
+                    track_id = by_path.get(os.path.normcase(os.path.normpath(track_path)))
+                    if track_id is None:
+                        continue
+                    remove_art = entry.get("art_key") == ""
+                    art_key = entry.get("art_key")
+                    art_data = art.get(str(art_key)) if art_key else None
+                    values = {
+                        key: entry.get(key)
+                        for key in ("title", "artist", "album", "genre", "year",
+                                    "track_number", "disc_number")
+                    }
+                    self.app.wav_meta.save(
+                        track_id, values, art_data=art_data,
+                        remove_art=remove_art,
+                    )
+                restored.append("metadata sidecars")
+
+            if stats and isinstance(payload.get("stats"), dict):
+                plays = payload["stats"].get("plays", []) or []
+                tracks = self.app.db.all_tracks(include_missing=True)
+                by_path: dict[str, int] = {}
+                for track in tracks:
+                    path_key = os.path.normcase(os.path.normpath(str(track["path"])))
+                    by_path[path_key] = int(track["id"])
+                self.app.db.clear_all_wrapped()
+                for play in plays:
+                    track_path = str(play.get("path") or "")
+                    track_id = by_path.get(os.path.normcase(os.path.normpath(track_path)))
+                    if track_id is None:
+                        continue
+                    try:
+                        started_at = float(play["started_at"])
+                        listened = float(play.get("listened_seconds") or 0)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    play_id = self.app.db.add_play(track_id, started_at)
+                    if listened > 0:
+                        self.app.db.add_listened(play_id, listened)
+                restored.append("Wrapped statistics")
+
+            self.app.wrapped_settings_changed()
+            self.app.toast("Restored " + ", ".join(restored) + ".")
+        except Exception as exc:
+            self.app.toast(f"Could not restore backup: {exc}")
+
+
 class SettingsView(ttk.Frame):
     def __init__(self, master: tk.Misc, app: Any):
         super().__init__(master, style="TFrame")
@@ -118,6 +394,14 @@ class SettingsView(ttk.Frame):
         )
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
+        )
+        self.remember_current_track = tk.BooleanVar(
+            value=(
+                app.db.get_setting("remember_current_track", "0") or "0"
+            ) == "1"
+        )
+        self.remember_queue = tk.BooleanVar(
+            value=(app.db.get_setting("remember_queue", "0") or "0") == "1"
         )
         self.favorites_enabled = tk.BooleanVar(
             value=app.favorites_enabled
@@ -203,8 +487,6 @@ class SettingsView(ttk.Frame):
         left = ttk.Frame(header, style="TFrame")
         left.pack(side="left", fill="x", expand=True)
         ttk.Label(left, text="Settings", style="Heading.TLabel").pack(anchor="w")
-        ttk.Label(left, text="Most settings save automatically.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(2, 0))
         self._tab_bar = ttk.Frame(header, style="TFrame")
         self._tab_bar.pack(side="right", anchor="n")
 
@@ -285,7 +567,7 @@ class SettingsView(ttk.Frame):
         ttk.Label(accent, text="Accent colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            accent, text="Highlights and the playing track. Right-click to reset.",
+            accent, text="Right-click the swatch to restore its default.",
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(2, 6))
         accent_row = ttk.Frame(accent, style="Card.TFrame")
@@ -370,7 +652,7 @@ class SettingsView(ttk.Frame):
         ttk.Label(button, text="Button colour", style="Card.TLabel",
                   font=theme.font(9, "bold")).pack(anchor="w")
         ttk.Label(
-            button, text="Used on accent buttons. Right-click the swatch to reset.",
+            button, text="Right-click the swatch to restore its default.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 6))
         button_row = ttk.Frame(button, style="Card.TFrame")
@@ -396,12 +678,12 @@ class SettingsView(ttk.Frame):
 
         shapes = self._card(tab, "Shapes")
         ttk.Checkbutton(
-            shapes, text="Square cover art (remove rounded corners)",
+            shapes, text="Square cover art",
             variable=self.square_artwork, style="Settings.TCheckbutton",
             command=self._toggle_square_artwork,
         ).pack(anchor="w")
         ttk.Checkbutton(
-            shapes, text="Square buttons (remove rounded corners)",
+            shapes, text="Square buttons",
             variable=self.square_buttons, style="Settings.TCheckbutton",
             command=self._toggle_square_buttons,
         ).pack(anchor="w", pady=(8, 0))
@@ -467,12 +749,7 @@ class SettingsView(ttk.Frame):
             command=self._toggle_minimize_to_tray,
         )
         minimize_check.pack(anchor="w", pady=(8, 0))
-        if self._tray_available:
-            ttk.Label(
-                tray, text="Click the tray icon to reopen it.",
-                style="CardMuted.TLabel",
-            ).pack(anchor="w", pady=(2, 0))
-        else:
+        if not self._tray_available:
             always_check.state(["disabled"])
             check.state(["disabled"])
             minimize_check.state(["disabled"])
@@ -486,7 +763,7 @@ class SettingsView(ttk.Frame):
         tab = self._tab("Library")
         favorites = self._card(
             tab, "Favourites",
-            "Keep folders, albums and songs in a separate sidebar list. Turning this off hides favourite controls; saved favourites remain available if you turn it back on.",
+            "Saved favourites remain available when this feature is re-enabled.",
         )
         ttk.Checkbutton(
             favorites, text="Enable favourites",
@@ -648,6 +925,35 @@ class SettingsView(ttk.Frame):
         ttk.Label(body, text=status, style="CardMuted.TLabel",
                   wraplength=560, justify="left").pack(anchor="w")
 
+        startup = self._card(
+            tab, "Startup",
+            "Restore the currently selected song when MusicWrapper starts.",
+        )
+        ttk.Checkbutton(
+            startup,
+            text="Remember the currently playing song",
+            variable=self.remember_current_track,
+            style="Settings.TCheckbutton",
+            command=self._remember_current_track_changed,
+        ).pack(anchor="w")
+        ttk.Label(
+            startup,
+            text=("The song opens paused. It is not added to Wrapped until "
+                  "you press play."),
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+        self.remember_queue_check = ttk.Checkbutton(
+            startup,
+            text="Restore the playback queue",
+            variable=self.remember_queue,
+            style="Settings.TCheckbutton",
+            command=lambda: self.app.set_remember_queue(
+                self.remember_queue.get()
+            ),
+        )
+        self.remember_queue_check.pack(anchor="w", pady=(8, 0))
+        self._sync_remember_track_controls()
+
         keys = self._card(tab, "Headset and keyboard media keys")
         check = ttk.Checkbutton(
             keys, text="Control playback with media keys",
@@ -672,7 +978,7 @@ class SettingsView(ttk.Frame):
             self.retake_media_keys_button.pack(side="left")
             ttk.Label(
                 key_actions,
-                text="Use if the headset stops responding or another app has claimed them.",
+                text="Use this if another app has claimed the media keys.",
                 style="CardMuted.TLabel", wraplength=420, justify="left",
             ).pack(side="left", padx=(9, 0))
             self._sync_media_keys_controls()
@@ -701,7 +1007,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(
             lyrics_card,
-            text="Use the fullscreen player's top-right button to show or hide them.",
+            text="Toggle lyrics from the fullscreen player's top-right button.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
         ttk.Checkbutton(
@@ -712,7 +1018,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             lyrics_card,
-            text="Useful on smaller screens: the lyrics take over the whole panel.",
+            text="Lyrics replace the cover art and song information.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
         ttk.Checkbutton(
@@ -723,7 +1029,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             lyrics_card,
-            text="Reloads the current track's lyrics on demand.",
+            text="Reloads lyrics from the configured source.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
         ttk.Checkbutton(
@@ -734,7 +1040,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             lyrics_card,
-            text="Off by default so stray clicks don't interrupt playback.",
+            text="Off by default to avoid unintended seeking.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -747,7 +1053,7 @@ class SettingsView(ttk.Frame):
         ).pack(anchor="w")
         ttk.Label(
             visualizer,
-            text="Use the fullscreen player's top-right button to show or hide it.",
+            text="Toggle the visualizer from the fullscreen player's top-right button.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 10))
 
@@ -1054,6 +1360,22 @@ class SettingsView(ttk.Frame):
             command=self._clear_all_wrapped_data, kind="normal",
             surface=theme.PANEL, radius=8,
         ).pack(side="left")
+        RoundButton(
+            data_buttons, text="Edit recorded plays\u2026",
+            icon=icons.photo(data_buttons, "edit", 14, theme.ICON),
+            command=self._manage_wrapped_plays, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(side="left", padx=(8, 0))
+        backup = self._card(
+            body, "Backup",
+            "Create or restore a file containing selected app data.",
+        )
+        RoundButton(
+            backup, text="Backup & Restore\u2026",
+            icon=icons.photo(backup, "folder", 14, theme.ICON),
+            command=self._open_backup_restore, kind="normal",
+            surface=theme.PANEL, radius=8,
+        ).pack(anchor="w")
 
         self.wrapped_error = ttk.Label(
             body, text="", style="Muted.TLabel",
@@ -1579,6 +1901,83 @@ class SettingsView(ttk.Frame):
             years = [current]
         return years
 
+    def _open_backup_restore(self) -> None:
+        _BackupRestoreDialog(self, self.app)
+
+    def _manage_wrapped_plays(self) -> None:
+        try:
+            year = int(self.wrapped_data_year.get())
+        except (TypeError, ValueError):
+            return
+        try:
+            plays = self.app.db.wrapped_plays(year)
+        except Exception as exc:
+            self.app.toast(f"Could not load recorded plays: {exc}")
+            return
+        overrides = self.app.wav_meta.wrapped_overrides()
+        rows = []
+        for play in plays:
+            override = overrides.get(int(play["track_id"]), {})
+            title = override.get("title") or play.get("title") or "(unknown track)"
+            artist = override.get("artist") or play.get("artist") or ""
+            try:
+                when = datetime.fromtimestamp(float(play["started_at"]))
+                started = when.strftime("%Y-%m-%d %I:%M %p")
+            except (TypeError, ValueError, OSError, OverflowError):
+                started = "Unknown date"
+            listened = float(play.get("listened_seconds") or 0)
+            rows.append((
+                str(play["id"]),
+                (title, artist, started, f"{int(round(listened))} sec"),
+            ))
+
+        dialog_holder: list[ListDialog] = []
+
+        def remove_selected(selected: list[str]) -> bool:
+            ids: list[int] = []
+            for raw_id in selected:
+                try:
+                    ids.append(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+            if not ids:
+                return False
+            parent = dialog_holder[0] if dialog_holder else self
+            if not ask_confirm(
+                parent, "Remove recorded plays",
+                f"Remove {len(ids):,} selected play"
+                f"{'' if len(ids) == 1 else 's'} from listening history?\n\n"
+                "This updates Wrapped immediately and cannot be undone.",
+                confirm_text="Remove plays",
+            ):
+                return False
+            removed = 0
+            for play_id in ids:
+                self.app.db.delete_play(play_id)
+                removed += 1
+            self.app.wrapped_settings_changed()
+            self._refresh_wrapped_years()
+            self.app.toast(
+                f"Removed {removed:,} recorded play"
+                f"{'' if removed == 1 else 's'}."
+            )
+            return removed > 0
+
+        dialog = ListDialog(
+            self, f"Recorded plays - {year}", f"Recorded plays - {year}",
+            "Select accidental or incorrect plays to remove them from "
+            "Wrapped and all listening statistics.",
+            [
+                ("title", "Title", 230),
+                ("artist", "Artist", 170),
+                ("started", "Played at", 170),
+                ("listened", "Listened", 90),
+            ],
+            rows, "Remove selected\u2026", remove_selected,
+            empty_text="No recorded plays in this Wrapped year.",
+        )
+        dialog_holder.append(dialog)
+
     def _clear_wrapped_year(self) -> None:
         try:
             year = int(self.wrapped_data_year.get())
@@ -1916,6 +2315,22 @@ class SettingsView(ttk.Frame):
             return
         self.app.factory_reset()
 
+    def _remember_current_track_changed(self) -> None:
+        enabled = bool(self.remember_current_track.get())
+        self.app.set_remember_current_track(enabled)
+        if not enabled:
+            self.remember_queue.set(False)
+        self._sync_remember_track_controls()
+
+    def _sync_remember_track_controls(self) -> None:
+        try:
+            if self.remember_current_track.get():
+                self.remember_queue_check.state(["!disabled"])
+            else:
+                self.remember_queue_check.state(["disabled"])
+        except (AttributeError, tk.TclError):
+            pass
+
     def _toggle_wrapped_tracking(self) -> None:
         enabled = bool(self.wrapped_tracking_enabled.get())
         self.app.set_wrapped_tracking_enabled(enabled)
@@ -2153,7 +2568,7 @@ class SettingsView(ttk.Frame):
         if hasattr(self, "popup_preview"):
             upcoming = wrapped_config.next_popup(now, settings)
             if not settings.popup_enabled:
-                text = "Ready popups are turned off."
+                text = ""
             elif upcoming is None:
                 text = "No upcoming notification."
             else:
@@ -2162,13 +2577,21 @@ class SettingsView(ttk.Frame):
                         f"{when.year} at {when:%H:%M} for Wrapped {target}.")
                 if not settings.tracking_enabled:
                     text += " (Paused while Wrapped is disabled.)"
-            self.popup_preview.configure(text=text)
+            self._set_dynamic_preview(self.popup_preview, text, 10)
         if hasattr(self, "pause_preview"):
             if not settings.pause_enabled:
-                text = "No no-tracking period."
+                text = ""
             else:
                 text = (
                     f"Not counting: {wrapped_config.describe_pause(settings)} "
                     "(repeats every year)."
                 )
-            self.pause_preview.configure(text=text)
+            self._set_dynamic_preview(self.pause_preview, text, 8)
+
+    @staticmethod
+    def _set_dynamic_preview(label: ttk.Label, text: str, top_padding: int) -> None:
+        label.configure(text=text)
+        if text:
+            label.pack(anchor="w", pady=(top_padding, 0))
+        else:
+            label.pack_forget()

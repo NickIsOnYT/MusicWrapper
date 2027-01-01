@@ -1316,7 +1316,7 @@ class PlayerScreen(ttk.Frame):
     def _update_queue_meta(self, queue: list[dict[str, Any]]) -> None:
         if not queue:
             self.queue_meta.configure(
-                text="The queue is empty. Play a song or add one from the library."
+                text="Queue empty.",
             )
             return
         seconds = sum(float(t.get("duration") or 0) for t in queue)

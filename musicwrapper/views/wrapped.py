@@ -345,7 +345,7 @@ class WrappedView(ttk.Frame):
             style="CardTitle.TLabel",
         ).pack(anchor="w")
         ttk.Label(
-            card, text="Turn sections back on in Settings > Wrapped.",
+            card, text="Enable sections in Settings > Wrapped.",
             style="CardMuted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 

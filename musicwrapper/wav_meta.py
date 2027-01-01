@@ -371,6 +371,17 @@ class WavMetaStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def art_entries(self) -> list[dict[str, Any]]:
+        """Return stored sidecar artwork as raw bytes for backup export."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, data FROM wav_art ORDER BY key"
+            ).fetchall()
+        return [
+            {"key": str(row["key"]), "data": bytes(row["data"])}
+            for row in rows
+        ]
+
     def remove(self, track_id: int) -> int:
         """Delete the sidecar entry for one track. Returns rows removed."""
         with self._lock:
