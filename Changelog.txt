@@ -1,7 +1,5 @@
-
 MusicWrapper:
 
-- Wrapped now only counts a play after a configurable listening threshold (seconds or a percentage of the song), adjustable in Settings > Wrapped
 
 Font editor:
 
