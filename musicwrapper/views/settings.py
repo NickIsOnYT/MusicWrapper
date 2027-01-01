@@ -1,6 +1,7 @@
 """Settings window content, including the Wrapped counting schedule."""
 from __future__ import annotations
 
+import math
 import os
 import tkinter as tk
 from datetime import datetime
@@ -167,6 +168,15 @@ class SettingsView(ttk.Frame):
         self.wrapped_loop_counts_as_play = tk.BooleanVar(
             value=(app.db.get_setting("wrapped_loop_counts_as_play", "1") or "1")
             == "1"
+        )
+        self.play_threshold_mode = tk.StringVar(
+            value=settings.play_threshold_mode
+        )
+        self.play_threshold_seconds = tk.StringVar(
+            value=wrapped_config.format_amount(settings.play_threshold_seconds)
+        )
+        self.play_threshold_percent = tk.StringVar(
+            value=wrapped_config.format_amount(settings.play_threshold_percent)
         )
         self.pause_enabled = tk.BooleanVar(value=settings.pause_enabled)
         self.pause_start = tk.StringVar(
@@ -849,6 +859,54 @@ class SettingsView(ttk.Frame):
         )
         self._wrapped_tracking_check.pack(anchor="w")
 
+        threshold = self._card(
+            body, "Play counting",
+            "Only count a play in Wrapped after enough of the song has been listened to.",
+        )
+        seconds_row = ttk.Frame(threshold, style="Card.TFrame")
+        seconds_row.pack(anchor="w")
+        ttk.Radiobutton(
+            seconds_row, text="Count after", value="seconds",
+            variable=self.play_threshold_mode,
+            style="Settings.TRadiobutton",
+            command=self._wrapped_options_changed,
+        ).pack(side="left")
+        self.play_threshold_seconds_box = ttk.Spinbox(
+            seconds_row, from_=0, to=3600, increment=1, width=6,
+            textvariable=self.play_threshold_seconds,
+            command=self._wrapped_options_changed,
+        )
+        self.play_threshold_seconds_box.pack(side="left", padx=(6, 4))
+        ttk.Label(
+            seconds_row, text="seconds", style="CardMuted.TLabel"
+        ).pack(side="left")
+        percent_row = ttk.Frame(threshold, style="Card.TFrame")
+        percent_row.pack(anchor="w", pady=(4, 0))
+        ttk.Radiobutton(
+            percent_row, text="Count after", value="percent",
+            variable=self.play_threshold_mode,
+            style="Settings.TRadiobutton",
+            command=self._wrapped_options_changed,
+        ).pack(side="left")
+        self.play_threshold_percent_box = ttk.Spinbox(
+            percent_row, from_=0, to=100, increment=5, width=6,
+            textvariable=self.play_threshold_percent,
+            command=self._wrapped_options_changed,
+        )
+        self.play_threshold_percent_box.pack(side="left", padx=(6, 4))
+        ttk.Label(
+            percent_row, text="% of the song", style="CardMuted.TLabel"
+        ).pack(side="left")
+        for box in (self.play_threshold_seconds_box,
+                    self.play_threshold_percent_box):
+            box.bind("<FocusOut>", lambda _e: self._save_wrapped())
+            box.bind("<Return>", lambda _e: self._save_wrapped())
+        ttk.Label(
+            threshold,
+            text="Set 0 to count every play regardless of listening time.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+
         counting = self._card(
             body, "Counting window",
             "Dates repeat every year in local time.",
@@ -1081,6 +1139,13 @@ class SettingsView(ttk.Frame):
             )
             self.ignore_missing.set(settings.ignore_missing)
             self.show_tracking_note.set(settings.show_tracking_note)
+            self.play_threshold_mode.set(settings.play_threshold_mode)
+            self.play_threshold_seconds.set(
+                wrapped_config.format_amount(settings.play_threshold_seconds)
+            )
+            self.play_threshold_percent.set(
+                wrapped_config.format_amount(settings.play_threshold_percent)
+            )
             self.wrapped_loop_counts_as_play.set(
                 (self.app.db.get_setting("wrapped_loop_counts_as_play", "1") or "1")
                 == "1"
@@ -1926,6 +1991,41 @@ class SettingsView(ttk.Frame):
             "1" if self.pause_enabled.get() else "0"
         )
 
+        mode = self.play_threshold_mode.get().strip().lower()
+        if mode not in wrapped_config.PLAY_THRESHOLD_MODES:
+            mode = wrapped_config.DEFAULT_PLAY_THRESHOLD_MODE
+        try:
+            threshold_seconds = float(
+                self.play_threshold_seconds.get().strip()
+            )
+            if (not math.isfinite(threshold_seconds)
+                    or threshold_seconds < 0):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.wrapped_error.configure(
+                text="Use a non-negative number of seconds for play counting."
+            )
+            return False
+        try:
+            threshold_percent = float(
+                self.play_threshold_percent.get().strip()
+            )
+            if (not math.isfinite(threshold_percent)
+                    or not 0 <= threshold_percent <= 100):
+                raise ValueError
+        except (TypeError, ValueError):
+            self.wrapped_error.configure(
+                text="Use a percentage from 0 to 100 for play counting."
+            )
+            return False
+        values["wrapped_play_threshold_mode"] = mode
+        values["wrapped_play_threshold_seconds"] = (
+            wrapped_config.format_amount(threshold_seconds)
+        )
+        values["wrapped_play_threshold_percent"] = (
+            wrapped_config.format_amount(threshold_percent)
+        )
+
         for key, var in self._component_vars.items():
             values[f"wrapped_show_{key}"] = "1" if var.get() else "0"
         values["wrapped_ignore_missing"] = (
@@ -1942,6 +2042,7 @@ class SettingsView(ttk.Frame):
             self.app.db.set_setting(key, value)
         self.wrapped_error.configure(text="")
         self._update_previews()
+        self._refresh_wrapped_years()
         self.app.wrapped_settings_changed()
         return True
 

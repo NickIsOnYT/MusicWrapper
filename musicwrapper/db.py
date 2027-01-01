@@ -204,6 +204,27 @@ def album_identity_key(album: Any, artist: Any, path: Any,
     return key
 
 
+def _play_threshold_clause(
+    settings: wrapped_config.WrappedSettings,
+) -> tuple[str, tuple[float, ...]] | None:
+    """SQL condition matching the configured Wrapped play threshold."""
+    if settings.play_threshold_mode == "percent":
+        percent = max(0.0, min(100.0, float(
+            settings.play_threshold_percent
+        )))
+        if percent <= 0.0:
+            return None
+        return (
+            "((t.duration > 0 AND p.listened_seconds >= t.duration * ? / 100.0)"
+            " OR (t.duration <= 0 AND p.listened_seconds > 0))",
+            (percent,),
+        )
+    seconds = max(0.0, float(settings.play_threshold_seconds))
+    if seconds <= 0.0:
+        return None
+    return ("p.listened_seconds >= ?", (seconds,))
+
+
 def summarise_tracks(tracks: Iterable[dict[str, Any]],
                      splits: dict[str, str] | None = None,
                      album_groups: dict[str, Any] | None = None
@@ -2223,12 +2244,18 @@ class Database:
         settings = wrapped_config.load(self)
         with self._lock:
             rows = self._conn.execute(
-                """SELECT p.started_at, t.path
+                """SELECT p.started_at, p.listened_seconds, t.path, t.duration
                    FROM plays p JOIN tracks t ON t.id = p.track_id"""
             ).fetchall()
         years = set()
         exists_cache: dict[str, bool] = {}
         for row in rows:
+            if not wrapped_config.play_qualifies(
+                settings,
+                float(row["listened_seconds"] or 0),
+                float(row["duration"] or 0),
+            ):
+                continue
             if settings.ignore_missing:
                 path = str(row["path"] or "")
                 if not path:
@@ -2333,6 +2360,10 @@ class Database:
                 clauses.append(
                     "p.track_id IN (SELECT id FROM _wrapped_keep)"
                 )
+            threshold = _play_threshold_clause(settings)
+            if threshold is not None:
+                clauses.append(threshold[0])
+                params_list.extend(threshold[1])
             where = " AND ".join(clauses) if clauses else "1=1"
             params = tuple(params_list)
 
@@ -2348,7 +2379,8 @@ class Database:
                 f"""INSERT INTO _wrapped_plays
                         (track_id, started_at, listened_seconds)
                     SELECT p.track_id, p.started_at, p.listened_seconds
-                    FROM plays p WHERE {where}""",
+                    FROM plays p JOIN tracks t ON t.id = p.track_id
+                    WHERE {where}""",
                 params,
             )
 

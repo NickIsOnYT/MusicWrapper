@@ -714,6 +714,24 @@ def apply_ttk(root: tk.Misc) -> None:
         indicatorforeground=[("selected", ACCENT_TEXT)],
     )
     style.configure(
+        "Settings.TRadiobutton",
+        background=PANEL,
+        foreground=TEXT,
+        indicatorbackground=SURFACE_3,
+        indicatorforeground=ACCENT,
+        upperbordercolor=BORDER,
+        lowerbordercolor=BORDER,
+        padding=(0, 6),
+        font=font(10),
+    )
+    style.map(
+        "Settings.TRadiobutton",
+        background=[("active", PANEL)],
+        foreground=[("active", TEXT)],
+        indicatorbackground=[("selected", ACCENT)],
+        indicatorforeground=[("selected", ACCENT_TEXT)],
+    )
+    style.configure(
         "Tool.TButton",
         background=SIDEBAR,
         foreground=TEXT_SOFT,
