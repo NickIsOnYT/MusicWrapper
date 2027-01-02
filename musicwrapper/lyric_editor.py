@@ -262,11 +262,15 @@ class LyricsPreviewWindow(tk.Toplevel):
         )
         self.no_interact_btn.pack(side="left")
 
+        animations_enabled = (
+            editor.db.get_setting("lyrics_disable_animations", "0") or "0"
+        ) != "1"
         self.display = LyricsDisplay(
             self,
             surface=theme.PANEL,
             on_seek_ms=self.editor.seek_to_ms,
             empty_text="Add lyric lines in the editor to preview them here",
+            animations_enabled=animations_enabled,
         )
         self.display.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
         self.protocol("WM_DELETE_WINDOW", self._on_close)

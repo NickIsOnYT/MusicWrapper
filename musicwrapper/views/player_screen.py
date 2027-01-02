@@ -636,6 +636,13 @@ class PlayerScreen(ttk.Frame):
             "lyrics_refresh_button", "0"
         )
         self._lyrics_click_seek = self._setting_flag("lyrics_click_seek", "0")
+        self._lyrics_disable_animations = self._setting_flag(
+            "lyrics_disable_animations", "0"
+        )
+        if hasattr(self, "lyrics_display"):
+            self.lyrics_display.set_animations_enabled(
+                not self._lyrics_disable_animations
+            )
         if not hasattr(self, "lyrics_toggle_button"):
             return
         if not self._lyrics_enabled:

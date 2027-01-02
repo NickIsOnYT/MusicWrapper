@@ -1510,6 +1510,14 @@ class MusicWrapperApp:
         if screen is not None:
             screen.refresh_lyrics_controls()
 
+    def set_lyrics_disable_animations(self, disabled: bool) -> None:
+        self.db.set_setting(
+            "lyrics_disable_animations", "1" if disabled else "0"
+        )
+        screen = self._screen()
+        if screen is not None:
+            screen.refresh_lyrics_controls()
+
     def visualizer_settings_changed(
         self, cfg: visualizer_config.VisualizerConfig | None = None
     ) -> None:
@@ -2963,6 +2971,7 @@ class MusicWrapperApp:
             "visualizer_enabled", "visualizer_visible",
             "lyrics_enabled", "lyrics_visible", "lyrics_hide_info",
             "lyrics_refresh_button", "lyrics_click_seek",
+            "lyrics_disable_animations",
             "queue_visible",
             "speed_controls_enabled", "playback_speed", "playback_pitch",
             "speed_pitch_controls_enabled",

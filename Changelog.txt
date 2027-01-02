@@ -1,5 +1,6 @@
 MusicWrapper:
 
+- Added an accessibility setting to disable lyrics animations (highlight fades and smooth scrolling).
 
 Font editor:
 

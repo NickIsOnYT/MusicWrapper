@@ -22,11 +22,13 @@ class LyricsDisplay(ttk.Frame):
         surface: str | None = None,
         on_seek_ms: Callable[[int], None] | None = None,
         empty_text: str = "No lyrics for this song",
+        animations_enabled: bool = True,
     ) -> None:
         super().__init__(master, style="Card.TFrame")
         self._surface = surface or theme.PANEL
         self._on_seek_ms = on_seek_ms
         self._empty_text = empty_text
+        self._animations_enabled = bool(animations_enabled)
         self._lines: list[lyrics.LyricLine] = []
         self._active_index: int | None = None
         self._line_ranges: list[tuple[str, str]] = []
@@ -96,7 +98,7 @@ class LyricsDisplay(ttk.Frame):
         old_index = self._active_index
         self._active_index = new_index
         self._apply_active_tags(old_index, new_index)
-        self._scroll_to_active(animate=True)
+        self._scroll_to_active(animate=self._animations_enabled)
 
     def recenter(self) -> None:
         """Scroll the active lyric back to center once the widget has been
@@ -127,6 +129,36 @@ class LyricsDisplay(ttk.Frame):
         self.text.configure(bg=self._surface, fg=theme.MUTED)
         self._configure_tags()
         self._render()
+        self._scroll_to_active(animate=False)
+
+    def set_animations_enabled(self, enabled: bool) -> None:
+        """Enable or disable smooth lyric scrolling and colour fades."""
+        enabled = bool(enabled)
+        if enabled == self._animations_enabled:
+            return
+        self._animations_enabled = enabled
+        if enabled:
+            return
+        if self._trans_after is not None:
+            try:
+                self.after_cancel(self._trans_after)
+            except tk.TclError:
+                pass
+            self._trans_after = None
+        transitions = list(self._transitions.items())
+        self._transitions.clear()
+        for idx, tr in transitions:
+            self._render_lyric_line(idx, tr["state"])
+        if transitions:
+            self._prune_tween_tags()
+        if self._scroll_after is not None:
+            try:
+                self.after_cancel(self._scroll_after)
+            except tk.TclError:
+                pass
+            self._scroll_after = None
+        self._fine_center_idx = None
+        self._refine_retries = 0
         self._scroll_to_active(animate=False)
 
     # ------------------------------------------------------------------ rendering
@@ -400,6 +432,10 @@ class LyricsDisplay(ttk.Frame):
         colour fades. A de-highlighted line keeps muted text but its ♪
         note still fades to the active colour, matching the final render.
         """
+        if not self._animations_enabled:
+            self._transitions.pop(idx, None)
+            self._render_lyric_line(idx, state)
+            return
         wants_active = state == "active"
         was_active = state == "muted"
         if dehl:
@@ -542,6 +578,22 @@ class LyricsDisplay(ttk.Frame):
             self._refine_retries = 0
             self._fine_iters = 0
             return
+        if not self._animations_enabled:
+            if self._scroll_after is not None:
+                try:
+                    self.after_cancel(self._scroll_after)
+                except tk.TclError:
+                    pass
+                self._scroll_after = None
+            self._fine_center_idx = None
+            self._fine_iters = 0
+            self._scroll_current = target
+            self._scroll_target = target
+            try:
+                self.text.yview_moveto(target)
+            except tk.TclError:
+                pass
+            return
         # Keep _fine_center_idx set so the scroll completion re-measures
         # and corrects again - a single measurement can be thrown off by
         # a relayout mid-scroll.
@@ -635,6 +687,8 @@ class LyricsDisplay(ttk.Frame):
         return (last - first) <= 0.98
 
     def _scroll_to_active(self, *, animate: bool = True) -> None:
+        if not self._animations_enabled:
+            animate = False
         if not self._line_ranges or not self._viewport_ready():
             return
         target_idx = 0 if self._active_index is None else self._active_index
@@ -684,6 +738,14 @@ class LyricsDisplay(ttk.Frame):
             pass
 
     def _start_scroll_animation(self) -> None:
+        if not self._animations_enabled:
+            self._scroll_current = self._scroll_target
+            self._fine_center_idx = None
+            try:
+                self.text.yview_moveto(self._scroll_target)
+            except tk.TclError:
+                pass
+            return
         if self._scroll_after is not None:
             return
         self._step_scroll()

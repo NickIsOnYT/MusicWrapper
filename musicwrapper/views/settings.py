@@ -392,6 +392,9 @@ class SettingsView(ttk.Frame):
         self.lyrics_click_seek = tk.BooleanVar(
             value=self._lyrics_click_seek()
         )
+        self.lyrics_disable_animations = tk.BooleanVar(
+            value=self._lyrics_disable_animations()
+        )
         self.speed_controls_enabled = tk.BooleanVar(
             value=self._speed_controls_enabled()
         )
@@ -1043,6 +1046,18 @@ class SettingsView(ttk.Frame):
             text="Off by default to avoid unintended seeking.",
             style="CardMuted.TLabel", wraplength=560, justify="left",
         ).pack(anchor="w", pady=(2, 0))
+        ttk.Checkbutton(
+            lyrics_card,
+            text="Disable lyrics animations",
+            variable=self.lyrics_disable_animations,
+            style="Settings.TCheckbutton",
+            command=self._toggle_lyrics_disable_animations,
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            lyrics_card,
+            text="Jump straight to the active line without fading or smooth scrolling.",
+            style="CardMuted.TLabel", wraplength=560, justify="left",
+        ).pack(anchor="w", pady=(2, 0))
 
         visualizer = self._card(tab, "Visualizer")
         ttk.Checkbutton(
@@ -1667,6 +1682,20 @@ class SettingsView(ttk.Frame):
 
     def _toggle_lyrics_click_seek(self) -> None:
         self.app.set_lyrics_click_seek(bool(self.lyrics_click_seek.get()))
+
+    def _lyrics_disable_animations(self) -> bool:
+        try:
+            return (
+                self.app.db.get_setting("lyrics_disable_animations", "0")
+                or "0"
+            ) == "1"
+        except Exception:
+            return False
+
+    def _toggle_lyrics_disable_animations(self) -> None:
+        self.app.set_lyrics_disable_animations(
+            bool(self.lyrics_disable_animations.get())
+        )
 
     def _speed_controls_enabled(self) -> bool:
         try:
