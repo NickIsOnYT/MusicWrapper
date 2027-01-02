@@ -247,8 +247,8 @@ class LyricsPreviewWindow(tk.Toplevel):
 
         btns = ttk.Frame(header, style="Card.TFrame")
         btns.grid(row=0, column=2, sticky="e", padx=(12, 0))
-        self._pinned = False
-        self._no_interact = False
+        self._pinned = bool(editor._preview_pinned)
+        self._no_interact = bool(editor._preview_no_interact)
         self.pin_btn = RoundButton(
             btns, text="Pin", command=self._toggle_pin,
             kind="icon", surface=theme.PANEL, radius=6,
@@ -273,6 +273,8 @@ class LyricsPreviewWindow(tk.Toplevel):
             animations_enabled=animations_enabled,
         )
         self.display.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self._apply_pin_state()
+        self._apply_no_interact_state()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def update_state(self, title_text: str, lines: list[lyrics.LyricLine],
@@ -285,22 +287,30 @@ class LyricsPreviewWindow(tk.Toplevel):
         except tk.TclError:
             pass
 
-    def _toggle_pin(self) -> None:
-        self._pinned = not self._pinned
+    def _apply_pin_state(self) -> None:
         try:
             self.attributes("-topmost", self._pinned)
         except tk.TclError:
             pass
         self.pin_btn.set_kind("icon_active" if self._pinned else "icon")
 
-    def _toggle_no_interact(self) -> None:
-        self._no_interact = not self._no_interact
+    def _apply_no_interact_state(self) -> None:
         self.display._on_seek_ms = (
             None if self._no_interact else self.editor.seek_to_ms
         )
         self.no_interact_btn.set_kind(
             "icon_active" if self._no_interact else "icon"
         )
+
+    def _toggle_pin(self) -> None:
+        self._pinned = not self._pinned
+        self.editor.set_preview_pinned(self._pinned)
+        self._apply_pin_state()
+
+    def _toggle_no_interact(self) -> None:
+        self._no_interact = not self._no_interact
+        self.editor.set_preview_no_interact(self._no_interact)
+        self._apply_no_interact_state()
 
     def refresh_controls(self) -> None:
         """Re-apply theme colours to the header toggle buttons."""
@@ -543,6 +553,14 @@ class LyricEditorApp:
         self._updating_volume = False
         self._tick_after: str | None = None
         self._preview_win: LyricsPreviewWindow | None = None
+        self._preview_pinned = (
+            self.db.get_setting("lyric_editor_preview_pinned", "0") or "0"
+        ) == "1"
+        self._preview_no_interact = (
+            self.db.get_setting(
+                "lyric_editor_preview_no_interact", "0"
+            ) or "0"
+        ) == "1"
         self._active_row_idx: int | None = None
         self._view_mode = "list"  # "list" or "editor"
         self._tag_tip_win: tk.Toplevel | None = None
@@ -1931,6 +1949,19 @@ class LyricEditorApp:
             row.set_active(idx == active)
 
     # ------------------------------------------------------------------ preview & tags
+    def set_preview_pinned(self, pinned: bool) -> None:
+        self._preview_pinned = bool(pinned)
+        self.db.set_setting(
+            "lyric_editor_preview_pinned", "1" if pinned else "0"
+        )
+
+    def set_preview_no_interact(self, no_interact: bool) -> None:
+        self._preview_no_interact = bool(no_interact)
+        self.db.set_setting(
+            "lyric_editor_preview_no_interact",
+            "1" if no_interact else "0",
+        )
+
     def open_preview(self) -> None:
         if self._view_mode != "editor" or self._current_track is None:
             self.toast_widget.show("Open a song in the editor first.")

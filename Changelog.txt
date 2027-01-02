@@ -2,6 +2,7 @@ MusicWrapper:
 
 - Added an accessibility setting to disable lyrics animations (highlight fades and smooth scrolling).
 - Fixed menu bar dropdowns blocking the window controls and staying open when switching applications.
+- The lyric editor preview window now remembers its Pin and No interact states when reopened.
 
 Font editor:
 

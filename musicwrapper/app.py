@@ -2989,6 +2989,8 @@ class MusicWrapperApp:
             "favorites_enabled", "sidebar_width", "sidebar_mode",
             "library_column_widths",
             "lyric_editor_view", "lyric_editor_sort", "lyric_editor_sort_dir",
+            "lyric_editor_preview_pinned",
+            "lyric_editor_preview_no_interact",
             "volume", "shuffle", "repeat",
             "viz_min_freq", "viz_max_freq", "viz_max_height",
             "viz_fade_speed", "viz_sensitivity", "viz_bar_density",
