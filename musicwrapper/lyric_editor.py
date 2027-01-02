@@ -2178,8 +2178,8 @@ class LyricEditorApp:
 
     def _on_close(self) -> None:
         self._hide_tag_tip()
-        # An open menu-bar dropdown holds a grab that can swallow the
-        # confirmation dialog's clicks - dismiss it first.
+        # Dismiss any open menu-bar dropdown before showing the
+        # confirmation dialog.
         try:
             if getattr(self, "menu_bar", None) is not None:
                 self.menu_bar.close_popup()

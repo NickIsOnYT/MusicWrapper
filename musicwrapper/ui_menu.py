@@ -24,8 +24,12 @@ class _Popup(tk.Toplevel):
         self.withdraw()
         self.overrideredirect(True)
         self.configure(bg=theme.BORDER)
+        self._bar = bar
+        self._owner = bar.winfo_toplevel()
         self._on_close = on_close
         self._closed = False
+        self._focus_after: str | None = None
+        self._bindings: list[tuple[tk.Misc, str, str]] = []
 
         outer = tk.Frame(self, bg=theme.PANEL)
         outer.pack(fill="both", expand=True, padx=1, pady=1)
@@ -70,15 +74,10 @@ class _Popup(tk.Toplevel):
         self.geometry(f"{width}x{height}+{x}+{y}")
         self.deiconify()
         self.lift()
-        try:
-            self.attributes("-topmost", True)
-        except tk.TclError:
-            pass
-        self.grab_set()
         self.focus_force()
         self.bind("<Escape>", lambda _e: self._dismiss())
         self.bind("<FocusOut>", self._focus_out)
-        self.bind("<Button-1>", self._clicked_outside)
+        self._bind_owner_events()
 
     # ------------------------------------------------------------------ rows
     def _bind_row(self, row: tk.Frame, widgets: tuple[tk.Widget, ...],
@@ -108,10 +107,65 @@ class _Popup(tk.Toplevel):
         return "break"
 
     # ------------------------------------------------------------------ close
+    def _bind_owner_events(self) -> None:
+        for sequence, callback in (
+            ("<ButtonPress-1>", self._owner_clicked),
+            ("<Configure>", self._owner_changed),
+            ("<Unmap>", self._owner_unmapped),
+        ):
+            try:
+                funcid = self._owner.bind(sequence, callback, add="+")
+            except tk.TclError:
+                continue
+            if funcid:
+                self._bindings.append((self._owner, sequence, funcid))
+
+    def _unbind_owner_events(self) -> None:
+        bindings, self._bindings = self._bindings, []
+        for widget, sequence, funcid in bindings:
+            try:
+                widget.unbind(sequence, funcid)
+            except tk.TclError:
+                pass
+
+    def _in_menu_bar(self, widget: tk.Misc) -> bool:
+        target = str(self._bar)
+        path = str(widget)
+        return path == target or path.startswith(target + ".")
+
+    def _owner_clicked(self, event) -> None:
+        if self._closed:
+            return
+        widget = getattr(event, "widget", None)
+        if not isinstance(widget, tk.Misc):
+            return
+        try:
+            if self._in_menu_bar(widget):
+                return
+            if widget.winfo_toplevel() is not self._owner:
+                return
+        except tk.TclError:
+            return
+        self._dismiss()
+
+    def _owner_changed(self, event) -> None:
+        if not self._closed and event.widget is self._owner:
+            self._dismiss()
+
+    def _owner_unmapped(self, event) -> None:
+        if not self._closed and event.widget is self._owner:
+            self._dismiss()
+
     def _focus_out(self, _event=None) -> None:
-        self.after_idle(self._check_focus)
+        if self._closed or self._focus_after is not None:
+            return
+        try:
+            self._focus_after = self.after_idle(self._check_focus)
+        except tk.TclError:
+            self._focus_after = None
 
     def _check_focus(self) -> None:
+        self._focus_after = None
         if self._closed:
             return
         try:
@@ -119,19 +173,11 @@ class _Popup(tk.Toplevel):
         except (tk.TclError, KeyError):
             focused = None
         if focused is None:
-            return
-        if not str(focused).startswith(str(self)):
             self._dismiss()
-
-    def _clicked_outside(self, event) -> None:
-        if self._closed:
             return
-        width = self.winfo_width()
-        height = self.winfo_height()
-        left = self.winfo_rootx()
-        top = self.winfo_rooty()
-        if not (left <= event.x_root < left + width
-                and top <= event.y_root < top + height):
+        path = str(focused)
+        own = str(self)
+        if path != own and not path.startswith(own + "."):
             self._dismiss()
 
     def _dismiss(self) -> None:
@@ -144,10 +190,13 @@ class _Popup(tk.Toplevel):
         if self._closed:
             return
         self._closed = True
-        try:
-            self.grab_release()
-        except tk.TclError:
-            pass
+        self._unbind_owner_events()
+        if self._focus_after is not None:
+            try:
+                self.after_cancel(self._focus_after)
+            except tk.TclError:
+                pass
+            self._focus_after = None
         try:
             self.destroy()
         except tk.TclError:
