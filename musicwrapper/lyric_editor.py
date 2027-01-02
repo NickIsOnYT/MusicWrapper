@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -22,6 +23,8 @@ from .views.lyrics_display import LyricsDisplay
 from .wav_meta import WavMetaStore
 
 log = logging.getLogger("musicwrapper.lyric_editor")
+
+LYRICS_WEBSITE_URL = "https://nickisonyt.github.io/MusicWrapper-Lyrics/"
 
 
 def _destroy_tree(widget: tk.Misc) -> None:
@@ -709,6 +712,13 @@ class LyricEditorApp:
             except tk.TclError:
                 pass
 
+    def _open_lyrics_website(self) -> None:
+        try:
+            webbrowser.open(LYRICS_WEBSITE_URL)
+        except Exception as exc:
+            log.exception("Could not open lyrics website")
+            self.toast_widget.show(f"Could not open website: {exc}", 4000)
+
     def _view_menu_entries(self) -> list[tuple[str, Any, str] | None]:
         toggle_label = (
             "Switch to light mode" if theme.MODE == "dark" else "Switch to dark mode"
@@ -716,6 +726,7 @@ class LyricEditorApp:
         return [
             ("Preview lyrics window", self.open_preview, "Ctrl+P"),
             ("Tag reference", self._show_tag_help, ""),
+            ("Lyrics website\u2026", self._open_lyrics_website, ""),
             None,
             (toggle_label, self._toggle_theme_mode, ""),
         ]
